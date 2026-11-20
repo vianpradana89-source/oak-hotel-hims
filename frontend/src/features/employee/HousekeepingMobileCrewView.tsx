@@ -1,4 +1,23 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import {
+  CheckCircle2,
+  AlertTriangle,
+  Play,
+  ShieldAlert,
+  RefreshCw,
+  Search,
+  BedDouble,
+  X,
+  Info,
+  Plus,
+  Clock,
+  ChevronDown,
+  ChevronUp,
+  ClipboardCheck,
+  FileText,
+  Droplets,
+  CupSoda
+} from 'lucide-react';
 import type {
   HousekeepingTaskRecord,
   TaskChecklistItem,
@@ -12,83 +31,6 @@ import {
   applyChecklistItemLocalUpdate,
   parseChecklistMutationError
 } from './housekeepingMobileChecklist';
-
-const CheckCircle2 = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-  </svg>
-);
-const AlertTriangle = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-  </svg>
-);
-const Play = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-  </svg>
-);
-const ShieldAlert = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-  </svg>
-);
-const RefreshCw = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-  </svg>
-);
-const Search = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-  </svg>
-);
-const BedDouble = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3" />
-  </svg>
-);
-const X = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" />
-  </svg>
-);
-const Info = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-  </svg>
-);
-const Plus = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" />
-  </svg>
-);
-const Clock = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-  </svg>
-);
-const ChevronDown = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
-  </svg>
-);
-const ChevronUp = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 15l7-7 7 7" />
-  </svg>
-);
-const ClipboardCheck = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
-  </svg>
-);
-const FileText = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-  </svg>
-);
 
 interface HousekeepingMobileCrewViewProps {
   propertyId: number;
@@ -326,6 +268,7 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
     setShowCleaningWorkspace(true);
     loadChecklist(task.id);
     loadTaskFindings(task.id);
+    loadMobileMinibarCatalog(task);
 
     if (task.status === 'ASSIGNED' || task.status === 'ACKNOWLEDGED') {
       try {
@@ -367,7 +310,16 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
           property_id: propertyId,
           actor_name: crewName,
           completion_note: cleaningNote.trim() ? cleaningNote.trim() : 'Selesai dibersihkan oleh mobile crew',
-          cleaning_note: cleaningNote.trim() || null
+          cleaning_note: cleaningNote.trim() || null,
+          complimentary_items: mobileComplimentaryItems.map((it) => ({
+            menu_item_id: it.menu_item_id,
+            quantity: it.quantity,
+          })),
+          stocked_minibar_items: mobileStockedMinibarItems.map((it) => ({
+            menu_item_id: it.menu_item_id,
+            quantity: it.quantity,
+            unit_price: it.unit_price,
+          })),
         })
       });
       let data: any = {};
@@ -492,7 +444,16 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
         body: JSON.stringify({
           property_id: propertyId,
           actor_name: crewName,
-          completion_note: 'Selesai dibersihkan oleh mobile crew'
+          completion_note: 'Selesai dibersihkan oleh mobile crew',
+          complimentary_items: mobileComplimentaryItems.map((it) => ({
+            menu_item_id: it.menu_item_id,
+            quantity: it.quantity,
+          })),
+          stocked_minibar_items: mobileStockedMinibarItems.map((it) => ({
+            menu_item_id: it.menu_item_id,
+            quantity: it.quantity,
+            unit_price: it.unit_price,
+          })),
         })
       });
       if (res.ok) {
@@ -507,6 +468,174 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
   };
 
   // Submit Checkout Inspection (Clear / Issue)
+  const [mobileMinibarCatalog, setMobileMinibarCatalog] = useState<any[]>([]);
+  const [mobileComplimentaryDefaults, setMobileComplimentaryDefaults] = useState<any[]>([]);
+  const [mobileComplimentaryItems, setMobileComplimentaryItems] = useState<Array<{
+    menu_item_id: number;
+    name: string;
+    sku: string;
+    quantity: number;
+    base_unit_code: string;
+  }>>([]);
+  const [mobileStockedMinibarItems, setMobileStockedMinibarItems] = useState<Array<{
+    menu_item_id: number;
+    name: string;
+    sku: string;
+    quantity: number;
+    unit_price: number;
+    base_unit_code: string;
+  }>>([]);
+  const [mobileLastCheckoutConsumption, setMobileLastCheckoutConsumption] = useState<any | null>(null);
+  const [mobileSelectedMinibarItems, setMobileSelectedMinibarItems] = useState<Array<{
+    menu_item_id: number;
+    name: string;
+    sku: string;
+    quantity: number;
+    unit_price: number;
+    subtotal: number;
+    base_unit_code: string;
+  }>>([]);
+
+  const loadMobileMinibarCatalog = async (task: HousekeepingTaskRecord) => {
+    try {
+      const params = new URLSearchParams({
+        property_id: String(propertyId),
+        task_id: String(task.id),
+      });
+      if (task.room_id) params.set('room_id', String(task.room_id));
+      const res = await authenticatedFetch(`/api/housekeeping/minibar-catalog?${params.toString()}`);
+      const json = await res.json();
+      if (res.ok && json?.data) {
+        const compDefs = Array.isArray(json.data.complimentary_defaults) ? json.data.complimentary_defaults : [];
+        const paidDefaults = Array.isArray(json.data.minibar_defaults)
+          ? json.data.minibar_defaults.map((std: any) => ({
+              menu_item_id: Number(std.menu_item_id),
+              name: String(std.item_name || std.name || ''),
+              sku: String(std.sku || ''),
+              unit_price: Number(std.unit_price || 0),
+              base_unit_code: String(std.base_unit_code || 'PCS'),
+              hkp_stock_balance: Number(std.hkp_stock_balance || 0),
+              standard_qty: Number(std.standard_qty || 0),
+              stocked_qty: Number(std.stocked_qty ?? std.standard_qty ?? 0),
+            }))
+          : [];
+        setMobileComplimentaryDefaults(compDefs);
+        setMobileMinibarCatalog(paidDefaults);
+        setMobileLastCheckoutConsumption(json.data.last_checkout_consumption || null);
+        setMobileComplimentaryItems(
+          compDefs.map((d: any) => ({
+            menu_item_id: Number(d.menu_item_id),
+            name: String(d.item_name || d.name || ''),
+            sku: String(d.sku || ''),
+            quantity: Number(d.standard_qty || 2),
+            base_unit_code: String(d.base_unit_code || 'PCS'),
+          }))
+        );
+        setMobileStockedMinibarItems(
+          paidDefaults.map((d: any) => ({
+            menu_item_id: Number(d.menu_item_id),
+            name: String(d.name || ''),
+            sku: String(d.sku || ''),
+            quantity: Number(d.stocked_qty ?? d.standard_qty ?? 1),
+            unit_price: Number(d.unit_price || 0),
+            base_unit_code: String(d.base_unit_code || 'PCS'),
+          }))
+        );
+      }
+    } catch {
+      // non-fatal
+    }
+  };
+
+  const handleAdjustMobileComplimentary = (prod: any, delta: number) => {
+    setMobileComplimentaryItems((prev) => {
+      const existing = prev.find((it) => it.menu_item_id === prod.menu_item_id);
+      if (existing) {
+        const nextQty = Math.max(0, existing.quantity + delta);
+        return prev
+          .map((it) => (it.menu_item_id === prod.menu_item_id ? { ...it, quantity: nextQty } : it))
+          .filter((it) => it.quantity > 0);
+      } else if (delta > 0) {
+        return [
+          ...prev,
+          {
+            menu_item_id: Number(prod.menu_item_id),
+            name: String(prod.item_name || prod.name || ''),
+            sku: String(prod.sku || ''),
+            quantity: delta,
+            base_unit_code: String(prod.base_unit_code || 'PCS'),
+          },
+        ];
+      }
+      return prev;
+    });
+  };
+
+  const handleAdjustMobileStockedMinibar = (prod: any, delta: number) => {
+    setMobileStockedMinibarItems((prev) => {
+      const existing = prev.find((it) => it.menu_item_id === prod.menu_item_id);
+      if (existing) {
+        const nextQty = Math.max(0, existing.quantity + delta);
+        return prev
+          .map((it) => (it.menu_item_id === prod.menu_item_id ? { ...it, quantity: nextQty } : it))
+          .filter((it) => it.quantity > 0);
+      } else if (delta > 0) {
+        return [
+          ...prev,
+          {
+            menu_item_id: Number(prod.menu_item_id),
+            name: String(prod.item_name || prod.name || ''),
+            sku: String(prod.sku || ''),
+            quantity: delta,
+            unit_price: Number(prod.unit_price || 0),
+            base_unit_code: String(prod.base_unit_code || 'PCS'),
+          },
+        ];
+      }
+      return prev;
+    });
+  };
+
+  const handleAdjustMobileMinibar = (prod: any, delta: number) => {
+    setMobileSelectedMinibarItems((prev) => {
+      const existing = prev.find((it) => it.menu_item_id === prod.menu_item_id);
+      let next = prev;
+      if (existing) {
+        const nextQty = Math.max(0, existing.quantity + delta);
+        next = prev
+          .map((it) =>
+            it.menu_item_id === prod.menu_item_id
+              ? { ...it, quantity: nextQty, subtotal: nextQty * it.unit_price }
+              : it
+          )
+          .filter((it) => it.quantity > 0);
+      } else if (delta > 0) {
+        next = [
+          ...prev,
+          {
+            menu_item_id: Number(prod.menu_item_id),
+            name: String(prod.name || ''),
+            sku: String(prod.sku || ''),
+            quantity: delta,
+            unit_price: Number(prod.unit_price || 0),
+            subtotal: delta * Number(prod.unit_price || 0),
+            base_unit_code: String(prod.base_unit_code || 'PCS'),
+          },
+        ];
+      }
+      const total = next.reduce((acc, it) => acc + it.subtotal, 0);
+      setFindingPayload((p) => ({
+        ...p,
+        estimated_charge: total > 0 ? String(total) : '',
+        note:
+          next.length > 0
+            ? `Minibar: ${next.map((it) => `${it.quantity}x ${it.name} (@Rp ${it.unit_price.toLocaleString('id-ID')})`).join(', ')}`
+            : p.note,
+      }));
+      return next;
+    });
+  };
+
   const handleSubmitCheckoutInspection = async (
     task: HousekeepingTaskRecord,
     result: 'CLEAR' | 'ISSUE_FOUND',
@@ -517,17 +646,44 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
     try {
       setSubmittingId(task.id);
       setChecklistError(null);
+
+      const hasMinibarConsumed = mobileSelectedMinibarItems.length > 0;
+      const minibarTotal = mobileSelectedMinibarItems.reduce((sum, it) => sum + Number(it.subtotal || 0), 0);
+      const minibarSummary = hasMinibarConsumed
+        ? `Minibar: ${mobileSelectedMinibarItems.map((it) => `${it.quantity}x ${it.name} (@Rp ${it.unit_price.toLocaleString('id-ID')})`).join(', ')}`
+        : '';
+
+      const effectiveResult: 'CLEAR' | 'ISSUE_FOUND' = hasMinibarConsumed ? 'ISSUE_FOUND' : result;
+      const effectiveCode = hasMinibarConsumed && result === 'CLEAR' ? 'MINIBAR' : findingCode;
+      const effectiveNote =
+        hasMinibarConsumed && result === 'CLEAR'
+          ? minibarSummary
+          : hasMinibarConsumed && findingNote
+          ? `${minibarSummary} | ${findingNote}`
+          : findingNote || minibarSummary;
+      const effectiveCharge =
+        hasMinibarConsumed && result === 'CLEAR'
+          ? minibarTotal
+          : (Number(charge || 0) || 0) + (hasMinibarConsumed ? minibarTotal : 0);
+
       const res = await authenticatedFetch(`/api/housekeeping/tasks/${task.id}/complete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           property_id: propertyId,
-          inspection_result: result,
+          inspection_result: effectiveResult,
           actor_name: crewName,
           inspector_name: crewName,
-          issue_type: findingCode,
-          issue_note: findingNote,
-          estimated_charge: charge || 0
+          issue_type: effectiveCode,
+          issue_note: effectiveNote,
+          estimated_charge: effectiveCharge || 0,
+          minibar_items: hasMinibarConsumed
+            ? mobileSelectedMinibarItems.map((it) => ({
+                menu_item_id: it.menu_item_id,
+                quantity: it.quantity,
+                unit_price: it.unit_price,
+              }))
+            : undefined,
         })
       });
       let data: any = {};
@@ -569,15 +725,18 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
   // Open Inspection Detail for Checkout Check or Cleaning
   const openTaskInspection = (task: HousekeepingTaskRecord) => {
     setSelectedTask(task);
+    setMobileSelectedMinibarItems([]);
     loadChecklist(task.id);
+    loadMobileMinibarCatalog(task);
     setShowInspectionModal(true);
   };
 
   // Open Finding Reporter
   const openFindingReporter = (task: HousekeepingTaskRecord) => {
     setSelectedTask(task);
-    if (findingTypes.length > 0 && !findingPayload.finding_code) {
-      setFindingPayload(p => ({ ...p, finding_code: findingTypes[0].code }));
+    const nonMinibarTypes = findingTypes.filter((f) => f.code !== 'MINIBAR');
+    if (nonMinibarTypes.length > 0 && (!findingPayload.finding_code || findingPayload.finding_code === 'MINIBAR')) {
+      setFindingPayload(p => ({ ...p, finding_code: nonMinibarTypes[0].code }));
     }
     setShowFindingModal(true);
   };
@@ -1010,7 +1169,7 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
   };
 
   return (
-    <div className="space-y-3.5 pb-20 max-w-full overflow-x-hidden">
+    <div className="space-y-3.5 pb-28 max-w-full overflow-x-hidden">
       {/* Title & Quick Refresh */}
       <div className="flex items-center justify-between">
         <div>
@@ -1468,6 +1627,98 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
                   })}
                 </div>
               )}
+
+              {/* DEDICATED MINIBAR CHECKOUT CARD ON MOBILE (OUTSIDE ADA TEMUAN) */}
+              {selectedTask.task_type === 'CHECKOUT_ROOM_CHECK' && (
+                <div className="mt-3 p-3 rounded-2xl bg-amber-50/90 border border-amber-300 space-y-2 text-xs">
+                  <div>
+                    <div className="font-bold text-amber-950 flex items-center justify-between">
+                      <span className="flex items-center gap-1.5">
+                        <CupSoda className="w-4 h-4 text-amber-700" />
+                        <span>Pemeriksaan Minibar Kamar (Gudang HKP)</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-amber-800">Isi Kamar</span>
+                    </div>
+                    <p className="text-[10px] text-amber-800 mt-0.5">
+                      Tekan <strong>+</strong> pada produk minibar yang berkurang/diminum tamu.
+                    </p>
+                  </div>
+
+                  {mobileMinibarCatalog.length === 0 ? (
+                    <div className="p-2 rounded-xl bg-white/80 border border-amber-200 text-[11px] text-amber-900">
+                      Belum ada produk standar Minibar Berbayar untuk kamar ini.
+                    </div>
+                  ) : (
+                    <div className="bg-white rounded-xl border border-amber-200 divide-y divide-neutral-100 overflow-hidden">
+                      {mobileMinibarCatalog.map((c) => {
+                        const consumed = mobileSelectedMinibarItems.find(
+                          (it) => Number(it.menu_item_id) === Number(c.menu_item_id)
+                        );
+                        const consumedQty = consumed ? consumed.quantity : 0;
+                        const roomStockedQty = Number(c.stocked_qty ?? c.standard_qty ?? 0);
+
+                        return (
+                          <div
+                            key={c.menu_item_id}
+                            className={`p-2.5 flex items-center justify-between gap-2 ${
+                              consumedQty > 0 ? 'bg-amber-50/70' : 'bg-white'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-neutral-900 truncate">{c.name}</div>
+                              <div className="flex items-center gap-1.5 text-[10px] mt-0.5 flex-wrap">
+                                <span className="px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                                  Isi Kamar: {roomStockedQty} {c.base_unit_code || 'PCS'}
+                                </span>
+                                <span className="text-neutral-500 font-mono">
+                                  @ Rp {Number(c.unit_price || 0).toLocaleString('id-ID')}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustMobileMinibar(c, -1)}
+                                disabled={consumedQty <= 0}
+                                className="w-7 h-7 rounded-lg border border-neutral-300 bg-neutral-50 font-bold text-neutral-700 disabled:opacity-40"
+                              >
+                                -
+                              </button>
+                              <span
+                                className={`w-6 text-center font-bold ${
+                                  consumedQty > 0 ? 'text-rose-700' : 'text-neutral-600'
+                                }`}
+                              >
+                                {consumedQty}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustMobileMinibar(c, 1)}
+                                className="w-7 h-7 rounded-lg border border-amber-400 bg-amber-50 font-bold text-amber-900"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {mobileSelectedMinibarItems.length > 0 && (
+                    <div className="px-2.5 py-1.5 rounded-xl bg-amber-200/80 border border-amber-300 flex items-center justify-between font-bold text-amber-950 text-[11px]">
+                      <span>Total Minibar Berkurang:</span>
+                      <span className="font-mono">
+                        Rp{' '}
+                        {mobileSelectedMinibarItems
+                          .reduce((sum, it) => sum + Number(it.subtotal || 0), 0)
+                          .toLocaleString('id-ID')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Bottom Actions for Inspection */}
@@ -1483,7 +1734,7 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
                       className="py-3 px-3 rounded-xl font-bold text-xs bg-red-50 border border-red-300 text-red-800 hover:bg-red-100 active:scale-98 transition flex items-center justify-center gap-1.5 shadow-2xs cursor-pointer"
                     >
                       <AlertTriangle className="w-4 h-4 text-red-700" />
-                      <span>ADA TEMUAN</span>
+                      <span>TEMUAN FISIK</span>
                     </button>
 
                     <button
@@ -1501,7 +1752,11 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
                       ) : (
                         <CheckCircle2 className="w-4 h-4" />
                       )}
-                      <span>KAMAR AMAN</span>
+                      <span>
+                        {mobileSelectedMinibarItems.length > 0
+                          ? 'SELESAI + MINIBAR'
+                          : 'KAMAR AMAN'}
+                      </span>
                     </button>
                   </div>
 
@@ -1551,39 +1806,40 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
             </div>
 
             <div className="flex-1 overflow-y-auto space-y-3 text-xs pr-1">
-              {/* Dynamic Finding Catalog Chips */}
+              {/* Dynamic Finding Catalog Chips (Physical Room Findings) */}
               <div>
                 <label className="block text-neutral-700 font-bold mb-1.5">
-                  Jenis Temuan:
+                  Jenis Temuan Fisik Kamar:
                 </label>
                 {findingTypes.length === 0 ? (
                   <p className="text-neutral-400 text-xs">Memuat katalog jenis temuan...</p>
                 ) : (
                   <div className="grid grid-cols-2 gap-1.5">
-                    {findingTypes.map(f => (
-                      <button
-                        key={f.code}
-                        type="button"
-                        onClick={() => setFindingPayload(p => ({ ...p, finding_code: f.code }))}
-                        className={`p-2 rounded-xl text-left font-semibold transition cursor-pointer border ${
-                          findingPayload.finding_code === f.code
-                            ? 'bg-amber-500 text-neutral-950 border-amber-600 shadow-xs'
-                            : 'bg-neutral-50 text-neutral-700 border-neutral-200 hover:bg-neutral-100'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="truncate">{f.label}</span>
-                          {f.severity === 'CRITICAL' || f.severity === 'HIGH' ? (
-                            <span className="w-1.5 h-1.5 rounded-full bg-rose-600 shrink-0 ml-1" />
-                          ) : null}
-                        </div>
-                      </button>
-                    ))}
+                    {findingTypes
+                      .filter((f) => f.code !== 'MINIBAR')
+                      .map(f => (
+                        <button
+                          key={f.code}
+                          type="button"
+                          onClick={() => setFindingPayload(p => ({ ...p, finding_code: f.code }))}
+                          className={`p-2 rounded-xl text-left font-semibold transition cursor-pointer border ${
+                            findingPayload.finding_code === f.code
+                              ? 'bg-amber-500 text-neutral-950 border-amber-600 shadow-xs'
+                              : 'bg-neutral-50 text-neutral-700 border-neutral-200 hover:bg-neutral-100'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="truncate">{f.label}</span>
+                            {f.severity === 'CRITICAL' || f.severity === 'HIGH' ? (
+                              <span className="w-1.5 h-1.5 rounded-full bg-rose-600 shrink-0 ml-1" />
+                            ) : null}
+                          </div>
+                        </button>
+                      ))}
                   </div>
                 )}
               </div>
 
-              {/* Note Input */}
               <div>
                 <label className="block text-neutral-700 font-bold mb-1">
                   Keterangan / Deskripsi {selectedFindingTypeMeta?.note_required && <span className="text-red-600">* (Wajib Diisi)</span>}:
@@ -1939,6 +2195,129 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
                         </div>
                       );
                     })
+                  )}
+                </div>
+              </div>
+
+              {/* SECTION 1.5: COMPLIMENTARY & MINIBAR RESTOCK (ABOVE CLEANING NOTES) */}
+              <div className="p-3 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-2.5 text-xs">
+                <div>
+                  <div className="font-bold text-emerald-950 flex items-center gap-1.5">
+                    <Droplets className="w-4 h-4 text-emerald-700" />
+                    <span>Pengisian Complimentary &amp; Isi Minibar Kamar (Gudang HKP)</span>
+                  </div>
+                  <p className="text-[10px] text-emerald-800 mt-0.5">
+                    Sesuaikan jumlah complimentary &amp; isi kulkas minibar kamar sebelum klik Submit Selesai.
+                  </p>
+                </div>
+
+                {mobileLastCheckoutConsumption &&
+                  Array.isArray(mobileLastCheckoutConsumption.items) &&
+                  mobileLastCheckoutConsumption.items.length > 0 && (
+                    <div className="p-2 rounded-xl bg-amber-50 border border-amber-300 space-y-0.5">
+                      <div className="font-bold text-amber-950 text-[10px] flex items-center gap-1">
+                        <RefreshCw className="w-3 h-3 text-amber-700" />
+                        <span>Minibar Berkurang Saat Checkout Sebelumnya:</span>
+                      </div>
+                      <div className="text-[10px] text-amber-900 font-semibold">
+                        {mobileLastCheckoutConsumption.items.map((it: any) => `${it.quantity}x ${it.name}`).join(', ')}
+                      </div>
+                    </div>
+                  )}
+
+                {/* 1. Complimentary Gratis */}
+                <div className="bg-white rounded-xl border border-emerald-200 overflow-hidden">
+                  <div className="px-2.5 py-1.5 bg-emerald-100/70 border-b border-emerald-200 font-bold text-[10px] text-emerald-950 flex justify-between">
+                    <span>1. Complimentary Kamar (Gratis — Potong Stok HKP)</span>
+                    <span>Qty</span>
+                  </div>
+                  {mobileComplimentaryDefaults.length === 0 ? (
+                    <div className="p-2 text-center text-neutral-500 text-[11px]">
+                      Belum ada standar complimentary kamar.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-neutral-100">
+                      {mobileComplimentaryDefaults.map((def: any) => {
+                        const found = mobileComplimentaryItems.find(
+                          (it) => Number(it.menu_item_id) === Number(def.menu_item_id)
+                        );
+                        const qty = found ? found.quantity : 0;
+                        const itemName = String(def.item_name || def.name || '');
+                        return (
+                          <div key={def.menu_item_id} className="p-2 flex items-center justify-between gap-2">
+                            <div className="font-bold text-neutral-900 truncate flex-1">{itemName}</div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustMobileComplimentary(def, -1)}
+                                disabled={qty <= 0}
+                                className="w-7 h-7 rounded-lg border border-neutral-300 bg-neutral-50 font-bold text-neutral-700 disabled:opacity-40"
+                              >
+                                -
+                              </button>
+                              <span className="w-6 text-center font-bold text-emerald-900">{qty}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustMobileComplimentary(def, 1)}
+                                className="w-7 h-7 rounded-lg border border-emerald-400 bg-emerald-50 font-bold text-emerald-800"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* 2. Isi Kulkas Minibar Berbayar */}
+                <div className="bg-white rounded-xl border border-amber-200 overflow-hidden">
+                  <div className="px-2.5 py-1.5 bg-amber-100/70 border-b border-amber-200 font-bold text-[10px] text-amber-950 flex justify-between">
+                    <span>2. Isi Kulkas Minibar Berbayar di Kamar Ini</span>
+                    <span>Isi Kamar</span>
+                  </div>
+                  {mobileMinibarCatalog.length === 0 ? (
+                    <div className="p-2 text-center text-neutral-500 text-[11px]">
+                      Belum ada standar Minibar Berbayar untuk kamar ini.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-neutral-100">
+                      {mobileMinibarCatalog.map((def: any) => {
+                        const found = mobileStockedMinibarItems.find(
+                          (it) => Number(it.menu_item_id) === Number(def.menu_item_id)
+                        );
+                        const qty = found ? found.quantity : 0;
+                        return (
+                          <div key={def.menu_item_id} className="p-2 flex items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-neutral-900 truncate">{def.name}</div>
+                              <div className="text-[10px] text-neutral-500 font-mono">
+                                Rp {Number(def.unit_price || 0).toLocaleString('id-ID')}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustMobileStockedMinibar(def, -1)}
+                                disabled={qty <= 0}
+                                className="w-7 h-7 rounded-lg border border-neutral-300 bg-neutral-50 font-bold text-neutral-700 disabled:opacity-40"
+                              >
+                                -
+                              </button>
+                              <span className="w-6 text-center font-bold text-amber-900">{qty}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustMobileStockedMinibar(def, 1)}
+                                className="w-7 h-7 rounded-lg border border-amber-400 bg-amber-50 font-bold text-amber-900"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               </div>

@@ -26,6 +26,12 @@ import {
   UpdateChecklistTemplateItemPayload
 } from './housekeepingTypes';
 import { isFeatureEnabled } from '../features/featureService';
+import {
+  normalizeMinibarItemsList,
+  processCleaningComplimentaryAndRestock,
+  type MinibarConsumedItemInput,
+  type MinibarConsumedItemSnapshot
+} from './minibarWorkflowService';
 
 function hasRows(result: any): boolean {
   return Array.isArray(result?.rows) && result.rows.length > 0;
@@ -337,6 +343,121 @@ export async function snapshotTemplateToChecklist(
   return snapshotItems;
 }
 
+export async function syncActiveTasksWithChecklistTemplates(
+  client: PoolClient | Pool,
+  propertyId: number,
+  specificTaskId?: number | null
+): Promise<void> {
+  try {
+    const taskFilter = specificTaskId && Number.isInteger(Number(specificTaskId)) ? Number(specificTaskId) : null;
+
+    // 1. Remove checklist items from active (unfinished) tasks if their template item or template group was deleted, deactivated, or archived
+    await client.query(
+      `DELETE FROM housekeeping_task_checklist_items tci
+        USING housekeeping_tasks ht
+        WHERE tci.task_id = ht.id
+          AND ht.property_id = $1
+          AND ht.status IN ('REQUESTED', 'PENDING', 'ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS', 'BLOCKED')
+          AND COALESCE(ht.is_archived, FALSE) = FALSE
+          AND ($2::int IS NULL OR ht.id = $2)
+          AND (
+            (tci.template_item_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM checklist_template_items ti
+               WHERE ti.id = tci.template_item_id
+                 AND ti.is_active = TRUE
+                 AND COALESCE(ti.is_archived, FALSE) = FALSE
+            ))
+            OR
+            (COALESCE(tci.group_id, tci.source_group_id) IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM checklist_template_groups tg
+               WHERE tg.id = COALESCE(tci.group_id, tci.source_group_id)
+                 AND tg.is_active = TRUE
+                 AND COALESCE(tg.is_archived, FALSE) = FALSE
+            ))
+          )`,
+      [propertyId, taskFilter]
+    );
+
+    // 2. Sync label, required status, sort order, and group metadata on active task checklist items
+    await client.query(
+      `UPDATE housekeeping_task_checklist_items tci
+          SET label = ti.label,
+              is_required = ti.is_required,
+              requires_note = ti.requires_note,
+              requires_photo = ti.requires_photo,
+              sort_order = ti.sort_order,
+              group_id = ti.group_id,
+              source_group_id = ti.group_id,
+              group_code = tg.code,
+              group_name = COALESCE(tg.name, ti.section, tci.group_name),
+              group_sort_order = COALESCE(tg.sort_order, tci.group_sort_order, 10),
+              section = COALESCE(tg.name, ti.section, tci.section),
+              updated_at = NOW()
+         FROM housekeeping_tasks ht,
+              checklist_template_items ti
+         LEFT JOIN checklist_template_groups tg ON tg.id = ti.group_id
+        WHERE tci.task_id = ht.id
+          AND tci.template_item_id = ti.id
+          AND ht.property_id = $1
+          AND ht.status IN ('REQUESTED', 'PENDING', 'ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS', 'BLOCKED')
+          AND COALESCE(ht.is_archived, FALSE) = FALSE
+          AND ($2::int IS NULL OR ht.id = $2)
+          AND (
+            tci.label IS DISTINCT FROM ti.label
+            OR tci.is_required IS DISTINCT FROM ti.is_required
+            OR tci.sort_order IS DISTINCT FROM ti.sort_order
+            OR tci.group_name IS DISTINCT FROM COALESCE(tg.name, ti.section, tci.group_name)
+            OR tci.group_sort_order IS DISTINCT FROM COALESCE(tg.sort_order, tci.group_sort_order, 10)
+          )`,
+      [propertyId, taskFilter]
+    );
+
+    // 3. Insert newly added active template items into active tasks that already use that template
+    await client.query(
+      `INSERT INTO housekeeping_task_checklist_items (
+         task_id, template_item_id, group_id, source_group_id, group_code, group_name, group_sort_order,
+         section, label, sort_order, is_required, requires_note, requires_photo, is_completed, created_at, updated_at
+       )
+       SELECT DISTINCT
+         ht.id,
+         ti.id,
+         ti.group_id,
+         ti.group_id,
+         tg.code,
+         COALESCE(tg.name, ti.section, 'RUANGAN KAMAR'),
+         COALESCE(tg.sort_order, 10),
+         ti.section,
+         ti.label,
+         ti.sort_order,
+         ti.is_required,
+         ti.requires_note,
+         ti.requires_photo,
+         FALSE,
+         NOW(),
+         NOW()
+       FROM housekeeping_tasks ht
+       JOIN housekeeping_task_checklist_items existing_tci ON existing_tci.task_id = ht.id
+       JOIN checklist_template_items existing_ti ON existing_ti.id = existing_tci.template_item_id
+       JOIN checklist_template_items ti ON ti.template_id = existing_ti.template_id
+       LEFT JOIN checklist_template_groups tg ON tg.id = ti.group_id
+       WHERE ht.property_id = $1
+         AND ht.status IN ('REQUESTED', 'PENDING', 'ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS', 'BLOCKED')
+         AND COALESCE(ht.is_archived, FALSE) = FALSE
+         AND ($2::int IS NULL OR ht.id = $2)
+         AND ti.is_active = TRUE
+         AND COALESCE(ti.is_archived, FALSE) = FALSE
+         AND (ti.group_id IS NULL OR (tg.id IS NOT NULL AND tg.is_active = TRUE AND COALESCE(tg.is_archived, FALSE) = FALSE))
+         AND NOT EXISTS (
+           SELECT 1 FROM housekeeping_task_checklist_items check_tci
+            WHERE check_tci.task_id = ht.id AND check_tci.template_item_id = ti.id
+         )`,
+      [propertyId, taskFilter]
+    );
+  } catch (err) {
+    console.warn('[Housekeeping] Non-fatal checklist live-sync warning:', err);
+  }
+}
+
 export async function getTaskChecklistItems(
   client: PoolClient | Pool,
   propertyId: number,
@@ -348,6 +469,10 @@ export async function getTaskChecklistItems(
     throw Object.assign(new Error('Tugas housekeeping tidak ditemukan pada properti ini.'), { statusCode: 404, code: 'NOT_FOUND' });
   }
   const task = taskCheck.rows[0];
+
+  if (['REQUESTED', 'PENDING', 'ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS', 'BLOCKED'].includes(task.status) && !task.is_archived) {
+    await syncActiveTasksWithChecklistTemplates(client, propertyId, taskId);
+  }
 
   const res = await client.query(
     `SELECT * FROM housekeeping_task_checklist_items WHERE task_id = $1 ORDER BY COALESCE(group_sort_order, 0) ASC, sort_order ASC, id ASC`,
@@ -581,17 +706,95 @@ export async function getHousekeepingDailyOperations(
   client: PoolClient | Pool,
   propertyId: number,
   dateStr: string
-): Promise<{ metrics: HousekeepingDailyMetrics; tasks: HousekeepingTaskRecord[] }> {
-  // 1. Query rooms for property
+): Promise<{ metrics: HousekeepingDailyMetrics; tasks: HousekeepingTaskRecord[]; rooms?: any[] }> {
+  // 1. Query active rooms for property
   const roomsRes = await client.query(
-    `SELECT r.id, r.room_number, r.status, r.room_type_id, COALESCE(rt.name, r.name) as room_type_name
+    `SELECT r.id, r.room_number, r.status, r.room_type_id, COALESCE(rt.name, r.name) as room_type_name,
+            r.last_cleaned_by_name, r.last_cleaned_at, r.last_inspected_by_name, r.last_inspected_at
      FROM rooms r
      LEFT JOIN room_types rt ON rt.id = r.room_type_id
      WHERE r.property_id = $1
+       AND COALESCE(r.is_active, TRUE) = TRUE
      ORDER BY r.room_number ASC`,
     [propertyId]
   );
   const rooms = roomsRes.rows;
+
+  // Backfill recent cleaner & inspector for rooms where columns are null
+  try {
+    const recentCleaningRes = await client.query(
+      `SELECT DISTINCT ON (room_id) room_id,
+              COALESCE(cleaned_by_name, cleaning_note_by, assigned_user_name_snapshot) AS cleaner,
+              completed_at
+       FROM housekeeping_tasks
+       WHERE property_id = $1
+         AND task_type IN ('ROOM_CLEANING', 'DEEP_CLEAN', 'STAYOVER_CLEANING', 'VIP_ROOM_PREPARATION')
+         AND status IN ('DONE', 'VERIFIED')
+         AND room_id IS NOT NULL
+       ORDER BY room_id, completed_at DESC NULLS LAST, id DESC`,
+      [propertyId]
+    );
+    const recentCleanerByRoom = new Map<number, any>();
+    for (const c of recentCleaningRes.rows) {
+      if (c.cleaner && !['HOUSEKEEPING STAFF', 'STAFF', 'SYSTEM', 'SYSTEM (DIRTY EVENT)', 'SYSTEM (CHECKOUT TRIGGER)'].includes(String(c.cleaner).trim().toUpperCase())) {
+        recentCleanerByRoom.set(Number(c.room_id), c);
+      }
+    }
+
+    const recentInspRes = await client.query(
+      `SELECT DISTINCT ON (room_id) room_id,
+              COALESCE(inspected_by_name, assigned_user_name_snapshot) AS inspector,
+              completed_at
+       FROM housekeeping_tasks
+       WHERE property_id = $1
+         AND task_type = 'FINAL_INSPECTION'
+         AND status IN ('DONE', 'VERIFIED')
+         AND room_id IS NOT NULL
+       ORDER BY room_id, completed_at DESC NULLS LAST, id DESC`,
+      [propertyId]
+    );
+    const recentInspectorByRoom = new Map<number, any>();
+    for (const ins of recentInspRes.rows) {
+      if (ins.inspector && !['HOUSEKEEPING STAFF', 'STAFF', 'SYSTEM'].includes(String(ins.inspector).trim().toUpperCase())) {
+        recentInspectorByRoom.set(Number(ins.room_id), ins);
+      }
+    }
+
+    const recentRestockRes = await client.query(
+      `SELECT DISTINCT ON (room_id) room_id,
+              complimentary_restock_meta,
+              completed_at,
+              updated_at
+       FROM housekeeping_tasks
+       WHERE property_id = $1
+         AND room_id IS NOT NULL
+         AND complimentary_restock_meta IS NOT NULL
+       ORDER BY room_id, COALESCE(completed_at, updated_at) DESC NULLS LAST, id DESC`,
+      [propertyId]
+    );
+    const recentRestockByRoom = new Map<number, any>();
+    for (const rr of recentRestockRes.rows) {
+      if (rr.complimentary_restock_meta) {
+        recentRestockByRoom.set(Number(rr.room_id), rr.complimentary_restock_meta);
+      }
+    }
+
+    for (const r of rooms) {
+      const rid = Number(r.id);
+      if (!r.last_cleaned_by_name && recentCleanerByRoom.has(rid)) {
+        r.last_cleaned_by_name = recentCleanerByRoom.get(rid).cleaner;
+        r.last_cleaned_at = recentCleanerByRoom.get(rid).completed_at;
+      }
+      if (!r.last_inspected_by_name && recentInspectorByRoom.has(rid)) {
+        r.last_inspected_by_name = recentInspectorByRoom.get(rid).inspector;
+        r.last_inspected_at = recentInspectorByRoom.get(rid).completed_at;
+      }
+      r.complimentary_restock_meta = recentRestockByRoom.get(rid) || null;
+    }
+  } catch (backfillErr) {
+    // Non-fatal if legacy migration is in progress
+  }
+
   const roomMap = new Map<number, any>();
   const roomByNumberMap = new Map<string, any>();
   for (const r of rooms) {
@@ -654,6 +857,7 @@ export async function getHousekeepingDailyOperations(
   let checklistItemsMap = new Map<number, TaskChecklistItem[]>();
 
   if (taskIds.length > 0) {
+    await syncActiveTasksWithChecklistTemplates(client, propertyId);
     const itemsRes = await client.query(
       `SELECT * FROM housekeeping_task_checklist_items WHERE task_id = ANY($1::int[]) ORDER BY sort_order ASC, id ASC`,
       [taskIds]
@@ -688,11 +892,21 @@ export async function getHousekeepingDailyOperations(
 
     const roomId = targetRoom ? Number(targetRoom.id) : (t.room_id ? Number(t.room_id) : null);
     const nextArr = roomId ? arrivalsByRoom.get(roomId) : null;
+    const isCleanTask = ['ROOM_CLEANING', 'DEEP_CLEAN', 'STAYOVER_CLEANING', 'VIP_ROOM_PREPARATION', 'CHECKOUT_ROOM_CHECK'].includes(t.task_type);
+    const isInspTask = t.task_type === 'FINAL_INSPECTION';
+
+    const cleanedBy = t.cleaned_by_name || (isCleanTask ? t.assigned_user_name_snapshot : (targetRoom?.last_cleaned_by_name || null));
+    const inspectedBy = t.inspected_by_name || (isInspTask ? t.assigned_user_name_snapshot : (targetRoom?.last_inspected_by_name || null));
 
     return {
       ...t,
+      cleaned_by_name: cleanedBy,
+      inspected_by_name: inspectedBy,
+      last_cleaned_at: targetRoom?.last_cleaned_at || null,
+      last_inspected_at: targetRoom?.last_inspected_at || null,
       room_status: targetRoom ? targetRoom.status : null,
       room_type_name: targetRoom ? targetRoom.room_type_name : null,
+      complimentary_restock_meta: t.complimentary_restock_meta || targetRoom?.complimentary_restock_meta || null,
       next_arrival: nextArr ? {
         reservation_id: nextArr.id,
         guest_name: nextArr.guest_name,
@@ -724,15 +938,39 @@ export async function getHousekeepingDailyOperations(
   );
   const activeFindingRoomIds = new Set<number>(activeFindingsRoomsRes.rows.map((r: any) => Number(r.room_id)));
 
+  // Query rooms with active room_operational_blocks overlapping dateStr
+  const activeBlocksRes = await client.query(
+    `SELECT id, room_id, block_type, to_char(start_date, 'YYYY-MM-DD') AS start_date,
+            to_char(end_date, 'YYYY-MM-DD') AS end_date, reason, status, created_by
+     FROM room_operational_blocks
+     WHERE property_id = $1
+       AND status = 'ACTIVE'
+       AND start_date <= $2::date
+       AND end_date > $2::date
+     ORDER BY id DESC`,
+    [propertyId, dateStr]
+  );
+  const activeBlockByRoom = new Map<number, any>();
+  for (const b of activeBlocksRes.rows) {
+    const rid = Number(b.room_id);
+    if (!activeBlockByRoom.has(rid)) {
+      activeBlockByRoom.set(rid, b);
+    }
+  }
+
   for (const r of rooms) {
     const s = String(r.status || '').toUpperCase();
     const hasActiveFinding = activeFindingRoomIds.has(Number(r.id));
-    if (s === 'VACANT_DIRTY' || s === 'OCCUPIED_DIRTY') dirtyCount++;
+    const activeBlock = activeBlockByRoom.get(Number(r.id)) || null;
+    r.active_block = activeBlock;
+    r.has_active_finding = hasActiveFinding;
+
+    if (s === 'VACANT_DIRTY' || s === 'OCCUPIED_DIRTY' || s === 'DIRTY') dirtyCount++;
     else if (s === 'CLEANING') cleaningCount++;
     else if (s === 'VACANT_CLEAN') vacantCleanCount++;
     else if (s === 'INSPECTED') inspectedCount++;
 
-    if (s === 'OUT_OF_ORDER' || s === 'OUT_OF_SERVICE' || s === 'MAINTENANCE' || s === 'REPAIR' || hasActiveFinding) {
+    if (s === 'OUT_OF_ORDER' || s === 'OUT_OF_SERVICE' || s === 'MAINTENANCE' || s === 'REPAIR' || hasActiveFinding || activeBlock) {
       maintenanceCount++;
     }
   }
@@ -763,7 +1001,8 @@ export async function getHousekeepingDailyOperations(
       priority_turnover: priorityTurnoverCount,
       maintenance: maintenanceCount
     },
-    tasks: enrichedTasks
+    tasks: enrichedTasks,
+    rooms
   };
 }
 
@@ -1211,7 +1450,13 @@ export async function acknowledgeHousekeepingTask(
     `UPDATE housekeeping_tasks
      SET status = 'ACKNOWLEDGED',
          acknowledged_at = COALESCE(acknowledged_at, NOW()),
-         assigned_user_name_snapshot = COALESCE(assigned_user_name_snapshot, $1),
+         assigned_user_name_snapshot = CASE
+           WHEN assigned_user_name_snapshot IS NULL
+             OR TRIM(assigned_user_name_snapshot) = ''
+             OR UPPER(TRIM(assigned_user_name_snapshot)) IN ('HOUSEKEEPING STAFF', 'STAFF', 'SYSTEM', 'SYSTEM (DIRTY EVENT)', 'SYSTEM (CHECKOUT TRIGGER)')
+           THEN COALESCE($1, assigned_user_name_snapshot)
+           ELSE assigned_user_name_snapshot
+         END,
          updated_at = NOW()
      WHERE id = $2
      RETURNING *`,
@@ -1249,7 +1494,18 @@ export async function startHousekeepingTask(
     `UPDATE housekeeping_tasks
      SET status = 'IN_PROGRESS',
          started_at = COALESCE(started_at, NOW()),
-         assigned_user_name_snapshot = COALESCE(assigned_user_name_snapshot, $1),
+         assigned_user_name_snapshot = CASE
+           WHEN assigned_user_name_snapshot IS NULL
+             OR TRIM(assigned_user_name_snapshot) = ''
+             OR UPPER(TRIM(assigned_user_name_snapshot)) IN ('HOUSEKEEPING STAFF', 'STAFF', 'SYSTEM', 'SYSTEM (DIRTY EVENT)', 'SYSTEM (CHECKOUT TRIGGER)')
+           THEN COALESCE($1, assigned_user_name_snapshot)
+           ELSE assigned_user_name_snapshot
+         END,
+         cleaned_by_name = CASE
+           WHEN task_type IN ('ROOM_CLEANING', 'DEEP_CLEAN', 'STAYOVER_CLEANING', 'VIP_ROOM_PREPARATION', 'CHECKOUT_ROOM_CHECK')
+           THEN COALESCE($1, cleaned_by_name, assigned_user_name_snapshot)
+           ELSE cleaned_by_name
+         END,
          updated_at = NOW()
      WHERE id = $2
      RETURNING *`,
@@ -1451,6 +1707,9 @@ export async function completeHousekeepingTask(
     issue_type?: HkIssueType | null;
     issue_note?: string | null;
     estimated_charge?: number | null;
+    minibar_items?: MinibarConsumedItemInput[] | null;
+    complimentary_items?: MinibarConsumedItemInput[] | null;
+    stocked_minibar_items?: MinibarConsumedItemInput[] | null;
   } = {};
   let actor: { id?: number; name?: string; role?: string } | undefined;
 
@@ -1520,6 +1779,50 @@ export async function completeHousekeepingTask(
   const completionNote = payload.completion_note || cleaningNote || null;
 
   if (task.task_type === 'CHECKOUT_ROOM_CHECK') {
+    let normalizedMinibarItems: MinibarConsumedItemSnapshot[] = [];
+    if (Array.isArray(payload.minibar_items) && payload.minibar_items.length > 0) {
+      await client.query('SAVEPOINT sp_hk_norm_minibar');
+      try {
+        normalizedMinibarItems = await normalizeMinibarItemsList(
+          client,
+          propertyId,
+          payload.minibar_items,
+          'PAID_MINIBAR'
+        );
+        await client.query('RELEASE SAVEPOINT sp_hk_norm_minibar');
+      } catch {
+        await client.query('ROLLBACK TO SAVEPOINT sp_hk_norm_minibar').catch(() => {});
+      }
+    }
+
+    if (normalizedMinibarItems.length > 0) {
+      inspectionResult = 'ISSUE_FOUND';
+      if (!issueType) issueType = 'MINIBAR';
+      const minibarTotal = normalizedMinibarItems.reduce((sum, it) => sum + it.subtotal, 0);
+      const minibarNoteSummary = `Minibar: ${normalizedMinibarItems
+        .map((it) => `${it.quantity}x ${it.name} (@Rp ${it.unit_price.toLocaleString('id-ID')})`)
+        .join(', ')}`;
+      if (!issueNote || issueNote.trim().length === 0) {
+        issueNote = minibarNoteSummary;
+      }
+      if (!estimatedCharge || Number(estimatedCharge) <= 0) {
+        estimatedCharge = minibarTotal;
+      }
+      await client.query('SAVEPOINT sp_hk_save_minibar_json');
+      try {
+        await client.query(
+          `UPDATE housekeeping_tasks
+              SET minibar_items_json = $1::jsonb,
+                  minibar_billing_status = 'PENDING_FO_CONFIRMATION'
+            WHERE id = $2 AND property_id = $3`,
+          [JSON.stringify(normalizedMinibarItems), taskId, propertyId]
+        );
+        await client.query('RELEASE SAVEPOINT sp_hk_save_minibar_json');
+      } catch {
+        await client.query('ROLLBACK TO SAVEPOINT sp_hk_save_minibar_json').catch(() => {});
+      }
+    }
+
     if (!inspectionResult) {
       inspectionResult = 'CLEAR';
     }
@@ -1556,11 +1859,30 @@ export async function completeHousekeepingTask(
   const updateRes = await client.query(
     `UPDATE housekeeping_tasks
      SET status = $1,
+         acknowledged_at = COALESCE(acknowledged_at, NOW()),
+         started_at = COALESCE(started_at, NOW()),
          completed_at = NOW(),
          completion_note = COALESCE($2, completion_note),
          cleaning_note = COALESCE($3, cleaning_note),
          cleaning_note_by = CASE WHEN $3 IS NOT NULL THEN $4 ELSE cleaning_note_by END,
          cleaning_note_at = CASE WHEN $3 IS NOT NULL THEN NOW() ELSE cleaning_note_at END,
+         assigned_user_name_snapshot = CASE
+           WHEN assigned_user_name_snapshot IS NULL
+             OR TRIM(assigned_user_name_snapshot) = ''
+             OR UPPER(TRIM(assigned_user_name_snapshot)) IN ('HOUSEKEEPING STAFF', 'STAFF', 'SYSTEM', 'SYSTEM (DIRTY EVENT)', 'SYSTEM (CHECKOUT TRIGGER)')
+           THEN COALESCE($4, assigned_user_name_snapshot)
+           ELSE assigned_user_name_snapshot
+         END,
+         cleaned_by_name = CASE
+           WHEN task_type IN ('ROOM_CLEANING', 'DEEP_CLEAN', 'VIP_ROOM_PREPARATION', 'STAYOVER_CLEANING', 'CHECKOUT_ROOM_CHECK')
+           THEN COALESCE($4, cleaned_by_name, assigned_user_name_snapshot)
+           ELSE cleaned_by_name
+         END,
+         inspected_by_name = CASE
+           WHEN task_type = 'FINAL_INSPECTION'
+           THEN COALESCE($4, inspected_by_name, assigned_user_name_snapshot)
+           ELSE inspected_by_name
+         END,
          inspection_result = $5,
          issue_type = $6,
          issue_note = $7,
@@ -1576,7 +1898,31 @@ export async function completeHousekeepingTask(
   if (task.room_id) {
     const roomId = Number(task.room_id);
 
-    if (task.task_type === 'ROOM_CLEANING' || task.task_type === 'DEEP_CLEAN' || task.task_type === 'VIP_ROOM_PREPARATION') {
+    if (task.task_type === 'ROOM_CLEANING' || task.task_type === 'DEEP_CLEAN' || task.task_type === 'VIP_ROOM_PREPARATION' || task.task_type === 'STAYOVER_CLEANING') {
+      // Automatically process Complimentary Mineral Water & Minibar Restock from HKP
+      await client.query('SAVEPOINT sp_hk_comp_restock');
+      try {
+        await processCleaningComplimentaryAndRestock(client, {
+          propertyId,
+          taskId,
+          roomId,
+          roomNumber: task.room_number || null,
+          explicitComplimentaryItems: payload.complimentary_items !== undefined ? payload.complimentary_items : null,
+          explicitStockedMinibarItems:
+            payload.stocked_minibar_items !== undefined
+              ? payload.stocked_minibar_items
+              : payload.minibar_items !== undefined
+              ? payload.minibar_items
+              : null,
+          actorUserId: actor?.id ? String(actor.id) : null,
+          actorName: cleaningNoteBy,
+        });
+        await client.query('RELEASE SAVEPOINT sp_hk_comp_restock');
+      } catch (compErr) {
+        await client.query('ROLLBACK TO SAVEPOINT sp_hk_comp_restock').catch(() => {});
+        console.warn(`[Housekeeping] Non-fatal complimentary HKP deduction warning for task #${taskId}:`, compErr);
+      }
+
       // Check if stayover / in-house guest exists
       const inHouseRes = await client.query(
         `SELECT 1 FROM reservations
@@ -1585,7 +1931,10 @@ export async function completeHousekeepingTask(
         [roomId]
       );
       const targetRoomStatus = hasRows(inHouseRes) ? 'OCCUPIED_CLEAN' : 'VACANT_CLEAN';
-      await client.query('UPDATE rooms SET status = $1 WHERE id = $2 AND property_id = $3', [targetRoomStatus, roomId, propertyId]);
+      await client.query(
+        'UPDATE rooms SET status = $1, last_cleaned_by_name = $2, last_cleaned_at = NOW() WHERE id = $3 AND property_id = $4',
+        [targetRoomStatus, cleaningNoteBy, roomId, propertyId]
+      );
 
       await client.query(
         `INSERT INTO audit_logs (module, action, entity, record_id, new_value, correlation_id, property_id)
@@ -1628,11 +1977,15 @@ export async function completeHousekeepingTask(
       }
     } else if (task.task_type === 'FINAL_INSPECTION') {
       if (inspectionResult === 'PASS') {
-        await client.query('UPDATE rooms SET status = $1 WHERE id = $2 AND property_id = $3', ['INSPECTED', roomId, propertyId]);
+        const inspectorName = actor?.name || cleaningNoteBy || 'Supervisor';
+        await client.query(
+          'UPDATE rooms SET status = $1, last_inspected_by_name = $2, last_inspected_at = NOW() WHERE id = $3 AND property_id = $4',
+          ['INSPECTED', inspectorName, roomId, propertyId]
+        );
         await client.query(
           `INSERT INTO audit_logs (module, action, entity, record_id, new_value, correlation_id, property_id)
            VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          ['HOUSEKEEPING', 'ROOM_INSPECTION_PASSED', 'ROOM', String(roomId), JSON.stringify({ status: 'INSPECTED', task_id: taskId }), actor?.name || 'Supervisor', propertyId]
+          ['HOUSEKEEPING', 'ROOM_INSPECTION_PASSED', 'ROOM', String(roomId), JSON.stringify({ status: 'INSPECTED', task_id: taskId }), inspectorName, propertyId]
         );
       } else if (inspectionResult === 'RETURN_TO_CLEANING') {
         await client.query('UPDATE rooms SET status = $1 WHERE id = $2 AND property_id = $3', ['VACANT_DIRTY', roomId, propertyId]);
@@ -2710,6 +3063,8 @@ export async function updateChecklistTemplateGroup(
     ['HOUSEKEEPING', 'HK_TEMPLATE_GROUP_UPDATED', 'TEMPLATE_GROUP', String(groupId), JSON.stringify(updated), actor?.name || 'Admin', propertyId]
   );
 
+  await syncActiveTasksWithChecklistTemplates(client, propertyId);
+
   return updated;
 }
 
@@ -2756,6 +3111,8 @@ export async function deleteChecklistTemplateGroup(
       ['HOUSEKEEPING', 'HK_TEMPLATE_GROUP_ARCHIVED', 'TEMPLATE_GROUP', String(groupId), JSON.stringify({ is_archived: true, is_active: false }), actor?.name || 'Admin', propertyId]
     );
 
+    await syncActiveTasksWithChecklistTemplates(client, propertyId);
+
     return {
       success: true,
       archived: true,
@@ -2773,6 +3130,8 @@ export async function deleteChecklistTemplateGroup(
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
     ['HOUSEKEEPING', 'HK_TEMPLATE_GROUP_DELETED', 'TEMPLATE_GROUP', String(groupId), JSON.stringify({ deleted: true }), actor?.name || 'Admin', propertyId]
   );
+
+  await syncActiveTasksWithChecklistTemplates(client, propertyId);
 
   return {
     success: true,
@@ -2894,6 +3253,8 @@ export async function addChecklistTemplateItem(
     ['HOUSEKEEPING', 'HK_TEMPLATE_ITEM_CREATED', 'TEMPLATE_ITEM', String(created.id), JSON.stringify(created), actor?.name || 'Admin', propertyId]
   );
 
+  await syncActiveTasksWithChecklistTemplates(client, propertyId);
+
   return created;
 }
 
@@ -2955,6 +3316,8 @@ export async function updateChecklistTemplateItem(
     ['HOUSEKEEPING', 'HK_TEMPLATE_ITEM_UPDATED', 'TEMPLATE_ITEM', String(itemId), JSON.stringify(updated), actor?.name || 'Admin', propertyId]
   );
 
+  await syncActiveTasksWithChecklistTemplates(client, propertyId);
+
   return updated;
 }
 
@@ -2992,6 +3355,7 @@ export async function deleteChecklistTemplateItem(
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       ['HOUSEKEEPING', 'HK_TEMPLATE_ITEM_ARCHIVED', 'TEMPLATE_ITEM', String(itemId), JSON.stringify({ is_archived: true, is_active: false }), actor?.name || 'Admin', propertyId]
     );
+    await syncActiveTasksWithChecklistTemplates(client, propertyId);
     return { success: true, archived: true, deleted: false, deactivated: true, message: 'Butir checklist telah diarsipkan karena memiliki riwayat tugas operasional.' };
   }
 
@@ -3006,6 +3370,8 @@ export async function deleteChecklistTemplateItem(
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
     ['HOUSEKEEPING', 'HK_TEMPLATE_ITEM_DELETED', 'TEMPLATE_ITEM', String(itemId), JSON.stringify({ deleted: true }), actor?.name || 'Admin', propertyId]
   );
+
+  await syncActiveTasksWithChecklistTemplates(client, propertyId);
 
   return { success: true, archived: false, deleted: true, message: 'Butir checklist berhasil dihapus permanen.' };
 }
