@@ -48,6 +48,7 @@ import type { TransactionRow } from '../transactions/transactionTypes';
 import { computeRequestHash } from '../../utils/hash';
 import { propertyQrisImageExists } from '../propertyPaymentInstructions/qrisImageStorage';
 import { deductStockForPosSale, type PosSaleStockDeductionResult } from './stockInventoryService';
+import { recalculateReservationFinancials } from '../stayCharges/stayChargesService';
 
 // =============================================================================
 // Error type
@@ -85,7 +86,7 @@ function isPosOrderUniqueViolation(err: unknown): boolean {
 // =============================================================================
 
 /** Payment methods supported by POS settlement. */
-export const POS_SUPPORTED_METHODS = ['CASH', 'QRIS', 'TRANSFER', 'DEBIT'] as const;
+export const POS_SUPPORTED_METHODS = ['CASH', 'QRIS', 'TRANSFER', 'DEBIT', 'COMPLIMENTARY'] as const;
 export type PosPaymentMethod = (typeof POS_SUPPORTED_METHODS)[number];
 
 /**
@@ -103,6 +104,10 @@ export interface PosMethodSpecificInput {
   cashReceived?: number | string | null;
   /** Reference code (QRIS VA / transfer ref / EDC slip). Optional. */
   paymentReference?: string | null;
+  complimentaryEmployeeId?: number | null;
+  complimentaryPin?: string | null;
+  complimentaryCategory?: string | null;
+  complimentaryGuestNameOrNote?: string | null;
 }
 
 export interface PayPosOrderCashInput {
@@ -226,6 +231,9 @@ function computeMethodFingerprint(
     if (cashReceived != null) {
       payload.cash_received = cashReceived;
     }
+  } else if (paymentMethod === 'COMPLIMENTARY') {
+    if (methodInput.complimentaryEmployeeId != null) payload.complimentary_employee_id = methodInput.complimentaryEmployeeId;
+    if (methodInput.complimentaryCategory != null) payload.complimentary_category = methodInput.complimentaryCategory;
   } else {
     const ref = (methodInput.paymentReference ?? '').trim();
     if (ref) {
@@ -265,7 +273,7 @@ async function validateMethodConfig(
   propertyId: number,
   paymentMethod: string
 ): Promise<void> {
-  if (paymentMethod === 'CASH') return;
+  if (paymentMethod === 'CASH' || paymentMethod === 'COMPLIMENTARY') return;
 
   const cfgRes = await client.query(
     `SELECT qris_enabled, qris_merchant_id, qris_image_path,
@@ -705,22 +713,7 @@ export async function payPosOrder(
       );
     }
 
-    // Room Charge guard
-    const billedFolioQ = await poolClient.query(
-      `SELECT 1 FROM folio_entries
-       WHERE property_id = $1 AND source_type = 'POS_ORDER' AND source_id = $2 AND is_voided = FALSE
-       LIMIT 1`,
-      [propertyId, String(orderId)]
-    );
-    if (orderStatus === 'BILLED_TO_ROOM' || (billedFolioQ.rowCount ?? 0) > 0) {
-      throw new PosSettlementError(
-        409,
-        'ALREADY_BILLED_TO_ROOM',
-        `POS order #${orderId} sudah ditagihkan ke folio kamar`
-      );
-    }
-
-    // â”€â”€ Legacy payment guard â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── Legacy payment guard ───────────────────────────────────────────
     const legacyPayQ = await poolClient.query(
       `SELECT EXISTS(
          SELECT 1 FROM payment_transactions pt
@@ -744,13 +737,55 @@ export async function payPosOrder(
       );
     }
 
-    // â”€â”€ Validasi order payable â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    if (orderStatus !== 'OPEN') {
+    // ── Validasi order payable (OPEN atau BILLED_TO_ROOM) ──────────────
+    if (orderStatus !== 'OPEN' && orderStatus !== 'BILLED_TO_ROOM') {
       throw new PosSettlementError(
         409,
         'ORDER_NOT_PAYABLE',
-        `POS order #${orderId} berstatus ${orderStatus || 'UNKNOWN'}; hanya status OPEN yang dapat dibayar`
+        `POS order #${orderId} berstatus ${orderStatus || 'UNKNOWN'}; hanya status OPEN atau BILLED_TO_ROOM yang dapat dibayar`
       );
+    }
+
+    // Bila order sebelumnya ditagihkan ke kamar (BILLED_TO_ROOM), lepaskan beban folio kamar
+    // agar tidak terjadi tagihan ganda di folio saat dibayar langsung lewat POS.
+    const billedFolioQ = await poolClient.query(
+      `SELECT id, reservation_id FROM folio_entries
+       WHERE property_id = $1 AND source_type = 'POS_ORDER' AND source_id = $2
+       FOR UPDATE`,
+      [propertyId, String(orderId)]
+    );
+    if ((billedFolioQ.rowCount ?? 0) > 0) {
+      const affectedResIds = new Set<number>();
+      for (const fRow of billedFolioQ.rows) {
+        const folioId = Number(fRow.id);
+        if (fRow.reservation_id) {
+          affectedResIds.add(Number(fRow.reservation_id));
+        }
+        await poolClient.query(
+          `UPDATE transactions
+              SET transaction_status = 'VOIDED',
+                  deleted_at = COALESCE(deleted_at, NOW()),
+                  deleted_by_user_id = COALESCE(deleted_by_user_id, $1),
+                  deleted_by_name_snapshot = COALESCE(deleted_by_name_snapshot, $2),
+                  delete_reason = COALESCE(delete_reason, 'POS Order dilunasi langsung melalui POS'),
+                  updated_at = NOW()
+            WHERE property_id = $3
+              AND source_type = 'FOLIO'
+              AND source_id = $4`,
+          [input.actorUserId ?? null, input.actorName ?? 'Staff POS', propertyId, String(folioId)]
+        );
+        await poolClient.query(
+          `DELETE FROM folio_entries
+            WHERE id = $1 AND property_id = $2
+              AND NOT EXISTS (SELECT 1 FROM folio_entries rev WHERE rev.reversal_of_entry_id = $1)`,
+          [folioId, propertyId]
+        );
+      }
+      for (const resId of affectedResIds) {
+        if (Number.isInteger(resId) && resId > 0) {
+          await recalculateReservationFinancials(poolClient, resId, propertyId);
+        }
+      }
     }
     if (!Number.isFinite(orderAmount) || orderAmount <= 0) {
       throw new PosSettlementError(
@@ -774,6 +809,95 @@ export async function payPosOrder(
 
     // â”€â”€ Validasi konfigurasi metode non-CASH per properti â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     await validateMethodConfig(poolClient, propertyId, paymentMethod);
+
+    let complimentaryStaffName = '';
+    if (paymentMethod === 'COMPLIMENTARY') {
+      const empId = Number(methodInput.complimentaryEmployeeId);
+      if (!Number.isInteger(empId) || empId <= 0) {
+        throw new PosSettlementError(
+          422,
+          'COMPLIMENTARY_EMPLOYEE_REQUIRED',
+          'Pilih karyawan yang bertanggung jawab atas kuota pemakaian komplimentari'
+        );
+      }
+      const empQ = await poolClient.query(
+        `SELECT id, full_name, complimentary_quota_enabled, complimentary_quota_limit, complimentary_pin
+         FROM hr_employees
+         WHERE id = $1 AND property_id = $2
+         LIMIT 1`,
+        [empId, propertyId]
+      );
+      if ((empQ.rowCount ?? 0) === 0) {
+        throw new PosSettlementError(404, 'EMPLOYEE_NOT_FOUND', 'Karyawan yang dipilih tidak ditemukan');
+      }
+      const emp = empQ.rows[0];
+      complimentaryStaffName = emp.full_name;
+      if (!emp.complimentary_quota_enabled) {
+        throw new PosSettlementError(
+          422,
+          'COMPLIMENTARY_QUOTA_DISABLED',
+          `Karyawan ${emp.full_name} belum diaktifkan kuota komplimentarinya`
+        );
+      }
+
+      if (emp.complimentary_pin && String(emp.complimentary_pin).trim() !== '') {
+        const inputPin = String(methodInput.complimentaryPin ?? '').trim();
+        if (!inputPin) {
+          throw new PosSettlementError(
+            401,
+            'COMPLIMENTARY_PIN_REQUIRED',
+            'PIN otorisasi karyawan wajib diisi untuk menggunakan kuota komplimentari'
+          );
+        }
+        if (inputPin !== String(emp.complimentary_pin).trim()) {
+          throw new PosSettlementError(
+            401,
+            'COMPLIMENTARY_PIN_INVALID',
+            'PIN otorisasi karyawan salah. Transaksi diblokir.'
+          );
+        }
+      }
+
+      const usageQ = await poolClient.query(
+        `SELECT COALESCE(SUM(cu.amount), 0)::numeric AS used_amount
+         FROM pos_complimentary_usages cu
+         LEFT JOIN pos_orders po ON po.id = cu.pos_order_id
+         WHERE cu.employee_id = $1
+           AND cu.usage_month = to_char(CURRENT_DATE, 'YYYY-MM')
+           AND cu.status = 'ACTIVE'
+           AND (po.id IS NULL OR po.status NOT IN ('VOIDED', 'CANCELLED'))`,
+        [empId]
+      );
+      const usedAmount = Number(usageQ.rows[0]?.used_amount || 0);
+      const limitAmount = Number(emp.complimentary_quota_limit || 0);
+      const remainingQuota = Math.max(0, limitAmount - usedAmount);
+
+      if (orderAmount > remainingQuota) {
+        throw new PosSettlementError(
+          422,
+          'COMPLIMENTARY_QUOTA_EXCEEDED',
+          `Sisa kuota komplimentari karyawan ${emp.full_name} tidak mencukupi (Sisa: Rp ${remainingQuota.toLocaleString('id-ID')}, Tagihan: Rp ${orderAmount.toLocaleString('id-ID')}). Transaksi diblokir.`
+        );
+      }
+
+      await poolClient.query(
+        `INSERT INTO pos_complimentary_usages (
+           property_id, employee_id, pos_order_id, amount,
+           category, guest_name_or_note, usage_month, status, created_at
+         ) VALUES (
+           $1, $2, $3, $4,
+           $5, $6, to_char(CURRENT_DATE, 'YYYY-MM'), 'ACTIVE', CURRENT_TIMESTAMP
+         )`,
+        [
+          propertyId,
+          empId,
+          orderId,
+          orderAmount,
+          methodInput.complimentaryCategory || 'Operasional',
+          methodInput.complimentaryGuestNameOrNote || null,
+        ]
+      );
+    }
 
     // 1) UPDATE order â†’ PAID
     await poolClient.query(
@@ -841,6 +965,8 @@ export async function payPosOrder(
     const paymentReference =
       paymentMethod === 'CASH'
         ? null
+        : paymentMethod === 'COMPLIMENTARY'
+          ? `Komplimentari: ${complimentaryStaffName}${methodInput.complimentaryCategory ? ` (${methodInput.complimentaryCategory})` : ''}${methodInput.complimentaryGuestNameOrNote ? ` - ${methodInput.complimentaryGuestNameOrNote}` : ''}`
         : (methodInput.paymentReference ?? '').trim() || null;
 
     let insRow: {
