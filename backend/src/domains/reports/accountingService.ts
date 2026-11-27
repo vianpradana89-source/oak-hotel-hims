@@ -1,6 +1,8 @@
 import { Pool } from 'pg';
+import { syncPurchaseTransactionForPo } from '../pos/posPurchaseOrderService';
 
 let schemaInitialized = false;
+const initializedProperties = new Set<number>();
 
 const DEFAULT_SYSTEM_ACCOUNTS: Array<{
   account_number: string;
@@ -127,6 +129,51 @@ export async function ensureAccountingSchema(pool: Pool, propertyId = 1): Promis
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      ALTER TABLE accounting_manual_payables ADD COLUMN IF NOT EXISTS proof_url TEXT NULL;
+      ALTER TABLE accounting_manual_payables ADD COLUMN IF NOT EXISTS proof_filename TEXT NULL;
+      ALTER TABLE accounting_manual_payables ADD COLUMN IF NOT EXISTS proof_data BYTEA NULL;
+      ALTER TABLE accounting_manual_payables ADD COLUMN IF NOT EXISTS proof_mime_type VARCHAR(100) NULL;
+      ALTER TABLE accounting_manual_payables ADD COLUMN IF NOT EXISTS bank_name VARCHAR(100) NULL;
+      ALTER TABLE accounting_manual_payables ADD COLUMN IF NOT EXISTS bank_account VARCHAR(100) NULL;
+      ALTER TABLE accounting_manual_payables ADD COLUMN IF NOT EXISTS bank_holder VARCHAR(100) NULL;
+      ALTER TABLE accounting_manual_payables ADD COLUMN IF NOT EXISTS supplier_email VARCHAR(160) NULL;
+      ALTER TABLE accounting_manual_payables ADD COLUMN IF NOT EXISTS warehouse_code VARCHAR(40) NULL;
+      ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recipient_email VARCHAR(160) DEFAULT NULL;
+
+      UPDATE transactions
+      SET approval_status = 'APPROVED'
+      WHERE transaction_type IN ('EXPENSE', 'PURCHASE')
+        AND UPPER(COALESCE(payment_status, '')) = 'PAID'
+        AND COALESCE(UPPER(approval_status), 'PENDING_APPROVAL') = 'PENDING_APPROVAL';
+
+      UPDATE transaction_attachments ta
+      SET attachment_purpose = 'INVOICE'
+      FROM transactions t
+      WHERE ta.transaction_id = t.id
+        AND t.transaction_type IN ('EXPENSE', 'PURCHASE')
+        AND COALESCE(ta.uploaded_by, '') != 'Akuntansi'
+        AND ta.attachment_purpose = 'RECEIPT';
+
+      UPDATE pos_purchase_orders
+      SET status = 'PENDING_APPROVAL',
+          approval_status = 'PENDING_APPROVAL',
+          approved_by_name_snapshot = NULL,
+          approved_at = NULL
+      WHERE po_number = 'PO-20261122-0001'
+        AND COALESCE(receiving_status, 'BELUM_DITERIMA') = 'BELUM_DITERIMA'
+        AND status = 'APPROVED';
+
+      UPDATE transactions
+      SET approval_status = 'PENDING_APPROVAL',
+          approved_by_name_snapshot = NULL,
+          approved_at = NULL
+      WHERE po_id IN (
+        SELECT id FROM pos_purchase_orders
+        WHERE po_number = 'PO-20261122-0001'
+          AND COALESCE(receiving_status, 'BELUM_DITERIMA') = 'BELUM_DITERIMA'
+      )
+        AND UPPER(COALESCE(payment_status, 'UNPAID')) = 'UNPAID';
+
       CREATE TABLE IF NOT EXISTS accounting_manual_receivables (
         id SERIAL PRIMARY KEY,
         property_id INT NOT NULL DEFAULT 1,
@@ -140,8 +187,24 @@ export async function ensureAccountingSchema(pool: Pool, propertyId = 1): Promis
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      CREATE INDEX IF NOT EXISTS idx_tx_prop_type_date_active
+        ON transactions(property_id, transaction_type, transaction_date)
+        WHERE deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_tx_prop_res_active
+        ON transactions(property_id, reservation_id)
+        WHERE deleted_at IS NULL AND reservation_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_tx_prop_booking_active
+        ON transactions(property_id, booking_id)
+        WHERE deleted_at IS NULL AND booking_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_hk_tasks_prop_active_room
+        ON housekeeping_tasks(property_id, is_archived, status, room_id);
     `);
     schemaInitialized = true;
+  }
+
+  if (initializedProperties.has(propertyId)) {
+    return;
   }
 
   for (const acc of DEFAULT_SYSTEM_ACCOUNTS) {
@@ -175,6 +238,37 @@ export async function ensureAccountingSchema(pool: Pool, propertyId = 1): Promis
       );
     }
   }
+  await pool
+    .query(
+      `DELETE FROM payment_transactions WHERE transaction_id IN (SELECT id FROM transactions WHERE transaction_no = 'TRX-260908-00008');
+       DELETE FROM transaction_attachments WHERE transaction_id IN (SELECT id FROM transactions WHERE transaction_no = 'TRX-260908-00008');
+       DELETE FROM transaction_lines WHERE transaction_id IN (SELECT id FROM transactions WHERE transaction_no = 'TRX-260908-00008');
+       DELETE FROM transactions WHERE transaction_no = 'TRX-260908-00008';`
+    )
+    .catch(() => {});
+  await pool
+    .query(
+      `DELETE FROM payment_transactions WHERE transaction_id IN (
+         SELECT t.id FROM transactions t
+         LEFT JOIN pos_purchase_orders po ON po.id = t.po_id
+         WHERE t.source_reference = 'PO-20261122-0002' OR po.po_number = 'PO-20261122-0002'
+       );
+       DELETE FROM transaction_attachments WHERE transaction_id IN (
+         SELECT t.id FROM transactions t
+         LEFT JOIN pos_purchase_orders po ON po.id = t.po_id
+         WHERE t.source_reference = 'PO-20261122-0002' OR po.po_number = 'PO-20261122-0002'
+       );
+       DELETE FROM transaction_lines WHERE transaction_id IN (
+         SELECT t.id FROM transactions t
+         LEFT JOIN pos_purchase_orders po ON po.id = t.po_id
+         WHERE t.source_reference = 'PO-20261122-0002' OR po.po_number = 'PO-20261122-0002'
+       );
+       DELETE FROM transactions WHERE source_reference = 'PO-20261122-0002' OR po_id IN (SELECT id FROM pos_purchase_orders WHERE po_number = 'PO-20261122-0002');
+       DELETE FROM pos_purchase_order_items WHERE po_id IN (SELECT id FROM pos_purchase_orders WHERE po_number = 'PO-20261122-0002');
+       DELETE FROM pos_purchase_orders WHERE po_number = 'PO-20261122-0002';`
+    )
+    .catch(() => {});
+  initializedProperties.add(propertyId);
 }
 
 export function computeDepreciatedValue(
@@ -223,8 +317,460 @@ export interface AccountingHubContext {
   pricingSettings?: any;
 }
 
+export async function fetchAccountingPayablesOnly(pool: Pool, propertyId: number) {
+  await ensureAccountingSchema(pool, propertyId);
+
+  try {
+    await pool.query(
+      `UPDATE pos_purchase_orders po
+          SET status = 'CANCELLED',
+              archived_at = COALESCE(po.archived_at, NOW()),
+              archive_reason = COALESCE(po.archive_reason, 'Dihapus melalui Transaksi Pembelian'),
+              updated_at = NOW()
+        WHERE po.property_id = $1
+          AND (po.archived_at IS NULL OR po.status <> 'CANCELLED')
+          AND EXISTS (
+            SELECT 1 FROM transactions t_del
+             WHERE t_del.property_id = po.property_id
+               AND (t_del.po_id = po.id OR t_del.source_reference = po.po_number)
+               AND t_del.transaction_type = 'PURCHASE'
+               AND t_del.deleted_at IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM transactions t_act
+             WHERE t_act.property_id = po.property_id
+               AND (t_act.po_id = po.id OR t_act.source_reference = po.po_number)
+               AND t_act.transaction_type = 'PURCHASE'
+               AND t_act.deleted_at IS NULL
+          )`,
+      [propertyId]
+    );
+
+    const missingPoRes = await pool.query(
+      `SELECT po.id
+         FROM pos_purchase_orders po
+        WHERE po.property_id = $1
+          AND po.archived_at IS NULL
+          AND po.status <> 'CANCELLED'
+          AND NOT EXISTS (
+            SELECT 1 FROM transactions t
+             WHERE t.property_id = po.property_id
+               AND (t.po_id = po.id OR t.source_reference = po.po_number)
+               AND t.transaction_type = 'PURCHASE'
+          )
+        ORDER BY po.id ASC
+        LIMIT 25`,
+      [propertyId]
+    );
+    if ((missingPoRes.rowCount ?? 0) > 0) {
+      const client = await pool.connect();
+      try {
+        for (const r of missingPoRes.rows) {
+          await client.query('BEGIN');
+          await syncPurchaseTransactionForPo(client, propertyId, Number(r.id));
+          await client.query('COMMIT');
+        }
+      } catch {
+        await client.query('ROLLBACK').catch(() => {});
+      } finally {
+        client.release();
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  const [manualPayablesRes, himsPurchasesRes] = await Promise.all([
+    pool.query(
+      `SELECT id, property_id, supplier_name, transaction_no,
+              total_amount::numeric(16,2) AS total_amount,
+              paid_amount::numeric(16,2) AS paid_amount,
+              to_char(due_date, 'YYYY-MM-DD') AS due_date,
+              status, notes,
+              to_char(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS tx_date,
+              bank_name, bank_account, bank_holder, supplier_email,
+              COALESCE(warehouse_code, '—') AS warehouse_code,
+              proof_url, proof_filename, proof_mime_type
+       FROM accounting_manual_payables
+       WHERE property_id = $1
+       ORDER BY created_at DESC, id DESC`,
+      [propertyId]
+    ),
+    pool.query(
+      `SELECT * FROM (
+         SELECT
+           t.id,
+           t.transaction_type,
+           COALESCE(ppo.po_number, t.transaction_no) AS transaction_no,
+           to_char(t.transaction_date, 'YYYY-MM-DD') AS tx_date,
+           COALESCE(s.name, NULLIF(BTRIM(t.party_name), ''), 'Supplier / Vendor') AS supplier_name,
+           COALESCE(
+             NULLIF(BTRIM(t.description), ''),
+             CASE WHEN t.transaction_type = 'EXPENSE' THEN COALESCE(t.category_name, 'Pengeluaran Operasional') ELSE 'Pembelian Operasional / PO' END
+           ) AS notes,
+           COALESCE(t.net_amount, 0)::numeric(16,2) AS total_amount,
+           CASE
+             WHEN UPPER(COALESCE(t.payment_status, 'UNPAID')) = 'PAID' THEN COALESCE(t.net_amount, 0)
+             ELSE LEAST(COALESCE(t.net_amount, 0), COALESCE(pmt.total_paid, 0))
+           END::numeric(16,2) AS paid_amount,
+           NULL::text AS due_date,
+           COALESCE(NULLIF(BTRIM(t.payment_method), ''), 'Cash') AS payment_method,
+           UPPER(COALESCE(t.payment_status, 'UNPAID')) AS payment_status,
+           COALESCE(NULLIF(BTRIM(t.recipient_bank_name), ''), s.bank_name) AS bank_name,
+           COALESCE(NULLIF(BTRIM(t.recipient_bank_account), ''), s.bank_account) AS bank_account,
+           COALESCE(NULLIF(BTRIM(t.recipient_bank_holder), ''), s.bank_holder) AS bank_holder,
+           COALESCE(NULLIF(BTRIM(t.recipient_email), ''), s.email) AS supplier_email,
+           COALESCE(
+             sl_po.code,
+             (
+               SELECT sl_gr.code
+               FROM pos_goods_receipts gr
+               JOIN stock_locations sl_gr ON sl_gr.id = gr.location_id
+               WHERE (gr.transaction_id = t.id OR (t.po_id IS NOT NULL AND gr.po_id = t.po_id))
+               LIMIT 1
+             ),
+             CASE WHEN t.transaction_type IN ('EXPENSE', 'PURCHASE') THEN COALESCE(t.department_code, '—') ELSE '—' END
+           ) AS warehouse_code,
+           (
+             SELECT json_build_object(
+               'id', ta.id,
+               'original_name', ta.original_name,
+               'file_name', ta.file_name,
+               'mime_type', ta.mime_type
+             )
+             FROM transaction_attachments ta
+             WHERE ta.transaction_id = t.id AND ta.property_id = t.property_id
+               AND (
+                 ta.attachment_purpose = 'INVOICE'
+                 OR (
+                   t.transaction_type IN ('EXPENSE', 'PURCHASE')
+                   AND COALESCE(ta.uploaded_by, '') != 'Akuntansi'
+                   AND ta.attachment_purpose != 'PAYMENT_PROOF'
+                 )
+               )
+             ORDER BY CASE WHEN ta.attachment_purpose = 'INVOICE' THEN 0 ELSE 1 END, ta.id DESC
+             LIMIT 1
+           ) AS invoice_attachment,
+           (
+             SELECT json_build_object(
+               'id', ta.id,
+               'original_name', ta.original_name,
+               'file_name', ta.file_name,
+               'mime_type', ta.mime_type
+             )
+             FROM transaction_attachments ta
+             WHERE ta.transaction_id = t.id AND ta.property_id = t.property_id
+               AND (
+                 ta.attachment_purpose = 'PAYMENT_PROOF'
+                 OR COALESCE(ta.uploaded_by, '') = 'Akuntansi'
+               )
+             ORDER BY CASE WHEN ta.attachment_purpose = 'PAYMENT_PROOF' THEN 0 ELSE 1 END, ta.id DESC
+             LIMIT 1
+           ) AS payment_proof_attachment,
+           CASE
+             WHEN UPPER(COALESCE(t.payment_status, '')) = 'PAID' THEN 'APPROVED'
+             WHEN t.approval_status IS NOT NULL AND BTRIM(t.approval_status) != '' THEN UPPER(t.approval_status)
+             WHEN t.transaction_type = 'PURCHASE' THEN 'APPROVED'
+             ELSE 'PENDING_APPROVAL'
+           END AS approval_status,
+           COALESCE(
+             NULLIF(BTRIM(u_po.full_name), ''),
+             NULLIF(BTRIM(u_tx.full_name), ''),
+             CASE WHEN BTRIM(COALESCE(ppo.submitted_by_name_snapshot, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') THEN BTRIM(ppo.submitted_by_name_snapshot) ELSE NULL END,
+             CASE WHEN BTRIM(COALESCE(ppo.created_by::text, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') AND BTRIM(COALESCE(ppo.created_by::text, '')) !~ '^[0-9]+$' THEN BTRIM(ppo.created_by::text) ELSE NULL END,
+             CASE WHEN BTRIM(COALESCE(t.created_by, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') AND BTRIM(COALESCE(t.created_by, '')) !~ '^[0-9]+$' THEN BTRIM(t.created_by) ELSE NULL END,
+             NULLIF(BTRIM(u_po.username), ''),
+             NULLIF(BTRIM(u_tx.username), ''),
+             NULLIF(BTRIM(ppo.submitted_by_name_snapshot), ''),
+             NULLIF(BTRIM(ppo.created_by::text), ''),
+             NULLIF(BTRIM(t.created_by), ''),
+             'Staff'
+           ) AS requested_by
+         FROM transactions t
+         LEFT JOIN LATERAL (
+           SELECT s1.id, s1.name, s1.bank_name, s1.bank_account, s1.bank_holder, s1.email
+           FROM suppliers s1
+           WHERE s1.property_id = t.property_id
+             AND s1.deleted_at IS NULL
+             AND (
+               s1.id = t.supplier_id
+               OR (t.supplier_id IS NULL AND NULLIF(BTRIM(t.party_name), '') IS NOT NULL AND LOWER(BTRIM(s1.name)) = LOWER(BTRIM(t.party_name)))
+             )
+           ORDER BY CASE WHEN s1.id = t.supplier_id THEN 0 ELSE 1 END, s1.id DESC
+           LIMIT 1
+         ) s ON TRUE
+         LEFT JOIN pos_purchase_orders ppo ON ppo.id = t.po_id AND ppo.property_id = t.property_id
+         LEFT JOIN users u_po ON u_po.id::text = COALESCE(ppo.submitted_by_user_id::text, BTRIM(ppo.created_by::text))
+         LEFT JOIN users u_tx ON u_tx.id::text = BTRIM(COALESCE(t.created_by, ''))
+         LEFT JOIN stock_locations sl_po ON sl_po.id = ppo.destination_location_id AND sl_po.property_id = t.property_id
+         LEFT JOIN LATERAL (
+           SELECT COALESCE(SUM(pt.amount), 0)::numeric(16,2) AS total_paid
+           FROM payment_transactions pt
+           WHERE pt.transaction_id = t.id
+             AND pt.status = 'SUCCESS'
+             AND pt.transaction_type IN ('PAYMENT', 'CORRECTION_REPLACEMENT')
+         ) pmt ON TRUE
+         WHERE t.property_id = $1
+           AND t.deleted_at IS NULL
+           AND t.reversal_of_transaction_id IS NULL
+           AND (t.po_id IS NULL OR (ppo.archived_at IS NULL AND COALESCE(UPPER(ppo.status), '') != 'CANCELLED'))
+           AND COALESCE(UPPER(t.transaction_status), 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+           AND COALESCE(UPPER(t.purchase_workflow_status), 'PROSES') NOT IN ('BATAL', 'HAPUS')
+           AND COALESCE(UPPER(t.expense_workflow_status), 'PROSES') NOT IN ('BATAL', 'HAPUS')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM transactions rev
+             WHERE rev.property_id = t.property_id
+               AND rev.reversal_of_transaction_id = t.id
+           )
+           AND (
+             (t.transaction_type = 'PURCHASE' AND COALESCE(UPPER(t.approval_status), 'APPROVED') != 'REJECTED')
+             OR (t.transaction_type = 'EXPENSE' AND COALESCE(UPPER(t.approval_status), 'PENDING_APPROVAL') != 'REJECTED')
+           )
+
+         UNION ALL
+
+         SELECT
+           ppo.id,
+           'PURCHASE'::text AS transaction_type,
+           ppo.po_number AS transaction_no,
+           to_char(ppo.order_date, 'YYYY-MM-DD') AS tx_date,
+           COALESCE(ps.name, 'Supplier PO') AS supplier_name,
+           'Purchase Order POS' AS notes,
+           COALESCE(ppo.total_estimated_amount, 0)::numeric(16,2) AS total_amount,
+           CASE
+             WHEN ppo.status = 'COMPLETED' THEN COALESCE(ppo.total_estimated_amount, 0)
+             ELSE 0
+           END::numeric(16,2) AS paid_amount,
+           NULL::text AS due_date,
+           'Cash' AS payment_method,
+           CASE WHEN ppo.status = 'COMPLETED' THEN 'PAID' ELSE 'UNPAID' END AS payment_status,
+           s_pos.bank_name,
+           s_pos.bank_account,
+           s_pos.bank_holder,
+           COALESCE(s_pos.email, ps.email) AS supplier_email,
+           COALESCE(sl_ppo.code, '—') AS warehouse_code,
+           NULL::json AS invoice_attachment,
+           NULL::json AS payment_proof_attachment,
+           COALESCE(UPPER(ppo.approval_status), 'APPROVED') AS approval_status,
+           COALESCE(
+             NULLIF(BTRIM(u_po2.full_name), ''),
+             CASE WHEN BTRIM(COALESCE(ppo.submitted_by_name_snapshot, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') THEN BTRIM(ppo.submitted_by_name_snapshot) ELSE NULL END,
+             CASE WHEN BTRIM(COALESCE(ppo.created_by::text, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') AND BTRIM(COALESCE(ppo.created_by::text, '')) !~ '^[0-9]+$' THEN BTRIM(ppo.created_by::text) ELSE NULL END,
+             NULLIF(BTRIM(u_po2.username), ''),
+             NULLIF(BTRIM(ppo.submitted_by_name_snapshot), ''),
+             NULLIF(BTRIM(ppo.created_by::text), ''),
+             'Staff'
+           ) AS requested_by
+         FROM pos_purchase_orders ppo
+         LEFT JOIN users u_po2 ON u_po2.id::text = COALESCE(ppo.submitted_by_user_id::text, BTRIM(ppo.created_by::text))
+         LEFT JOIN pos_suppliers ps ON ps.id = ppo.supplier_id AND ps.property_id = ppo.property_id
+         LEFT JOIN suppliers s_pos ON s_pos.id = COALESCE(ppo.canonical_supplier_id, ps.canonical_supplier_id)
+         LEFT JOIN stock_locations sl_ppo ON sl_ppo.id = ppo.destination_location_id AND sl_ppo.property_id = ppo.property_id
+         WHERE ppo.property_id = $1
+           AND ppo.archived_at IS NULL
+           AND COALESCE(UPPER(ppo.status), 'DRAFT') = 'COMPLETED'
+           AND COALESCE(UPPER(ppo.approval_status), 'APPROVED') != 'REJECTED'
+           AND NOT EXISTS (
+             SELECT 1
+             FROM transactions t
+             WHERE t.property_id = ppo.property_id
+               AND t.transaction_type = 'PURCHASE'
+               AND (t.po_id = ppo.id OR t.source_reference = ppo.po_number)
+           )
+       ) combined_pur
+       ORDER BY tx_date DESC, id DESC
+       LIMIT 500`,
+      [propertyId]
+    ),
+  ]);
+
+  const payablesItems: Array<{
+    id: string;
+    source: 'HIMS_PURCHASE' | 'MANUAL';
+    tx_type?: string;
+    raw_id: number;
+    supplier_name: string;
+    transaction_no: string;
+    tx_date: string;
+    due_date: string | null;
+    total_amount: number;
+    paid_amount: number;
+    remaining_amount: number;
+    status: 'UNPAID' | 'PARTIAL' | 'PAID';
+    approval_status?: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+    notes: string | null;
+    payment_method?: string;
+    bank_name?: string | null;
+    bank_account?: string | null;
+    bank_holder?: string | null;
+    supplier_email?: string | null;
+    warehouse_code?: string | null;
+    requested_by?: string | null;
+    proof_url?: string | null;
+    invoice_attachment?: any;
+    payment_proof_attachment?: any;
+  }> = [];
+
+  for (const p of himsPurchasesRes.rows) {
+    const total = Math.max(0, Math.round(Number(p.total_amount) || 0));
+    const paid = Math.max(0, Math.min(total, Math.round(Number(p.paid_amount) || 0)));
+    const remaining = Math.max(0, total - paid);
+    const status: 'UNPAID' | 'PARTIAL' | 'PAID' =
+      remaining <= 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID';
+    const approvalStatusRaw = String(p.approval_status || 'APPROVED').toUpperCase();
+    const approvalStatus: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' =
+      approvalStatusRaw === 'PENDING_APPROVAL'
+        ? 'PENDING_APPROVAL'
+        : approvalStatusRaw === 'REJECTED'
+        ? 'REJECTED'
+        : 'APPROVED';
+    const proofUrl = p.payment_proof_attachment
+      ? `/api/transactions/${p.id}/attachments/${p.payment_proof_attachment.id}/file`
+      : null;
+    payablesItems.push({
+      id: `HIMS-PUR-${p.id}`,
+      source: 'HIMS_PURCHASE',
+      tx_type: String(p.transaction_type || 'PURCHASE').toUpperCase(),
+      raw_id: Number(p.id),
+      supplier_name: String(p.supplier_name || '-'),
+      transaction_no: String(p.transaction_no || `PO-${p.id}`),
+      tx_date: String(p.tx_date || ''),
+      due_date: p.due_date || null,
+      total_amount: total,
+      paid_amount: paid,
+      remaining_amount: remaining,
+      status,
+      approval_status: approvalStatus,
+      notes: p.notes ? String(p.notes) : null,
+      payment_method: String(p.payment_method || 'Cash'),
+      bank_name: p.bank_name || null,
+      bank_account: p.bank_account || null,
+      bank_holder: p.bank_holder || null,
+      supplier_email: p.supplier_email || null,
+      warehouse_code: p.warehouse_code || '—',
+      requested_by: p.requested_by ? String(p.requested_by) : 'Staff',
+      proof_url: proofUrl,
+      invoice_attachment: p.invoice_attachment || null,
+      payment_proof_attachment: p.payment_proof_attachment || null,
+    });
+  }
+
+  for (const mp of manualPayablesRes.rows) {
+    const total = Math.max(0, Math.round(Number(mp.total_amount) || 0));
+    const paid = Math.max(0, Math.min(total, Math.round(Number(mp.paid_amount) || 0)));
+    const remaining = Math.max(0, total - paid);
+    const status: 'UNPAID' | 'PARTIAL' | 'PAID' =
+      remaining <= 0 || String(mp.status).toUpperCase() === 'PAID'
+        ? 'PAID'
+        : paid > 0
+        ? 'PARTIAL'
+        : 'UNPAID';
+    payablesItems.push({
+      id: `MANUAL-AP-${mp.id}`,
+      source: 'MANUAL',
+      raw_id: Number(mp.id),
+      supplier_name: String(mp.supplier_name || '-'),
+      transaction_no: String(mp.transaction_no || `HTG-${mp.id}`),
+      tx_date: String(mp.tx_date || ''),
+      due_date: mp.due_date || null,
+      total_amount: total,
+      paid_amount: status === 'PAID' ? total : paid,
+      remaining_amount: status === 'PAID' ? 0 : remaining,
+      status,
+      approval_status: 'APPROVED',
+      notes: mp.notes ? String(mp.notes) : null,
+      bank_name: mp.bank_name || null,
+      bank_account: mp.bank_account || null,
+      bank_holder: mp.bank_holder || null,
+      supplier_email: mp.supplier_email || null,
+      warehouse_code: mp.warehouse_code || '—',
+      requested_by: 'Akuntansi',
+      proof_url: (mp.proof_url || mp.proof_filename) ? `/api/reports/accounting/payables/${mp.id}/proof` : null,
+      payment_proof_attachment: mp.proof_filename
+        ? { id: mp.id, original_name: mp.proof_filename, file_name: mp.proof_filename, mime_type: mp.proof_mime_type || null }
+        : null,
+    });
+  }
+
+  payablesItems.sort((a, b) => b.tx_date.localeCompare(a.tx_date));
+  const approvedPayablesItems = payablesItems.filter((i) => i.approval_status !== 'PENDING_APPROVAL');
+  const payablesTotalAmount = approvedPayablesItems.reduce((s, i) => s + i.total_amount, 0);
+  const payablesPaidTotal = approvedPayablesItems.reduce((s, i) => s + i.paid_amount, 0);
+  const payablesUnpaidTotal = approvedPayablesItems.reduce((s, i) => s + i.remaining_amount, 0);
+  const payablesUnpaidCount = approvedPayablesItems.filter((i) => i.remaining_amount > 0).length;
+
+  return {
+    items: payablesItems,
+    total_amount: payablesTotalAmount,
+    paid_total: payablesPaidTotal,
+    unpaid_total: payablesUnpaidTotal,
+    unpaid_count: payablesUnpaidCount,
+  };
+}
+
 export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHubContext) {
   await ensureAccountingSchema(pool, ctx.propertyId);
+
+  try {
+    await pool.query(
+      `UPDATE pos_purchase_orders po
+          SET status = 'CANCELLED',
+              archived_at = COALESCE(po.archived_at, NOW()),
+              archive_reason = COALESCE(po.archive_reason, 'Dihapus melalui Transaksi Pembelian'),
+              updated_at = NOW()
+        WHERE po.property_id = $1
+          AND (po.archived_at IS NULL OR po.status <> 'CANCELLED')
+          AND EXISTS (
+            SELECT 1 FROM transactions t_del
+             WHERE t_del.property_id = po.property_id
+               AND (t_del.po_id = po.id OR t_del.source_reference = po.po_number)
+               AND t_del.transaction_type = 'PURCHASE'
+               AND t_del.deleted_at IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM transactions t_act
+             WHERE t_act.property_id = po.property_id
+               AND (t_act.po_id = po.id OR t_act.source_reference = po.po_number)
+               AND t_act.transaction_type = 'PURCHASE'
+               AND t_act.deleted_at IS NULL
+          )`,
+      [ctx.propertyId]
+    );
+
+    const missingPoRes = await pool.query(
+      `SELECT po.id
+         FROM pos_purchase_orders po
+        WHERE po.property_id = $1
+          AND po.archived_at IS NULL
+          AND po.status <> 'CANCELLED'
+          AND NOT EXISTS (
+            SELECT 1 FROM transactions t
+             WHERE t.property_id = po.property_id
+               AND (t.po_id = po.id OR t.source_reference = po.po_number)
+               AND t.transaction_type = 'PURCHASE'
+          )
+        ORDER BY po.id ASC
+        LIMIT 25`,
+      [ctx.propertyId]
+    );
+    if ((missingPoRes.rowCount ?? 0) > 0) {
+      const client = await pool.connect();
+      try {
+        for (const r of missingPoRes.rows) {
+          await client.query('BEGIN');
+          await syncPurchaseTransactionForPo(client, ctx.propertyId, Number(r.id));
+          await client.query('COMMIT');
+        }
+      } catch {
+        await client.query('ROLLBACK').catch(() => {});
+      } finally {
+        client.release();
+      }
+    }
+  } catch {
+    // non-fatal
+  }
 
   const [
     coaRes,
@@ -236,6 +782,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     himsPurchasesRes,
     manualReceivablesRes,
     settledHimsArRes,
+    otaReceivablesRes,
   ] = await Promise.all([
     pool.query(
       `SELECT id, property_id, account_number, account_name, classification,
@@ -297,7 +844,10 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
               paid_amount::numeric(16,2) AS paid_amount,
               to_char(due_date, 'YYYY-MM-DD') AS due_date,
               status, notes,
-              to_char(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS tx_date
+              to_char(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS tx_date,
+              bank_name, bank_account, bank_holder, supplier_email,
+              COALESCE(warehouse_code, '—') AS warehouse_code,
+              proof_url, proof_filename, proof_mime_type
        FROM accounting_manual_payables
        WHERE property_id = $1
        ORDER BY created_at DESC, id DESC`,
@@ -307,10 +857,14 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       `SELECT * FROM (
          SELECT
            t.id,
-           t.transaction_no,
+           t.transaction_type,
+           COALESCE(ppo.po_number, t.transaction_no) AS transaction_no,
            to_char(t.transaction_date, 'YYYY-MM-DD') AS tx_date,
            COALESCE(s.name, NULLIF(BTRIM(t.party_name), ''), 'Supplier / Vendor') AS supplier_name,
-           COALESCE(NULLIF(BTRIM(t.description), ''), 'Pembelian Operasional / PO') AS notes,
+           COALESCE(
+             NULLIF(BTRIM(t.description), ''),
+             CASE WHEN t.transaction_type = 'EXPENSE' THEN COALESCE(t.category_name, 'Pengeluaran Operasional') ELSE 'Pembelian Operasional / PO' END
+           ) AS notes,
            COALESCE(t.net_amount, 0)::numeric(16,2) AS total_amount,
            CASE
              WHEN UPPER(COALESCE(t.payment_status, 'UNPAID')) = 'PAID' THEN COALESCE(t.net_amount, 0)
@@ -318,9 +872,94 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
            END::numeric(16,2) AS paid_amount,
            NULL::text AS due_date,
            COALESCE(NULLIF(BTRIM(t.payment_method), ''), 'Cash') AS payment_method,
-           UPPER(COALESCE(t.payment_status, 'UNPAID')) AS payment_status
+           UPPER(COALESCE(t.payment_status, 'UNPAID')) AS payment_status,
+           COALESCE(NULLIF(BTRIM(t.recipient_bank_name), ''), s.bank_name) AS bank_name,
+           COALESCE(NULLIF(BTRIM(t.recipient_bank_account), ''), s.bank_account) AS bank_account,
+           COALESCE(NULLIF(BTRIM(t.recipient_bank_holder), ''), s.bank_holder) AS bank_holder,
+           COALESCE(NULLIF(BTRIM(t.recipient_email), ''), s.email) AS supplier_email,
+           COALESCE(
+             sl_po.code,
+             (
+               SELECT sl_gr.code
+               FROM pos_goods_receipts gr
+               JOIN stock_locations sl_gr ON sl_gr.id = gr.location_id
+               WHERE (gr.transaction_id = t.id OR (t.po_id IS NOT NULL AND gr.po_id = t.po_id))
+               LIMIT 1
+             ),
+             CASE WHEN t.transaction_type IN ('EXPENSE', 'PURCHASE') THEN COALESCE(t.department_code, '—') ELSE '—' END
+           ) AS warehouse_code,
+           (
+             SELECT json_build_object(
+               'id', ta.id,
+               'original_name', ta.original_name,
+               'file_name', ta.file_name,
+               'mime_type', ta.mime_type
+             )
+             FROM transaction_attachments ta
+             WHERE ta.transaction_id = t.id AND ta.property_id = t.property_id
+               AND (
+                 ta.attachment_purpose = 'INVOICE'
+                 OR (
+                   t.transaction_type IN ('EXPENSE', 'PURCHASE')
+                   AND COALESCE(ta.uploaded_by, '') != 'Akuntansi'
+                   AND ta.attachment_purpose != 'PAYMENT_PROOF'
+                 )
+               )
+             ORDER BY CASE WHEN ta.attachment_purpose = 'INVOICE' THEN 0 ELSE 1 END, ta.id DESC
+             LIMIT 1
+           ) AS invoice_attachment,
+           (
+             SELECT json_build_object(
+               'id', ta.id,
+               'original_name', ta.original_name,
+               'file_name', ta.file_name,
+               'mime_type', ta.mime_type
+             )
+             FROM transaction_attachments ta
+             WHERE ta.transaction_id = t.id AND ta.property_id = t.property_id
+               AND (
+                 ta.attachment_purpose = 'PAYMENT_PROOF'
+                 OR COALESCE(ta.uploaded_by, '') = 'Akuntansi'
+               )
+             ORDER BY CASE WHEN ta.attachment_purpose = 'PAYMENT_PROOF' THEN 0 ELSE 1 END, ta.id DESC
+             LIMIT 1
+           ) AS payment_proof_attachment,
+           CASE
+             WHEN UPPER(COALESCE(t.payment_status, '')) = 'PAID' THEN 'APPROVED'
+             WHEN t.approval_status IS NOT NULL AND BTRIM(t.approval_status) != '' THEN UPPER(t.approval_status)
+             WHEN t.transaction_type = 'PURCHASE' THEN 'APPROVED'
+             ELSE 'PENDING_APPROVAL'
+           END AS approval_status,
+           COALESCE(
+             NULLIF(BTRIM(u_po.full_name), ''),
+             NULLIF(BTRIM(u_tx.full_name), ''),
+             CASE WHEN BTRIM(COALESCE(ppo.submitted_by_name_snapshot, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') THEN BTRIM(ppo.submitted_by_name_snapshot) ELSE NULL END,
+             CASE WHEN BTRIM(COALESCE(ppo.created_by::text, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') AND BTRIM(COALESCE(ppo.created_by::text, '')) !~ '^[0-9]+$' THEN BTRIM(ppo.created_by::text) ELSE NULL END,
+             CASE WHEN BTRIM(COALESCE(t.created_by, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') AND BTRIM(COALESCE(t.created_by, '')) !~ '^[0-9]+$' THEN BTRIM(t.created_by) ELSE NULL END,
+             NULLIF(BTRIM(u_po.username), ''),
+             NULLIF(BTRIM(u_tx.username), ''),
+             NULLIF(BTRIM(ppo.submitted_by_name_snapshot), ''),
+             NULLIF(BTRIM(ppo.created_by::text), ''),
+             NULLIF(BTRIM(t.created_by), ''),
+             'Staff'
+           ) AS requested_by
          FROM transactions t
-         LEFT JOIN suppliers s ON s.id = t.supplier_id
+         LEFT JOIN LATERAL (
+           SELECT s1.id, s1.name, s1.bank_name, s1.bank_account, s1.bank_holder, s1.email
+           FROM suppliers s1
+           WHERE s1.property_id = t.property_id
+             AND s1.deleted_at IS NULL
+             AND (
+               s1.id = t.supplier_id
+               OR (t.supplier_id IS NULL AND NULLIF(BTRIM(t.party_name), '') IS NOT NULL AND LOWER(BTRIM(s1.name)) = LOWER(BTRIM(t.party_name)))
+             )
+           ORDER BY CASE WHEN s1.id = t.supplier_id THEN 0 ELSE 1 END, s1.id DESC
+           LIMIT 1
+         ) s ON TRUE
+         LEFT JOIN pos_purchase_orders ppo ON ppo.id = t.po_id AND ppo.property_id = t.property_id
+         LEFT JOIN users u_po ON u_po.id::text = COALESCE(ppo.submitted_by_user_id::text, BTRIM(ppo.created_by::text))
+         LEFT JOIN users u_tx ON u_tx.id::text = BTRIM(COALESCE(t.created_by, ''))
+         LEFT JOIN stock_locations sl_po ON sl_po.id = ppo.destination_location_id AND sl_po.property_id = t.property_id
          LEFT JOIN LATERAL (
            SELECT COALESCE(SUM(pt.amount), 0)::numeric(16,2) AS total_paid
            FROM payment_transactions pt
@@ -329,14 +968,28 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
              AND pt.transaction_type IN ('PAYMENT', 'CORRECTION_REPLACEMENT')
          ) pmt ON TRUE
          WHERE t.property_id = $1
-           AND t.transaction_type = 'PURCHASE'
            AND t.deleted_at IS NULL
-           AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+           AND t.reversal_of_transaction_id IS NULL
+           AND (t.po_id IS NULL OR (ppo.archived_at IS NULL AND COALESCE(UPPER(ppo.status), '') != 'CANCELLED'))
+           AND COALESCE(UPPER(t.transaction_status), 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+           AND COALESCE(UPPER(t.purchase_workflow_status), 'PROSES') NOT IN ('BATAL', 'HAPUS')
+           AND COALESCE(UPPER(t.expense_workflow_status), 'PROSES') NOT IN ('BATAL', 'HAPUS')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM transactions rev
+             WHERE rev.property_id = t.property_id
+               AND rev.reversal_of_transaction_id = t.id
+           )
+           AND (
+             (t.transaction_type = 'PURCHASE' AND COALESCE(UPPER(t.approval_status), 'APPROVED') != 'REJECTED')
+             OR (t.transaction_type = 'EXPENSE' AND COALESCE(UPPER(t.approval_status), 'PENDING_APPROVAL') != 'REJECTED')
+           )
 
          UNION ALL
 
          SELECT
            ppo.id,
+           'PURCHASE'::text AS transaction_type,
            ppo.po_number AS transaction_no,
            to_char(ppo.order_date, 'YYYY-MM-DD') AS tx_date,
            COALESCE(ps.name, 'Supplier PO') AS supplier_name,
@@ -348,18 +1001,39 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
            END::numeric(16,2) AS paid_amount,
            NULL::text AS due_date,
            'Cash' AS payment_method,
-           CASE WHEN ppo.status = 'COMPLETED' THEN 'PAID' ELSE 'UNPAID' END AS payment_status
+           CASE WHEN ppo.status = 'COMPLETED' THEN 'PAID' ELSE 'UNPAID' END AS payment_status,
+           s_pos.bank_name,
+           s_pos.bank_account,
+           s_pos.bank_holder,
+           COALESCE(s_pos.email, ps.email) AS supplier_email,
+           COALESCE(sl_ppo.code, '—') AS warehouse_code,
+           NULL::json AS invoice_attachment,
+           NULL::json AS payment_proof_attachment,
+           COALESCE(UPPER(ppo.approval_status), 'APPROVED') AS approval_status,
+           COALESCE(
+             NULLIF(BTRIM(u_po2.full_name), ''),
+             CASE WHEN BTRIM(COALESCE(ppo.submitted_by_name_snapshot, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') THEN BTRIM(ppo.submitted_by_name_snapshot) ELSE NULL END,
+             CASE WHEN BTRIM(COALESCE(ppo.created_by::text, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') AND BTRIM(COALESCE(ppo.created_by::text, '')) !~ '^[0-9]+$' THEN BTRIM(ppo.created_by::text) ELSE NULL END,
+             NULLIF(BTRIM(u_po2.username), ''),
+             NULLIF(BTRIM(ppo.submitted_by_name_snapshot), ''),
+             NULLIF(BTRIM(ppo.created_by::text), ''),
+             'Staff'
+           ) AS requested_by
          FROM pos_purchase_orders ppo
+         LEFT JOIN users u_po2 ON u_po2.id::text = COALESCE(ppo.submitted_by_user_id::text, BTRIM(ppo.created_by::text))
          LEFT JOIN pos_suppliers ps ON ps.id = ppo.supplier_id AND ps.property_id = ppo.property_id
+         LEFT JOIN suppliers s_pos ON s_pos.id = COALESCE(ppo.canonical_supplier_id, ps.canonical_supplier_id)
+         LEFT JOIN stock_locations sl_ppo ON sl_ppo.id = ppo.destination_location_id AND sl_ppo.property_id = ppo.property_id
          WHERE ppo.property_id = $1
-           AND COALESCE(ppo.status, 'DRAFT') != 'CANCELLED'
+           AND ppo.archived_at IS NULL
+           AND COALESCE(UPPER(ppo.status), 'DRAFT') = 'COMPLETED'
+           AND COALESCE(UPPER(ppo.approval_status), 'APPROVED') != 'REJECTED'
            AND NOT EXISTS (
              SELECT 1
              FROM transactions t
              WHERE t.property_id = ppo.property_id
                AND t.transaction_type = 'PURCHASE'
-               AND t.deleted_at IS NULL
-               AND t.source_reference = ppo.po_number
+               AND (t.po_id = ppo.id OR t.source_reference = ppo.po_number)
            )
        ) combined_pur
        ORDER BY tx_date DESC, id DESC
@@ -419,6 +1093,52 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
        GROUP BY COALESCE(b.bid, r.booking_number, t.transaction_no)
        ORDER BY MAX(r.check_out) DESC
        LIMIT 100`,
+      [ctx.propertyId]
+    ),
+    pool.query(
+      `SELECT
+         b.bid,
+         r.booking_number,
+         MAX(COALESCE(NULLIF(BTRIM(r.guest_name), ''), NULLIF(BTRIM(t.party_name), ''), 'Tamu OTA')) AS guest_name,
+         STRING_AGG(DISTINCT COALESCE(rm.room_number, '') || ' ' || COALESCE(rt.name, ''), ', ') AS room_summary,
+         MIN(to_char(r.check_in::date, 'YYYY-MM-DD')) AS check_in,
+         MAX(to_char(r.check_out::date, 'YYYY-MM-DD')) AS check_out,
+         COALESCE(
+           NULLIF(BTRIM(b.booking_source), ''),
+           NULLIF(BTRIM(r.booking_channel), ''),
+           NULLIF(BTRIM(b.booking_channel), ''),
+           'OTA'
+         ) AS ota_platform,
+         COALESCE(b.payment_responsibility, 'OTA_COLLECT') AS payment_responsibility,
+         COALESCE(SUM(r.total_price), 0)::numeric(16,2) AS total_price,
+         COALESCE(SUM(r.amount_paid), 0)::numeric(16,2) AS amount_paid,
+         COALESCE(SUM(r.remaining_balance), 0)::numeric(16,2) AS remaining_balance,
+         MAX(r.payment_status) AS payment_status,
+         MAX(to_char(r.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD')) AS tx_date
+       FROM reservations r
+       JOIN bookings b ON b.id = r.booking_id
+       LEFT JOIN transactions t ON t.reservation_id = r.id AND t.transaction_type = 'SALE' AND t.deleted_at IS NULL
+       LEFT JOIN rooms rm ON rm.id = r.room_id
+       LEFT JOIN room_types rt ON rt.id = COALESCE(rm.room_type_id, r.booked_room_type_id_snapshot)
+       WHERE b.property_id = $1
+         AND (
+           b.payment_responsibility = 'OTA_COLLECT'
+           OR UPPER(COALESCE(b.booking_channel, '')) = 'OTA'
+           OR UPPER(COALESCE(r.booking_channel, '')) = 'OTA'
+           OR UPPER(COALESCE(b.booking_source, '')) IN ('AGODA', 'TRIP_COM', 'TRAVELOKA', 'BOOKING_COM', 'TIKET_COM', 'EXPEDIA', 'AIRBNB')
+           OR r.ota_source_id IS NOT NULL
+         )
+         AND (
+           r.status = 'CHECKED_OUT'
+           OR (r.status = 'CHECKED_IN' AND r.check_out::date <= CURRENT_DATE)
+         )
+         AND r.stay_status NOT IN ('CANCELLED', 'NO_SHOW')
+         AND b.booking_status != 'CANCELLED'
+         AND COALESCE(r.discount_percent, 0) < 100
+         AND COALESCE(r.payment_status, '') != 'COMPLIMENTARY'
+       GROUP BY b.bid, r.booking_number, b.booking_source, r.booking_channel, b.booking_channel, b.payment_responsibility
+       ORDER BY MAX(r.check_out) DESC
+       LIMIT 500`,
       [ctx.propertyId]
     ),
   ]);
@@ -481,6 +1201,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
   const payablesItems: Array<{
     id: string;
     source: 'HIMS_PURCHASE' | 'MANUAL';
+    tx_type?: string;
     raw_id: number;
     supplier_name: string;
     transaction_no: string;
@@ -490,8 +1211,18 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     paid_amount: number;
     remaining_amount: number;
     status: 'UNPAID' | 'PARTIAL' | 'PAID';
+    approval_status?: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
     notes: string | null;
     payment_method?: string;
+    bank_name?: string | null;
+    bank_account?: string | null;
+    bank_holder?: string | null;
+    supplier_email?: string | null;
+    warehouse_code?: string | null;
+    requested_by?: string | null;
+    proof_url?: string | null;
+    invoice_attachment?: any;
+    payment_proof_attachment?: any;
   }> = [];
 
   for (const p of himsPurchasesRes.rows) {
@@ -500,9 +1231,20 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     const remaining = Math.max(0, total - paid);
     const status: 'UNPAID' | 'PARTIAL' | 'PAID' =
       remaining <= 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID';
+    const approvalStatusRaw = String(p.approval_status || 'APPROVED').toUpperCase();
+    const approvalStatus: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' =
+      approvalStatusRaw === 'PENDING_APPROVAL'
+        ? 'PENDING_APPROVAL'
+        : approvalStatusRaw === 'REJECTED'
+        ? 'REJECTED'
+        : 'APPROVED';
+    const proofUrl = p.payment_proof_attachment
+      ? `/api/transactions/${p.id}/attachments/${p.payment_proof_attachment.id}/file`
+      : null;
     payablesItems.push({
       id: `HIMS-PUR-${p.id}`,
       source: 'HIMS_PURCHASE',
+      tx_type: String(p.transaction_type || 'PURCHASE').toUpperCase(),
       raw_id: Number(p.id),
       supplier_name: String(p.supplier_name || '-'),
       transaction_no: String(p.transaction_no || `PO-${p.id}`),
@@ -512,8 +1254,18 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       paid_amount: paid,
       remaining_amount: remaining,
       status,
+      approval_status: approvalStatus,
       notes: p.notes ? String(p.notes) : null,
       payment_method: String(p.payment_method || 'Cash'),
+      bank_name: p.bank_name || null,
+      bank_account: p.bank_account || null,
+      bank_holder: p.bank_holder || null,
+      supplier_email: p.supplier_email || null,
+      warehouse_code: p.warehouse_code || '—',
+      requested_by: p.requested_by ? String(p.requested_by) : 'Staff',
+      proof_url: proofUrl,
+      invoice_attachment: p.invoice_attachment || null,
+      payment_proof_attachment: p.payment_proof_attachment || null,
     });
   }
 
@@ -539,20 +1291,31 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       paid_amount: status === 'PAID' ? total : paid,
       remaining_amount: status === 'PAID' ? 0 : remaining,
       status,
+      approval_status: 'APPROVED',
       notes: mp.notes ? String(mp.notes) : null,
+      bank_name: mp.bank_name || null,
+      bank_account: mp.bank_account || null,
+      bank_holder: mp.bank_holder || null,
+      supplier_email: mp.supplier_email || null,
+      warehouse_code: mp.warehouse_code || '—',
+      requested_by: 'Akuntansi',
+      proof_url: (mp.proof_url || mp.proof_filename) ? `/api/reports/accounting/payables/${mp.id}/proof` : null,
+      payment_proof_attachment: mp.proof_filename ? { id: mp.id, original_name: mp.proof_filename, file_name: mp.proof_filename, mime_type: mp.proof_mime_type || null } : null,
     });
   }
 
   payablesItems.sort((a, b) => b.tx_date.localeCompare(a.tx_date));
-  const payablesTotalAmount = payablesItems.reduce((s, i) => s + i.total_amount, 0);
-  const payablesPaidTotal = payablesItems.reduce((s, i) => s + i.paid_amount, 0);
-  const payablesUnpaidTotal = payablesItems.reduce((s, i) => s + i.remaining_amount, 0);
-  const payablesUnpaidCount = payablesItems.filter((i) => i.remaining_amount > 0).length;
+  const approvedPayablesItems = payablesItems.filter((i) => i.approval_status !== 'PENDING_APPROVAL');
+  const payablesTotalAmount = approvedPayablesItems.reduce((s, i) => s + i.total_amount, 0);
+  const payablesPaidTotal = approvedPayablesItems.reduce((s, i) => s + i.paid_amount, 0);
+  const payablesUnpaidTotal = approvedPayablesItems.reduce((s, i) => s + i.remaining_amount, 0);
+  const payablesUnpaidCount = approvedPayablesItems.filter((i) => i.remaining_amount > 0).length;
 
-  // 4. Receivables (Real HIMS Sheet Piutang + Manual Receivables)
+  // 4. Receivables (Real HIMS Sheet Piutang + Manual Receivables + Piutang OTA)
   const receivablesItems: Array<{
     id: string;
-    source: 'HIMS_RESERVATION' | 'MANUAL';
+    source: 'HIMS_RESERVATION' | 'MANUAL' | 'OTA';
+    platform?: string;
     raw_id: number | string;
     customer_name: string;
     transaction_no: string;
@@ -640,11 +1403,51 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     });
   }
 
+  for (const ota of otaReceivablesRes.rows) {
+    const bidStr = String(ota.bid || ota.booking_number || '-');
+    if (activePiutangBids.has(bidStr)) continue;
+    const total = Math.max(0, Math.round(Number(ota.total_price) || 0));
+    const paid = Math.max(0, Math.round(Number(ota.amount_paid) || 0));
+    const remaining = Math.max(0, Math.round(Number(ota.remaining_balance) || (total - paid)));
+    const status: 'UNPAID' | 'PARTIAL' | 'PAID' =
+      remaining <= 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID';
+    const platform = String(ota.ota_platform || 'OTA').toUpperCase();
+    receivablesItems.push({
+      id: `OTA-AR-${bidStr}`,
+      source: 'OTA',
+      platform,
+      raw_id: bidStr,
+      customer_name: String(ota.guest_name || '-'),
+      transaction_no: bidStr,
+      tx_date: String(ota.tx_date || ota.check_in || ''),
+      due_date: ota.check_out || null,
+      room_summary: String(ota.room_summary || '').trim(),
+      total_amount: total,
+      paid_amount: paid,
+      remaining_amount: remaining,
+      status,
+      notes: `Tagihan Kamar Ditanggung OTA (${platform})`,
+    });
+  }
+
   receivablesItems.sort((a, b) => b.tx_date.localeCompare(a.tx_date));
   const receivablesTotalAmount = receivablesItems.reduce((s, i) => s + i.total_amount, 0);
   const receivablesPaidTotal = receivablesItems.reduce((s, i) => s + i.paid_amount, 0);
   const receivablesUnpaidTotal = receivablesItems.reduce((s, i) => s + i.remaining_amount, 0);
   const receivablesUnpaidCount = receivablesItems.filter((i) => i.remaining_amount > 0).length;
+
+  const guestReceivablesItems = receivablesItems.filter((i) => i.source !== 'OTA');
+  const otaReceivablesItems = receivablesItems.filter((i) => i.source === 'OTA');
+
+  const guestTotalAmount = guestReceivablesItems.reduce((s, i) => s + i.total_amount, 0);
+  const guestPaidTotal = guestReceivablesItems.reduce((s, i) => s + i.paid_amount, 0);
+  const guestUnpaidTotal = guestReceivablesItems.reduce((s, i) => s + i.remaining_amount, 0);
+  const guestUnpaidCount = guestReceivablesItems.filter((i) => i.remaining_amount > 0).length;
+
+  const otaTotalAmount = otaReceivablesItems.reduce((s, i) => s + i.total_amount, 0);
+  const otaPaidTotal = otaReceivablesItems.reduce((s, i) => s + i.paid_amount, 0);
+  const otaUnpaidTotal = otaReceivablesItems.reduce((s, i) => s + i.remaining_amount, 0);
+  const otaUnpaidCount = otaReceivablesItems.filter((i) => i.remaining_amount > 0).length;
 
   // 5. Manual Banks
   const manualBanksTotal = manualBanksRes.rows.reduce(
@@ -804,7 +1607,17 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
 
   for (const r of ctx.roomSales || []) {
     if (r.is_complimentary) continue;
-    const amount = Math.round(Number(r.total_price) || 0);
+    const pMethod = String(r.payment_method || '').trim();
+    const pMethodUpper = pMethod.toUpperCase();
+    const pStatusUpper = String(r.payment_status || '').toUpperCase();
+    if (pMethodUpper.includes('BELUM BAYAR') || pMethodUpper.includes('PIUTANG')) continue;
+    const paidAmt = Math.round(Number(r.amount_paid) || 0);
+    const totalAmt = Math.round(Number(r.total_price) || 0);
+    const isPaidOrOtaCollect =
+      pStatusUpper === 'PAID' ||
+      pStatusUpper === 'LUNAS' ||
+      pMethodUpper === 'OTA COLLECT';
+    const amount = paidAmt > 0 ? paidAmt : isPaidOrOtaCollect ? totalAmt : 0;
     if (amount <= 0) continue;
     const txDate = String(r.tx_date || r.check_in || '').slice(0, 10);
     const txDatetime = r.tx_datetime ? String(r.tx_datetime).slice(0, 16) : `${txDate}, 14.00`;
@@ -828,6 +1641,15 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
 
   for (const p of ctx.posItemSales || []) {
     if (p.is_complimentary) continue;
+    const pStatusUpper = String(p.payment_status || 'PAID').toUpperCase();
+    const pMethodUpper = String(p.payment_method || '').toUpperCase();
+    if (
+      ['UNPAID', 'OPEN', 'PENDING', 'BILL_TO_ROOM', 'BILLED_TO_ROOM'].includes(pStatusUpper) ||
+      pMethodUpper.includes('BELUM BAYAR') ||
+      pMethodUpper.includes('PIUTANG')
+    ) {
+      continue;
+    }
     const amount = Math.round(Number(p.line_total) || 0);
     if (amount <= 0) continue;
     const txDate = String(p.tx_date || '').slice(0, 10);
@@ -847,6 +1669,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
   }
 
   for (const inc of ctx.financialsData?.other_income?.items || []) {
+    if (String((inc as any).payment_status || 'PAID').toUpperCase() === 'UNPAID') continue;
     const amount = Math.round(Number(inc.net_amount) || 0);
     if (amount <= 0) continue;
     const txDate = String(inc.transaction_date || '').slice(0, 10);
@@ -865,6 +1688,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
   }
 
   for (const exp of ctx.financialsData?.expense?.items || []) {
+    if (String((exp as any).payment_status || 'PAID').toUpperCase() === 'UNPAID') continue;
     const amount = Math.round(Number(exp.net_amount) || 0);
     if (amount <= 0) continue;
     const txDate = String(exp.transaction_date || '').slice(0, 10);
@@ -883,9 +1707,10 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
   }
 
   for (const pur of payablesItems) {
+    if (pur.tx_type === 'EXPENSE') continue;
     if (pur.tx_date < ctx.startDate || pur.tx_date > ctx.endDate) continue;
-    const amount = Math.round(Number(pur.total_amount) || 0);
-    if (amount <= 0) continue;
+    const paidAmt = Math.round(Number(pur.paid_amount) || 0);
+    if (paidAmt <= 0) continue;
     rawJournal.push({
       sortKey: `${pur.tx_date}_5_${pur.transaction_no}`,
       id: `JRN-PUR-${pur.id}`,
@@ -896,7 +1721,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       description: `${pur.notes || 'Pembelian Barang'} — ${pur.supplier_name}`,
       payment_method: String(pur.payment_method || 'Cash'),
       cash_in: 0,
-      cash_out: amount,
+      cash_out: paidAmt,
     });
   }
 
@@ -1227,6 +2052,14 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       paid_total: receivablesPaidTotal,
       unpaid_total: receivablesUnpaidTotal,
       unpaid_count: receivablesUnpaidCount,
+      guest_total_amount: guestTotalAmount,
+      guest_paid_total: guestPaidTotal,
+      guest_unpaid_total: guestUnpaidTotal,
+      guest_unpaid_count: guestUnpaidCount,
+      ota_total_amount: otaTotalAmount,
+      ota_paid_total: otaPaidTotal,
+      ota_unpaid_total: otaUnpaidTotal,
+      ota_unpaid_count: otaUnpaidCount,
     },
     general_journal: {
       opening_balance: 0,

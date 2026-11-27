@@ -1,12 +1,43 @@
 import { Router, Request, Response } from 'express';
 import { Pool } from 'pg';
+import path from 'path';
+import fs from 'fs';
+import multer from 'multer';
 import { hotelDateFromInstant, normalizeHotelDate } from '../../utils/hotelDate';
 import { getDailyKpiDrilldown, getDailyKpiHistory, getDailyKpis } from './dailyKpiService';
 import { calculateOccupancy } from './occupancyService';
 import { calculateFinancials } from './financialsService';
-import { getTransactions, settleTransactionPayment } from '../transactions/transactionService';
+import { getTransactions, settleTransactionPayment, addTransactionAttachment, executePurchaseLifecycle, executeExpenseLifecycle, hardDeleteTransaction } from '../transactions/transactionService';
 import { calculateHotelCollectibleBalance } from '../reservations/reservationFinancialCalculator';
-import { buildAccountingSubledgerData, ensureAccountingSchema } from './accountingService';
+import { buildAccountingSubledgerData, ensureAccountingSchema, fetchAccountingPayablesOnly } from './accountingService';
+import { TRANSACTION_ATTACHMENT_UPLOAD_DIR } from '../transactions/transactionAttachmentAccess';
+import { verifyToken } from '../auth/authService';
+
+const payablesStorage = multer.diskStorage({
+  destination: (_req: any, _file: any, cb: (error: Error | null, destination: string) => void) => {
+    fs.mkdirSync(TRANSACTION_ATTACHMENT_UPLOAD_DIR, { recursive: true });
+    cb(null, TRANSACTION_ATTACHMENT_UPLOAD_DIR);
+  },
+  filename: (_req: any, file: any, cb: (error: Error | null, filename: string) => void) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const safeExt = ['.jpg', '.jpeg', '.png', '.webp', '.pdf'].includes(ext) ? ext : '.jpg';
+    const safeName = `tx-att-${Date.now()}-${Math.round(Math.random() * 1e9)}${safeExt}`;
+    cb(null, safeName);
+  },
+});
+
+const uploadPayableProof = multer({
+  storage: payablesStorage,
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req: any, file: any, cb: any) => {
+    const allowed = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+    if (allowed.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Format berkas tidak didukung. Hanya JPG, PNG, WEBP, dan PDF yang diperbolehkan.'));
+    }
+  },
+});
 
 function parsePositiveInt(value: any): number | null {
   const n = Number(value);
@@ -529,8 +560,19 @@ export function createReportsRouter(pool: Pool): Router {
         )
       `;
 
-      // 1. Per-Room Occupancy & Revenue Ranking in [startDate, endDate] inclusive
-      const roomsRankingRes = await pool.query(
+      // 1–6c. Run all independent operational report queries in parallel
+      const [
+        roomsRankingRes,
+        compStaysRes,
+        posItemsRes,
+        purchaseLinesRes,
+        dailyOccupancyRes,
+        roomSalesRes,
+        cancelledBookingsRes,
+        pricingSettingsRes
+      ] = await Promise.all([
+        // 1. Per-Room Occupancy & Revenue Ranking in [startDate, endDate] inclusive
+        pool.query(
         `
         WITH active_rooms AS (
           SELECT
@@ -608,10 +650,10 @@ export function createReportsRouter(pool: Pool): Router {
         ORDER BY room_revenue DESC, booking_count DESC, ar.room_number ASC
         `,
         [propertyId, startDate, endDate]
-      );
+      ),
 
       // 2. Complimentary Reservations & Stays Summary in [startDate, endDate]
-      const compStaysRes = await pool.query(
+      pool.query(
         `
         SELECT
           r.id AS reservation_id,
@@ -662,10 +704,10 @@ export function createReportsRouter(pool: Pool): Router {
         ORDER BY r.check_in DESC, r.id DESC
         `,
         [propertyId, startDate, endDate]
-      );
+      ),
 
       // 3. Sales Item Breakdown (POS Order Items + Standalone POS/Product Transactions + HPP)
-      const posItemsRes = await pool.query(
+      pool.query(
         `
         SELECT * FROM (
           SELECT
@@ -704,14 +746,20 @@ export function createReportsRouter(pool: Pool): Router {
               'Cash'
             ) AS payment_method,
             CASE
-              WHEN po.reservation_id IS NOT NULL AND r.id IS NOT NULL THEN
+              -- Jika order POS dibebankan ke kamar (BILLED_TO_ROOM), status pembayarannya mengikuti pelunasan reservasi kamar
+              WHEN UPPER(COALESCE(po.status, '')) = 'BILLED_TO_ROOM' AND r.id IS NOT NULL THEN
                 CASE
                   WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
                     AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
                   THEN 'PAID'
                   ELSE COALESCE(NULLIF(BTRIM(r.payment_status), ''), 'UNPAID')
                 END
-              ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), 'PAID')
+              -- Jika order POS sudah dibayar langsung (CASH, QRIS, TRANSFER, dll) atau SALE transaction PAID
+              WHEN UPPER(COALESCE(po.status, '')) IN ('PAID', 'COMPLETED', 'CLOSED')
+                OR UPPER(COALESCE(t.payment_status, '')) = 'PAID' THEN
+                'PAID'
+              -- Fallback untuk status lainnya
+              ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), NULLIF(BTRIM(po.status), ''), 'PAID')
             END AS payment_status,
             t.id AS transaction_id,
             CASE
@@ -750,7 +798,8 @@ export function createReportsRouter(pool: Pool): Router {
               OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
               OR UPPER(COALESCE(po.status, '')) LIKE '%COMP%'
               OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMP%'
-            ) AS is_complimentary
+            ) AS is_complimentary,
+            'POS'::text AS sale_source
           FROM pos_order_items poi
           JOIN pos_orders po ON po.id = poi.order_id
           LEFT JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id AND pmi.property_id = po.property_id
@@ -865,10 +914,13 @@ export function createReportsRouter(pool: Pool): Router {
               COALESCE(t.net_amount, 0) <= 0
               OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
               OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
-            ) AS is_complimentary
+            ) AS is_complimentary,
+            'POS'::text AS sale_source
           FROM transactions t
           WHERE t.property_id = $1
             AND t.transaction_type = 'SALE'
+            AND UPPER(COALESCE(t.category_code, '')) != 'MINIBAR_SALES'
+            AND UPPER(COALESCE(t.source_type, '')) != 'MINIBAR'
             AND (
               UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER', 'MANUAL_SALE', 'OTHER_SALE')
               OR UPPER(COALESCE(t.category_code, '')) LIKE '%POS%'
@@ -892,14 +944,156 @@ export function createReportsRouter(pool: Pool): Router {
               WHERE po.property_id = t.property_id
                 AND po.id::text = COALESCE(t.source_id, '')
             )
+
+          UNION ALL
+
+          SELECT
+            (t.id * 1000 + COALESCE(mb_item.item_idx, 0))::bigint AS order_item_id,
+            t.id AS order_id,
+            COALESCE(NULLIF(BTRIM(b.bid), ''), NULLIF(BTRIM(r.booking_number), ''), t.transaction_no) AS booking_or_order_no,
+            to_char(t.transaction_date, 'YYYY-MM-DD') AS tx_date,
+            to_char(t.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI') AS tx_datetime,
+            COALESCE(NULLIF(BTRIM(r.guest_name), ''), NULLIF(BTRIM(t.guest_name_snapshot), ''), NULLIF(BTRIM(t.party_name), ''), 'Tamu Kamar') AS customer_name,
+            COALESCE(NULLIF(BTRIM(rm.room_number), ''), NULLIF(BTRIM(t.room_number_snapshot), ''), '-') AS room_or_table,
+            COALESCE(NULLIF(BTRIM(mb_item.item_name), ''), NULLIF(BTRIM(pmi_mb.name), ''), NULLIF(BTRIM(t.description), ''), 'Item Minibar') AS item_name,
+            COALESCE(NULLIF(BTRIM(mb_item.item_sku), ''), NULLIF(BTRIM(pmi_mb.item_code), ''), 'MINIBAR') AS item_code,
+            'Minibar'::text AS category_name,
+            COALESCE(mb_item.qty, 1)::numeric(12,3) AS quantity,
+            COALESCE(mb_item.unit_price, t.amount, t.net_amount, 0)::numeric(14,2) AS unit_price,
+            CASE WHEN COALESCE(mb_item.item_idx, 1) = 1 THEN COALESCE(t.discount_amount, 0) ELSE 0 END::numeric(14,2) AS discount_amount,
+            COALESCE(mb_item.subtotal, t.net_amount, 0)::numeric(14,2) AS line_total,
+            (
+              COALESCE(mb_item.qty, 1) * COALESCE(
+                NULLIF(pmi_mb.average_cost, 0),
+                NULLIF(pmi_mb.last_cost, 0),
+                0
+              )
+            )::numeric(14,2) AS total_hpp,
+            COALESCE(NULLIF(pmi_mb.average_cost, 0), NULLIF(pmi_mb.last_cost, 0), 0)::numeric(14,2) AS unit_hpp,
+            COALESCE(
+              NULLIF(BTRIM(t.payment_method), ''),
+              NULLIF(BTRIM(ht_mb.minibar_billing_meta->>'payment_method'), ''),
+              (
+                SELECT NULLIF(BTRIM(pt.payment_method), '')
+                FROM payment_transactions pt
+                WHERE (pt.transaction_id = t.id OR (t.reservation_id IS NOT NULL AND pt.reservation_id = t.reservation_id))
+                  AND pt.status = 'SUCCESS'
+                ORDER BY pt.id DESC
+                LIMIT 1
+              ),
+              'Tagihan Kamar'
+            ) AS payment_method,
+            CASE
+              WHEN t.reservation_id IS NOT NULL AND r.id IS NOT NULL THEN
+                CASE
+                  WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
+                    OR UPPER(COALESCE(t.payment_status, '')) = 'PAID'
+                  THEN 'PAID'
+                  ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), NULLIF(BTRIM(r.payment_status), ''), 'PAID')
+                END
+              ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), 'PAID')
+            END AS payment_status,
+            t.id AS transaction_id,
+            0::numeric(14,2) AS tax_amount,
+            0::numeric(14,2) AS service_amount,
+            CASE
+              WHEN t.reservation_id IS NOT NULL THEN 'Tamu Menginap'
+              ELSE 'Walk-In / Minibar'
+            END AS guest_segment,
+            (
+              SELECT ta.id
+              FROM transaction_attachments ta
+              WHERE ta.property_id = t.property_id
+                AND ta.transaction_id = t.id
+              ORDER BY CASE WHEN UPPER(COALESCE(ta.attachment_purpose, '')) = 'PAYMENT_PROOF' THEN 0 ELSE 1 END, ta.id DESC
+              LIMIT 1
+            ) AS attachment_id,
+            (
+              COALESCE(mb_item.subtotal, t.net_amount, 0) <= 0
+              OR UPPER(COALESCE(mb_item.item_role, '')) = 'COMPLIMENTARY'
+              OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
+              OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
+            ) AS is_complimentary,
+            'MINIBAR'::text AS sale_source
+          FROM transactions t
+          LEFT JOIN reservations r ON r.id = t.reservation_id
+          LEFT JOIN bookings b ON b.id = COALESCE(t.booking_id, r.booking_id)
+          LEFT JOIN rooms rm ON rm.id = r.room_id AND rm.property_id = t.property_id
+          LEFT JOIN folio_entries fe_mb
+            ON UPPER(COALESCE(t.source_type, '')) IN ('FOLIO_ENTRY', 'MINIBAR')
+           AND fe_mb.id::text = COALESCE(t.source_id, '')
+           AND fe_mb.property_id = t.property_id
+          LEFT JOIN housekeeping_tasks ht_mb
+            ON ht_mb.property_id = t.property_id
+           AND (
+             ht_mb.id::text = fe_mb.source_id
+             OR (fe_mb.id IS NULL AND UPPER(COALESCE(t.source_type, '')) = 'MINIBAR' AND ht_mb.id::text = t.source_id)
+           )
+          LEFT JOIN LATERAL (
+            SELECT
+              (mb_el.ord)::int AS item_idx,
+              NULLIF(BTRIM(mb_el.val->>'menu_item_id'), '')::int AS menu_item_id,
+              NULLIF(BTRIM(mb_el.val->>'name'), '') AS item_name,
+              NULLIF(BTRIM(mb_el.val->>'sku'), '') AS item_sku,
+              NULLIF(BTRIM(mb_el.val->>'item_role'), '') AS item_role,
+              COALESCE(NULLIF(mb_el.val->>'quantity', '')::numeric, 1) AS qty,
+              COALESCE(NULLIF(mb_el.val->>'unit_price', '')::numeric, 0) AS unit_price,
+              COALESCE(
+                NULLIF(mb_el.val->>'subtotal', '')::numeric,
+                COALESCE(NULLIF(mb_el.val->>'quantity', '')::numeric, 1) * COALESCE(NULLIF(mb_el.val->>'unit_price', '')::numeric, 0)
+              ) AS subtotal
+            FROM jsonb_array_elements(
+              CASE
+                WHEN ht_mb.id IS NOT NULL AND jsonb_typeof(ht_mb.minibar_items_json) = 'array' AND jsonb_array_length(ht_mb.minibar_items_json) > 0
+                THEN ht_mb.minibar_items_json
+                ELSE '[]'::jsonb
+              END
+            ) WITH ORDINALITY AS mb_el(val, ord)
+          ) mb_item ON TRUE
+          LEFT JOIN pos_menu_items pmi_mb
+            ON pmi_mb.id = mb_item.menu_item_id
+           AND pmi_mb.property_id = t.property_id
+          WHERE t.property_id = $1
+            AND t.transaction_type = 'SALE'
+            AND (
+              UPPER(COALESCE(t.category_code, '')) = 'MINIBAR_SALES'
+              OR UPPER(COALESCE(t.source_type, '')) = 'MINIBAR'
+              OR (
+                UPPER(COALESCE(t.source_type, '')) = 'FOLIO_ENTRY'
+                AND fe_mb.id IS NOT NULL
+                AND (
+                  UPPER(COALESCE(fe_mb.entry_type, '')) = 'MINIBAR'
+                  OR UPPER(COALESCE(fe_mb.source_type, '')) = 'MINIBAR'
+                  OR UPPER(COALESCE(fe_mb.revenue_category, '')) = 'MINIBAR_SALES'
+                )
+              )
+            )
+            AND t.deleted_at IS NULL
+            AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+            AND NOT EXISTS (
+              SELECT 1 FROM transactions t_rev
+              WHERE t_rev.property_id = t.property_id
+                AND t_rev.reversal_of_transaction_id = t.id
+                AND t_rev.deleted_at IS NULL
+            )
+            AND (
+              t.reservation_id IS NULL
+              OR (
+                UPPER(COALESCE(r.status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+                AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+                AND COALESCE(b.booking_status, '') != 'CANCELLED'
+              )
+            )
+            AND t.transaction_date >= $2::date
+            AND t.transaction_date <= $3::date
         ) combined_pos
         ORDER BY tx_date DESC, order_id DESC, order_item_id ASC
         `,
         [propertyId, startDate, endDate]
-      );
+      ),
 
       // 4. Purchase Line Items for Pembelian Report (Transactions PURCHASE + POS Purchase Orders)
-      const purchaseLinesRes = await pool.query(
+      pool.query(
         `
         SELECT * FROM (
           SELECT
@@ -933,6 +1127,7 @@ export function createReportsRouter(pool: Pool): Router {
             AND t.transaction_type = 'PURCHASE'
             AND t.deleted_at IS NULL
             AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+            AND COALESCE(UPPER(t.approval_status), 'APPROVED') != 'REJECTED'
             AND t.transaction_date >= $2::date
             AND t.transaction_date <= $3::date
 
@@ -963,7 +1158,8 @@ export function createReportsRouter(pool: Pool): Router {
           LEFT JOIN pos_menu_items pmi ON pmi.id = ppoi.product_id AND pmi.property_id = ppo.property_id
           LEFT JOIN pos_product_uoms u ON u.id = ppoi.uom_id
           WHERE ppo.property_id = $1
-            AND COALESCE(ppo.status, 'DRAFT') != 'CANCELLED'
+            AND COALESCE(UPPER(ppo.status), 'DRAFT') = 'COMPLETED'
+            AND COALESCE(UPPER(ppo.approval_status), 'APPROVED') = 'APPROVED'
             AND ppo.order_date >= $2::date
             AND ppo.order_date <= $3::date
             AND NOT EXISTS (
@@ -978,10 +1174,10 @@ export function createReportsRouter(pool: Pool): Router {
         ORDER BY transaction_date DESC, transaction_id DESC, sort_order ASC
         `,
         [propertyId, startDate, endDate]
-      );
+      ),
 
       // 5. Daily Occupancy Bar Series
-      const dailyOccupancyRes = await pool.query(
+      pool.query(
         `
         WITH dates AS (
           SELECT d::date AS hotel_date
@@ -1037,10 +1233,10 @@ export function createReportsRouter(pool: Pool): Router {
         ORDER BY dt.hotel_date ASC
         `,
         [propertyId, startDate, endDate]
-      );
+      ),
 
       // 6. Enriched Room Sales (Opsi 1: Daily / Period-Prorated Room Revenue + Room Rate per Night)
-      const roomSalesRes = await pool.query(
+      pool.query(
         `
         WITH raw_room_sales AS (
           SELECT
@@ -1063,18 +1259,45 @@ export function createReportsRouter(pool: Pool): Router {
             COALESCE(NULLIF(BTRIM(r.guest_name), ''), NULLIF(BTRIM(b.guest_name_snapshot), ''), 'Tamu Hotel') AS guest_name,
             COALESCE(rm.room_number, '-') AS room_number,
             COALESCE(rt.name, r.booked_room_type_name_snapshot, rm.name, 'Kamar') AS room_type_name,
-            COALESCE(
-              NULLIF(r.total_price, 0),
-              (
-                SELECT COALESCE(SUM(t.net_amount), 0)
-                FROM transactions t
-                WHERE t.property_id = b.property_id
-                  AND t.reservation_id = r.id
-                  AND t.transaction_type = 'SALE'
-                  AND t.deleted_at IS NULL
-                  AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
-              ),
-              0
+            GREATEST(
+              0,
+              COALESCE(
+                NULLIF(r.total_price, 0),
+                (
+                  SELECT COALESCE(SUM(t.net_amount), 0)
+                  FROM transactions t
+                  WHERE t.property_id = b.property_id
+                    AND t.reservation_id = r.id
+                    AND t.transaction_type = 'SALE'
+                    AND UPPER(COALESCE(t.category_code, '')) != 'MINIBAR_SALES'
+                    AND t.deleted_at IS NULL
+                    AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+                ),
+                0
+              ) - COALESCE(
+                (
+                  SELECT SUM(fe_ex.amount)
+                  FROM folio_entries fe_ex
+                  WHERE fe_ex.reservation_id = r.id
+                    AND fe_ex.property_id = b.property_id
+                    AND fe_ex.direction = 'DEBIT'
+                    AND COALESCE(fe_ex.is_voided, FALSE) = FALSE
+                    AND COALESCE(UPPER(fe_ex.status), 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+                    AND (
+                      UPPER(COALESCE(fe_ex.entry_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS')
+                      OR UPPER(COALESCE(fe_ex.source_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS')
+                      OR UPPER(COALESCE(fe_ex.revenue_category, '')) = 'MINIBAR_SALES'
+                    )
+                    AND EXISTS (
+                      SELECT 1 FROM folio_entries fe_rc
+                      WHERE fe_rc.reservation_id = r.id
+                        AND fe_rc.direction = 'DEBIT'
+                        AND COALESCE(fe_rc.is_voided, FALSE) = FALSE
+                        AND UPPER(COALESCE(fe_rc.entry_type, '')) NOT IN ('MINIBAR', 'POS_ORDER', 'POS')
+                    )
+                ),
+                0
+              )
             )::numeric(14,2) AS full_total_price,
             COALESCE(
               NULLIF(r.discount_amount, 0),
@@ -1320,10 +1543,10 @@ export function createReportsRouter(pool: Pool): Router {
         ORDER BY check_in DESC, reservation_id DESC
         `,
         [propertyId, startDate, endDate]
-      );
+      ),
 
       // 6b. Cancelled Bookings / Reservations in [startDate, endDate]
-      const cancelledBookingsRes = await pool.query(
+      pool.query(
         `
         SELECT
           r.id AS reservation_id,
@@ -1357,10 +1580,10 @@ export function createReportsRouter(pool: Pool): Router {
         ORDER BY COALESCE(r.cancelled_at, r.check_in) DESC, r.id DESC
         `,
         [propertyId, startDate, endDate]
-      );
+      ),
 
       // 6c. Property Pricing Settings (for PPN / Tax calculation)
-      const pricingSettingsRes = await pool.query(
+      pool.query(
         `
         SELECT
           COALESCE(tax_percent, 10)::numeric(5,2) AS tax_percent,
@@ -1372,7 +1595,8 @@ export function createReportsRouter(pool: Pool): Router {
         LIMIT 1
         `,
         [propertyId]
-      );
+      )
+      ]);
       const pricingSettings = pricingSettingsRes.rows[0] || {
         tax_percent: 10,
         service_charge_percent: 0,
@@ -1425,67 +1649,301 @@ export function createReportsRouter(pool: Pool): Router {
         (s: number, r: any) => s + (Number(r.discount_amount) || 0),
         0
       );
-      const bookingGlobalDiscRes = await pool.query(
-        `
-        SELECT
-          COALESCE(SUM(b.global_discount_amount), 0)::numeric(14,2) AS global_disc_total,
-          COUNT(*) FILTER (WHERE COALESCE(b.global_discount_amount, 0) > 0)::int AS global_disc_count
-        FROM bookings b
-        WHERE b.property_id = $1
-          AND COALESCE(b.booking_status, '') != 'CANCELLED'
-          AND COALESCE(b.global_discount_amount, 0) > 0
-          AND EXISTS (
-            SELECT 1 FROM reservations r
-            WHERE r.booking_id = b.id
-              AND r.status IN ('BOOKED', 'CHECKED_IN', 'CHECKED_OUT')
-              AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
-              AND r.check_in::date <= $3::date
-              AND GREATEST(r.check_out::date, (r.check_in::date + INTERVAL '1 day')::date) > $2::date
-              AND COALESCE(r.discount_amount, 0) = 0
-          )
-        `,
-        [propertyId, startDate, endDate]
-      );
-      const txDiscountRes = await pool.query(
-        `
-        SELECT
-          COALESCE(SUM(CASE
-            WHEN UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER')
+
+      const [
+        bookingGlobalDiscRes,
+        txDiscountRes,
+        financialsData,
+        txAggRes,
+        stockMoveRes,
+        cashFlowRes,
+        balanceSheetRes,
+      ] = await Promise.all([
+        pool.query(
+          `
+          SELECT
+            COALESCE(SUM(b.global_discount_amount), 0)::numeric(14,2) AS global_disc_total,
+            COUNT(*) FILTER (WHERE COALESCE(b.global_discount_amount, 0) > 0)::int AS global_disc_count
+          FROM bookings b
+          WHERE b.property_id = $1
+            AND COALESCE(b.booking_status, '') != 'CANCELLED'
+            AND COALESCE(b.global_discount_amount, 0) > 0
+            AND EXISTS (
+              SELECT 1 FROM reservations r
+              WHERE r.booking_id = b.id
+                AND r.status IN ('BOOKED', 'CHECKED_IN', 'CHECKED_OUT')
+                AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+                AND r.check_in::date <= $3::date
+                AND GREATEST(r.check_out::date, (r.check_in::date + INTERVAL '1 day')::date) > $2::date
+                AND COALESCE(r.discount_amount, 0) = 0
+            )
+          `,
+          [propertyId, startDate, endDate]
+        ),
+        pool.query(
+          `
+          SELECT
+            COALESCE(SUM(CASE
+              WHEN UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER')
+                OR UPPER(COALESCE(t.category_code, '')) LIKE '%POS%'
+                OR UPPER(COALESCE(t.category_code, '')) LIKE '%FNB%'
+              THEN COALESCE(t.discount_amount, 0)
+              ELSE 0
+            END), 0)::numeric(14,2) AS pos_discount_total,
+            COUNT(*) FILTER (WHERE (
+              UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER')
               OR UPPER(COALESCE(t.category_code, '')) LIKE '%POS%'
               OR UPPER(COALESCE(t.category_code, '')) LIKE '%FNB%'
-            THEN COALESCE(t.discount_amount, 0)
-            ELSE 0
-          END), 0)::numeric(14,2) AS pos_discount_total,
-          COUNT(*) FILTER (WHERE (
-            UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER')
-            OR UPPER(COALESCE(t.category_code, '')) LIKE '%POS%'
-            OR UPPER(COALESCE(t.category_code, '')) LIKE '%FNB%'
-          ) AND COALESCE(t.discount_amount, 0) > 0)::int AS pos_discount_count,
-          COALESCE(SUM(CASE
-            WHEN UPPER(COALESCE(t.source_type, '')) NOT IN ('POS', 'POS_ORDER')
+            ) AND COALESCE(t.discount_amount, 0) > 0)::int AS pos_discount_count,
+            COALESCE(SUM(CASE
+              WHEN UPPER(COALESCE(t.source_type, '')) NOT IN ('POS', 'POS_ORDER')
+                AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%POS%'
+                AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%FNB%'
+                AND t.reservation_id IS NULL
+              THEN COALESCE(t.discount_amount, 0)
+              ELSE 0
+            END), 0)::numeric(14,2) AS standalone_room_discount_total,
+            COUNT(*) FILTER (WHERE (
+              UPPER(COALESCE(t.source_type, '')) NOT IN ('POS', 'POS_ORDER')
               AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%POS%'
               AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%FNB%'
               AND t.reservation_id IS NULL
-            THEN COALESCE(t.discount_amount, 0)
-            ELSE 0
-          END), 0)::numeric(14,2) AS standalone_room_discount_total,
-          COUNT(*) FILTER (WHERE (
-            UPPER(COALESCE(t.source_type, '')) NOT IN ('POS', 'POS_ORDER')
-            AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%POS%'
-            AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%FNB%'
-            AND t.reservation_id IS NULL
-          ) AND COALESCE(t.discount_amount, 0) > 0)::int AS standalone_room_discount_count
-        FROM transactions t
-        WHERE t.property_id = $1
-          AND t.transaction_type = 'SALE'
-          AND t.deleted_at IS NULL
-          AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
-          AND t.transaction_date >= $2::date
-          AND t.transaction_date <= $3::date
-          ${nonCancelledTxFilter}
-        `,
-        [propertyId, startDate, endDate]
-      );
+            ) AND COALESCE(t.discount_amount, 0) > 0)::int AS standalone_room_discount_count
+          FROM transactions t
+          WHERE t.property_id = $1
+            AND t.transaction_type = 'SALE'
+            AND t.deleted_at IS NULL
+            AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+            AND t.transaction_date >= $2::date
+            AND t.transaction_date <= $3::date
+            ${nonCancelledTxFilter}
+          `,
+          [propertyId, startDate, endDate]
+        ),
+        calculateFinancials(pool, {
+          property_id: propertyId,
+          start_date: startDate,
+          end_date: endDate
+        }),
+        pool.query(
+          `
+          SELECT
+            COALESCE(SUM(CASE WHEN t.transaction_type IN ('SALE', 'INCOME') THEN COALESCE(t.tax_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS sales_tax,
+            COALESCE(SUM(CASE WHEN t.transaction_type IN ('SALE', 'INCOME') THEN COALESCE(t.service_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS sales_service,
+            COALESCE(SUM(CASE WHEN t.transaction_type IN ('SALE', 'INCOME') THEN COALESCE(t.rounding_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS sales_rounding,
+            COALESCE(SUM(CASE WHEN t.transaction_type = 'PURCHASE' THEN COALESCE(t.discount_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS purchase_discount,
+            COALESCE(SUM(CASE WHEN t.transaction_type = 'PURCHASE' THEN COALESCE(t.tax_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS purchase_tax
+          FROM transactions t
+          WHERE t.property_id = $1
+            AND t.deleted_at IS NULL
+            AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+            AND t.transaction_date >= $2::date
+            AND t.transaction_date <= $3::date
+            ${nonCancelledTxFilter}
+          `,
+          [propertyId, startDate, endDate]
+        ),
+        pool.query(
+          `
+          SELECT
+            COALESCE(SUM(
+              CASE
+                WHEN (UPPER(COALESCE(so.operation_type, '')) LIKE '%OPNAME%' OR UPPER(COALESCE(so.operation_type, '')) LIKE '%ADJUST%')
+                  THEN ABS(sm.quantity_delta) * COALESCE(NULLIF(sm.unit_cost, 0), NULLIF(pmi.average_cost, 0), NULLIF(pmi.last_cost, 0), 0)
+                ELSE 0
+              END
+            ), 0)::numeric(14,2) AS opname_cost,
+            COALESCE(SUM(
+              CASE
+                WHEN sm.quantity_delta < 0
+                  AND UPPER(COALESCE(so.operation_type, '')) NOT LIKE '%OPNAME%'
+                  AND UPPER(COALESCE(so.operation_type, '')) NOT LIKE '%ADJUST%'
+                  AND UPPER(COALESCE(so.operation_type, '')) NOT LIKE '%SALE%'
+                  AND UPPER(COALESCE(so.operation_type, '')) NOT LIKE '%POS%'
+                  THEN ABS(sm.quantity_delta) * COALESCE(NULLIF(sm.unit_cost, 0), NULLIF(pmi.average_cost, 0), NULLIF(pmi.last_cost, 0), 0)
+                ELSE 0
+              END
+            ), 0)::numeric(14,2) AS stock_out_cost
+          FROM stock_movements sm
+          JOIN stock_operations so ON so.id = sm.operation_id
+          LEFT JOIN pos_menu_items pmi ON pmi.id = sm.product_id AND pmi.property_id = sm.property_id
+          WHERE sm.property_id = $1
+            AND ((sm.created_at AT TIME ZONE 'Asia/Jakarta')::date) >= $2::date
+            AND ((sm.created_at AT TIME ZONE 'Asia/Jakarta')::date) <= $3::date
+          `,
+          [propertyId, startDate, endDate]
+        ),
+        pool.query(
+          `
+          WITH pt_cash AS (
+            SELECT
+              ((pt.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')::date AS p_date,
+              COALESCE(pt.amount, 0)::numeric AS amount,
+              UPPER(COALESCE(pt.transaction_type, 'PAYMENT')) AS tx_type
+            FROM payment_transactions pt
+            LEFT JOIN reservations r ON r.id = pt.reservation_id
+            LEFT JOIN bookings b ON b.id = COALESCE(pt.booking_id, r.booking_id)
+            WHERE (pt.property_id = $1 OR b.property_id = $1)
+              AND pt.status = 'SUCCESS'
+              AND (r.id IS NULL OR (UPPER(COALESCE(r.status, '')) NOT IN ('CANCELLED', 'NO_SHOW') AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')))
+              AND (b.id IS NULL OR UPPER(COALESCE(b.booking_status, '')) != 'CANCELLED')
+          ),
+          tx_cash AS (
+            SELECT
+              t.transaction_date AS t_date,
+              t.transaction_type,
+              t.category_code,
+              t.department_code,
+              COALESCE(t.net_amount, 0)::numeric AS net_amount,
+              UPPER(COALESCE(t.payment_status, 'PAID')) AS payment_status,
+              UPPER(COALESCE(t.approval_status, 'APPROVED')) AS approval_status,
+              t.reservation_id,
+              t.booking_id
+            FROM transactions t
+            WHERE t.property_id = $1
+              AND t.deleted_at IS NULL
+              AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+              ${nonCancelledTxFilter}
+          )
+          SELECT
+            (
+              COALESCE((SELECT SUM(CASE WHEN tx_type = 'DEPOSIT_REFUND' THEN -amount ELSE amount END) FROM pt_cash WHERE p_date < $2::date), 0)
+              + COALESCE((SELECT SUM(net_amount) FROM tx_cash WHERE t_date < $2::date AND transaction_type IN ('SALE', 'INCOME') AND reservation_id IS NULL AND booking_id IS NULL AND payment_status = 'PAID'), 0)
+              - COALESCE((SELECT SUM(net_amount) FROM tx_cash WHERE t_date < $2::date AND transaction_type IN ('EXPENSE', 'PURCHASE') AND payment_status = 'PAID' AND approval_status = 'APPROVED'), 0)
+            )::numeric(14,2) AS opening_cash_balance,
+            (
+              COALESCE((SELECT SUM(amount) FROM pt_cash WHERE p_date >= $2::date AND p_date <= $3::date AND tx_type IN ('PAYMENT', 'CORRECTION_REPLACEMENT', 'DEPOSIT')), 0)
+              + COALESCE((SELECT SUM(net_amount) FROM tx_cash WHERE t_date >= $2::date AND t_date <= $3::date AND transaction_type = 'SALE' AND reservation_id IS NULL AND booking_id IS NULL), 0)
+            )::numeric(14,2) AS customer_receipts,
+            (
+              COALESCE((SELECT SUM(net_amount) FROM tx_cash WHERE t_date >= $2::date AND t_date <= $3::date AND transaction_type = 'PURCHASE' AND payment_status = 'PAID' AND approval_status = 'APPROVED'), 0)
+              + COALESCE((
+                SELECT SUM(ppo.total_estimated_amount)
+                FROM pos_purchase_orders ppo
+                WHERE ppo.property_id = $1
+                  AND ppo.status = 'COMPLETED'
+                  AND COALESCE(UPPER(ppo.approval_status), 'APPROVED') = 'APPROVED'
+                  AND ppo.order_date >= $2::date
+                  AND ppo.order_date <= $3::date
+                  AND NOT EXISTS (
+                    SELECT 1 FROM transactions t2
+                    WHERE t2.property_id = ppo.property_id
+                      AND t2.transaction_type = 'PURCHASE'
+                      AND t2.deleted_at IS NULL
+                      AND t2.source_reference = ppo.po_number
+                  )
+              ), 0)
+            )::numeric(14,2) AS supplier_payments,
+            COALESCE((
+              SELECT SUM(net_amount) FROM tx_cash
+              WHERE t_date >= $2::date AND t_date <= $3::date
+                AND transaction_type = 'EXPENSE'
+                AND payment_status = 'PAID'
+                AND approval_status = 'APPROVED'
+                AND UPPER(COALESCE(department_code, '')) NOT LIKE '%MAINT%'
+                AND UPPER(COALESCE(category_code, '')) NOT LIKE '%MAINT%'
+            ), 0)::numeric(14,2) AS operating_expenses,
+            COALESCE((
+              SELECT SUM(net_amount) FROM tx_cash
+              WHERE t_date >= $2::date AND t_date <= $3::date
+                AND transaction_type = 'EXPENSE'
+                AND payment_status = 'PAID'
+                AND approval_status = 'APPROVED'
+                AND (UPPER(COALESCE(department_code, '')) LIKE '%MAINT%' OR UPPER(COALESCE(category_code, '')) LIKE '%MAINT%')
+            ), 0)::numeric(14,2) AS maintenance_expenses,
+            COALESCE((
+              SELECT SUM(net_amount) FROM tx_cash
+              WHERE t_date >= $2::date AND t_date <= $3::date
+                AND transaction_type = 'INCOME'
+            ), 0)::numeric(14,2) AS other_income_receipts,
+            COALESCE((
+              SELECT SUM(amount) FROM pt_cash
+              WHERE p_date >= $2::date AND p_date <= $3::date
+                AND tx_type = 'DEPOSIT_REFUND'
+            ), 0)::numeric(14,2) AS other_expenses
+          `,
+          [propertyId, startDate, endDate]
+        ),
+        pool.query(
+          `
+          WITH method_balances AS (
+            SELECT
+              UPPER(COALESCE(m.method, '')) AS method_upper,
+              (COALESCE(m.booking_total, 0) + COALESCE(m.pos_total, 0) + COALESCE(m.income_total, 0) - COALESCE(m.purchase_total, 0) - COALESCE(m.expense_total, 0))::numeric AS net_bal
+            FROM (
+              SELECT
+                COALESCE(
+                  NULLIF(BTRIM(t.payment_method), ''),
+                  (
+                    SELECT NULLIF(BTRIM(pt.payment_method), '')
+                    FROM payment_transactions pt
+                    WHERE (pt.transaction_id = t.id OR (t.reservation_id IS NOT NULL AND pt.reservation_id = t.reservation_id))
+                      AND pt.status = 'SUCCESS'
+                    ORDER BY pt.id DESC LIMIT 1
+                  ),
+                  (
+                    SELECT NULLIF(BTRIM(pt.payment_method), '')
+                    FROM payment_allocations pa
+                    JOIN payment_transactions pt ON pt.id = pa.payment_transaction_id
+                    WHERE t.booking_id IS NOT NULL AND pa.booking_id = t.booking_id
+                      AND pa.status = 'ACTIVE' AND pt.status = 'SUCCESS'
+                    ORDER BY pt.id DESC LIMIT 1
+                  ),
+                  'BELUM_DIISI'
+                ) AS method,
+                SUM(CASE WHEN t.transaction_type = 'SALE' AND UPPER(COALESCE(t.source_type, '')) NOT IN ('POS', 'POS_ORDER') THEN t.net_amount ELSE 0 END) AS booking_total,
+                SUM(CASE WHEN t.transaction_type = 'SALE' AND UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER') THEN t.net_amount ELSE 0 END) AS pos_total,
+                SUM(CASE WHEN t.transaction_type = 'INCOME' THEN t.net_amount ELSE 0 END) AS income_total,
+                SUM(CASE WHEN t.transaction_type = 'PURCHASE' AND COALESCE(UPPER(t.approval_status), 'APPROVED') = 'APPROVED' AND UPPER(COALESCE(t.payment_status, 'PAID')) = 'PAID' THEN t.net_amount ELSE 0 END) AS purchase_total,
+                SUM(CASE WHEN t.transaction_type = 'EXPENSE' AND COALESCE(UPPER(t.approval_status), 'APPROVED') = 'APPROVED' AND UPPER(COALESCE(t.payment_status, 'PAID')) = 'PAID' THEN t.net_amount ELSE 0 END) AS expense_total
+              FROM transactions t
+              WHERE t.property_id = $1
+                AND t.deleted_at IS NULL
+                AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+                AND t.transaction_date <= $2::date
+                ${nonCancelledTxFilter}
+              GROUP BY 1
+            ) m
+          )
+          SELECT
+            COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper IN ('CASH', 'TUNAI')), 0)::numeric(14,2) AS cash_on_hand,
+            COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper IN ('BANK')), 0)::numeric(14,2) AS bank_account,
+            COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper LIKE '%TRANSFER%' OR method_upper LIKE '%BCA%' OR method_upper LIKE '%MANDIRI%' OR method_upper LIKE '%BRI%' OR method_upper LIKE '%BNI%'), 0)::numeric(14,2) AS transfer_bank,
+            COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper LIKE '%QRIS%' OR method_upper LIKE '%GOPAY%' OR method_upper LIKE '%OVO%' OR method_upper LIKE '%DANA%' OR method_upper LIKE '%EWALLET%'), 0)::numeric(14,2) AS qris_balance,
+            COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper LIKE '%CARD%' OR method_upper LIKE '%DEBIT%' OR method_upper LIKE '%KREDIT%' OR method_upper LIKE '%EDC%'), 0)::numeric(14,2) AS card_edc,
+            COALESCE((
+              SELECT SUM(COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))))
+              FROM reservations r
+              JOIN bookings b ON b.id = r.booking_id
+              WHERE b.property_id = $1
+                AND r.status IN ('BOOKED', 'CHECKED_IN', 'CHECKED_OUT')
+                AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+                AND COALESCE(b.booking_status, '') != 'CANCELLED'
+                AND UPPER(COALESCE(r.payment_status, '')) NOT IN ('PAID', 'LUNAS', 'COMPLIMENTARY')
+                AND COALESCE(r.discount_percent, 0) < 100
+                AND NOT EXISTS (
+                  SELECT 1 FROM reservation_complimentary_requests rcr
+                  WHERE rcr.reservation_id = r.id AND rcr.status = 'APPROVED'
+                )
+                AND r.check_in::date <= $2::date
+            ), 0)::numeric(14,2) AS accounts_receivable,
+            COALESCE((
+              SELECT SUM(sb.quantity * COALESCE(NULLIF(pmi.average_cost, 0), NULLIF(pmi.last_cost, 0), 0))
+              FROM stock_balances sb
+              JOIN pos_menu_items pmi ON pmi.id = sb.product_id AND pmi.property_id = sb.property_id
+              WHERE sb.property_id = $1
+                AND sb.quantity > 0
+            ), 0)::numeric(14,2) AS inventory_value,
+            COALESCE((
+              SELECT SUM(d.original_amount)
+              FROM deposits d
+              WHERE d.property_id = $1
+                AND d.status IN ('RECEIVED', 'PARTIALLY_USED')
+            ), 0)::numeric(14,2) AS guest_deposits
+          `,
+          [propertyId, endDate]
+        ),
+      ]);
 
       const globalDiscRow = bookingGlobalDiscRes.rows[0] || {};
       const txDiscRow = txDiscountRes.rows[0] || {};
@@ -1509,250 +1967,21 @@ export function createReportsRouter(pool: Pool): Router {
         total_discount_count: roomDiscountCount + posDiscountCount
       };
 
-      // 8. Accounting Statements: Profit/Loss, Cash Flow, and Balance Sheet
-      const financialsData = await calculateFinancials(pool, {
-        property_id: propertyId,
-        start_date: startDate,
-        end_date: endDate
-      });
-
-      const txAggRes = await pool.query(
-        `
-        SELECT
-          COALESCE(SUM(CASE WHEN t.transaction_type IN ('SALE', 'INCOME') THEN COALESCE(t.tax_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS sales_tax,
-          COALESCE(SUM(CASE WHEN t.transaction_type IN ('SALE', 'INCOME') THEN COALESCE(t.service_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS sales_service,
-          COALESCE(SUM(CASE WHEN t.transaction_type IN ('SALE', 'INCOME') THEN COALESCE(t.rounding_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS sales_rounding,
-          COALESCE(SUM(CASE WHEN t.transaction_type = 'PURCHASE' THEN COALESCE(t.discount_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS purchase_discount,
-          COALESCE(SUM(CASE WHEN t.transaction_type = 'PURCHASE' THEN COALESCE(t.tax_amount, 0) ELSE 0 END), 0)::numeric(14,2) AS purchase_tax
-        FROM transactions t
-        WHERE t.property_id = $1
-          AND t.deleted_at IS NULL
-          AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
-          AND t.transaction_date >= $2::date
-          AND t.transaction_date <= $3::date
-          ${nonCancelledTxFilter}
-        `,
-        [propertyId, startDate, endDate]
-      );
       const txAgg = txAggRes.rows[0] || {};
-
-      // Stock Movements Valuation (Stok Keluar & Opname Stok in [startDate, endDate])
-      const stockMoveRes = await pool.query(
-        `
-        SELECT
-          COALESCE(SUM(
-            CASE
-              WHEN (UPPER(COALESCE(so.operation_type, '')) LIKE '%OPNAME%' OR UPPER(COALESCE(so.operation_type, '')) LIKE '%ADJUST%')
-                THEN ABS(sm.quantity_delta) * COALESCE(NULLIF(sm.unit_cost, 0), NULLIF(pmi.average_cost, 0), NULLIF(pmi.last_cost, 0), 0)
-              ELSE 0
-            END
-          ), 0)::numeric(14,2) AS opname_cost,
-          COALESCE(SUM(
-            CASE
-              WHEN sm.quantity_delta < 0
-                AND UPPER(COALESCE(so.operation_type, '')) NOT LIKE '%OPNAME%'
-                AND UPPER(COALESCE(so.operation_type, '')) NOT LIKE '%ADJUST%'
-                AND UPPER(COALESCE(so.operation_type, '')) NOT LIKE '%SALE%'
-                AND UPPER(COALESCE(so.operation_type, '')) NOT LIKE '%POS%'
-                THEN ABS(sm.quantity_delta) * COALESCE(NULLIF(sm.unit_cost, 0), NULLIF(pmi.average_cost, 0), NULLIF(pmi.last_cost, 0), 0)
-              ELSE 0
-            END
-          ), 0)::numeric(14,2) AS stock_out_cost
-        FROM stock_movements sm
-        JOIN stock_operations so ON so.id = sm.operation_id
-        LEFT JOIN pos_menu_items pmi ON pmi.id = sm.product_id AND pmi.property_id = sm.property_id
-        WHERE sm.property_id = $1
-          AND ((sm.created_at AT TIME ZONE 'Asia/Jakarta')::date) >= $2::date
-          AND ((sm.created_at AT TIME ZONE 'Asia/Jakarta')::date) <= $3::date
-        `,
-        [propertyId, startDate, endDate]
-      );
       const stockMove = stockMoveRes.rows[0] || {};
-
-      // Cash Flow Query (Opening Balance before startDate + Period Movements)
-      const cashFlowRes = await pool.query(
-        `
-        WITH pt_cash AS (
-          SELECT
-            ((pt.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')::date AS p_date,
-            COALESCE(pt.amount, 0)::numeric AS amount,
-            UPPER(COALESCE(pt.transaction_type, 'PAYMENT')) AS tx_type
-          FROM payment_transactions pt
-          LEFT JOIN reservations r ON r.id = pt.reservation_id
-          LEFT JOIN bookings b ON b.id = COALESCE(pt.booking_id, r.booking_id)
-          WHERE (pt.property_id = $1 OR b.property_id = $1)
-            AND pt.status = 'SUCCESS'
-            AND (r.id IS NULL OR (UPPER(COALESCE(r.status, '')) NOT IN ('CANCELLED', 'NO_SHOW') AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')))
-            AND (b.id IS NULL OR UPPER(COALESCE(b.booking_status, '')) != 'CANCELLED')
-        ),
-        tx_cash AS (
-          SELECT
-            t.transaction_date AS t_date,
-            t.transaction_type,
-            t.category_code,
-            t.department_code,
-            COALESCE(t.net_amount, 0)::numeric AS net_amount,
-            UPPER(COALESCE(t.payment_status, 'PAID')) AS payment_status,
-            t.reservation_id,
-            t.booking_id
-          FROM transactions t
-          WHERE t.property_id = $1
-            AND t.deleted_at IS NULL
-            AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
-            ${nonCancelledTxFilter}
-        )
-        SELECT
-          -- Opening cash before $2::date
-          (
-            COALESCE((SELECT SUM(CASE WHEN tx_type = 'DEPOSIT_REFUND' THEN -amount ELSE amount END) FROM pt_cash WHERE p_date < $2::date), 0)
-            + COALESCE((SELECT SUM(net_amount) FROM tx_cash WHERE t_date < $2::date AND transaction_type IN ('SALE', 'INCOME') AND reservation_id IS NULL AND booking_id IS NULL AND payment_status = 'PAID'), 0)
-            - COALESCE((SELECT SUM(net_amount) FROM tx_cash WHERE t_date < $2::date AND transaction_type IN ('EXPENSE', 'PURCHASE') AND payment_status = 'PAID'), 0)
-          )::numeric(14,2) AS opening_cash_balance,
-          -- Customer receipts in [$2, $3]
-          (
-            COALESCE((SELECT SUM(amount) FROM pt_cash WHERE p_date >= $2::date AND p_date <= $3::date AND tx_type IN ('PAYMENT', 'CORRECTION_REPLACEMENT', 'DEPOSIT')), 0)
-            + COALESCE((SELECT SUM(net_amount) FROM tx_cash WHERE t_date >= $2::date AND t_date <= $3::date AND transaction_type = 'SALE' AND reservation_id IS NULL AND booking_id IS NULL), 0)
-          )::numeric(14,2) AS customer_receipts,
-          -- Supplier payments in [$2, $3]
-          (
-            COALESCE((SELECT SUM(net_amount) FROM tx_cash WHERE t_date >= $2::date AND t_date <= $3::date AND transaction_type = 'PURCHASE'), 0)
-            + COALESCE((
-              SELECT SUM(ppo.total_estimated_amount)
-              FROM pos_purchase_orders ppo
-              WHERE ppo.property_id = $1
-                AND ppo.status = 'COMPLETED'
-                AND ppo.order_date >= $2::date
-                AND ppo.order_date <= $3::date
-                AND NOT EXISTS (
-                  SELECT 1 FROM transactions t2
-                  WHERE t2.property_id = ppo.property_id
-                    AND t2.transaction_type = 'PURCHASE'
-                    AND t2.deleted_at IS NULL
-                    AND t2.source_reference = ppo.po_number
-                )
-            ), 0)
-          )::numeric(14,2) AS supplier_payments,
-          -- Operating expenses (excluding maintenance) in [$2, $3]
-          COALESCE((
-            SELECT SUM(net_amount) FROM tx_cash
-            WHERE t_date >= $2::date AND t_date <= $3::date
-              AND transaction_type = 'EXPENSE'
-              AND UPPER(COALESCE(department_code, '')) NOT LIKE '%MAINT%'
-              AND UPPER(COALESCE(category_code, '')) NOT LIKE '%MAINT%'
-          ), 0)::numeric(14,2) AS operating_expenses,
-          -- Maintenance expenses in [$2, $3]
-          COALESCE((
-            SELECT SUM(net_amount) FROM tx_cash
-            WHERE t_date >= $2::date AND t_date <= $3::date
-              AND transaction_type = 'EXPENSE'
-              AND (UPPER(COALESCE(department_code, '')) LIKE '%MAINT%' OR UPPER(COALESCE(category_code, '')) LIKE '%MAINT%')
-          ), 0)::numeric(14,2) AS maintenance_expenses,
-          -- Other income in [$2, $3]
-          COALESCE((
-            SELECT SUM(net_amount) FROM tx_cash
-            WHERE t_date >= $2::date AND t_date <= $3::date
-              AND transaction_type = 'INCOME'
-          ), 0)::numeric(14,2) AS other_income_receipts,
-          -- Other expenses / deposit refunds in [$2, $3]
-          COALESCE((
-            SELECT SUM(amount) FROM pt_cash
-            WHERE p_date >= $2::date AND p_date <= $3::date
-              AND tx_type = 'DEPOSIT_REFUND'
-          ), 0)::numeric(14,2) AS other_expenses
-        `,
-        [propertyId, startDate, endDate]
-      );
       const cfRow = cashFlowRes.rows[0] || {};
-
-      // Balance Sheet Valuation as of endDate
-      const balanceSheetRes = await pool.query(
-        `
-        WITH method_balances AS (
-          SELECT
-            UPPER(COALESCE(m.method, '')) AS method_upper,
-            (COALESCE(m.booking_total, 0) + COALESCE(m.pos_total, 0) + COALESCE(m.income_total, 0) - COALESCE(m.purchase_total, 0) - COALESCE(m.expense_total, 0))::numeric AS net_bal
-          FROM (
-            SELECT
-              COALESCE(
-                NULLIF(BTRIM(t.payment_method), ''),
-                (
-                  SELECT NULLIF(BTRIM(pt.payment_method), '')
-                  FROM payment_transactions pt
-                  WHERE (pt.transaction_id = t.id OR (t.reservation_id IS NOT NULL AND pt.reservation_id = t.reservation_id))
-                    AND pt.status = 'SUCCESS'
-                  ORDER BY pt.id DESC LIMIT 1
-                ),
-                (
-                  SELECT NULLIF(BTRIM(pt.payment_method), '')
-                  FROM payment_allocations pa
-                  JOIN payment_transactions pt ON pt.id = pa.payment_transaction_id
-                  WHERE t.booking_id IS NOT NULL AND pa.booking_id = t.booking_id
-                    AND pa.status = 'ACTIVE' AND pt.status = 'SUCCESS'
-                  ORDER BY pt.id DESC LIMIT 1
-                ),
-                'BELUM_DIISI'
-              ) AS method,
-              SUM(CASE WHEN t.transaction_type = 'SALE' AND UPPER(COALESCE(t.source_type, '')) NOT IN ('POS', 'POS_ORDER') THEN t.net_amount ELSE 0 END) AS booking_total,
-              SUM(CASE WHEN t.transaction_type = 'SALE' AND UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER') THEN t.net_amount ELSE 0 END) AS pos_total,
-              SUM(CASE WHEN t.transaction_type = 'INCOME' THEN t.net_amount ELSE 0 END) AS income_total,
-              SUM(CASE WHEN t.transaction_type = 'PURCHASE' THEN t.net_amount ELSE 0 END) AS purchase_total,
-              SUM(CASE WHEN t.transaction_type = 'EXPENSE' THEN t.net_amount ELSE 0 END) AS expense_total
-            FROM transactions t
-            WHERE t.property_id = $1
-              AND t.deleted_at IS NULL
-              AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
-              AND t.transaction_date <= $2::date
-              ${nonCancelledTxFilter}
-            GROUP BY 1
-          ) m
-        )
-        SELECT
-          COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper IN ('CASH', 'TUNAI')), 0)::numeric(14,2) AS cash_on_hand,
-          COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper IN ('BANK')), 0)::numeric(14,2) AS bank_account,
-          COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper LIKE '%TRANSFER%' OR method_upper LIKE '%BCA%' OR method_upper LIKE '%MANDIRI%' OR method_upper LIKE '%BRI%' OR method_upper LIKE '%BNI%'), 0)::numeric(14,2) AS transfer_bank,
-          COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper LIKE '%QRIS%' OR method_upper LIKE '%GOPAY%' OR method_upper LIKE '%OVO%' OR method_upper LIKE '%DANA%' OR method_upper LIKE '%EWALLET%'), 0)::numeric(14,2) AS qris_balance,
-          COALESCE((SELECT SUM(net_bal) FROM method_balances WHERE method_upper LIKE '%CARD%' OR method_upper LIKE '%DEBIT%' OR method_upper LIKE '%KREDIT%' OR method_upper LIKE '%EDC%'), 0)::numeric(14,2) AS card_edc,
-          COALESCE((
-            SELECT SUM(COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))))
-            FROM reservations r
-            JOIN bookings b ON b.id = r.booking_id
-            WHERE b.property_id = $1
-              AND r.status IN ('BOOKED', 'CHECKED_IN', 'CHECKED_OUT')
-              AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
-              AND COALESCE(b.booking_status, '') != 'CANCELLED'
-              AND UPPER(COALESCE(r.payment_status, '')) NOT IN ('PAID', 'LUNAS', 'COMPLIMENTARY')
-              AND COALESCE(r.discount_percent, 0) < 100
-              AND NOT EXISTS (
-                SELECT 1 FROM reservation_complimentary_requests rcr
-                WHERE rcr.reservation_id = r.id AND rcr.status = 'APPROVED'
-              )
-              AND r.check_in::date <= $2::date
-          ), 0)::numeric(14,2) AS accounts_receivable,
-          COALESCE((
-            SELECT SUM(sb.quantity * COALESCE(NULLIF(pmi.average_cost, 0), NULLIF(pmi.last_cost, 0), 0))
-            FROM stock_balances sb
-            JOIN pos_menu_items pmi ON pmi.id = sb.product_id AND pmi.property_id = sb.property_id
-            WHERE sb.property_id = $1
-              AND sb.quantity > 0
-          ), 0)::numeric(14,2) AS inventory_value,
-          COALESCE((
-            SELECT SUM(d.original_amount)
-            FROM deposits d
-            WHERE d.property_id = $1
-              AND d.status IN ('RECEIVED', 'PARTIALLY_USED')
-          ), 0)::numeric(14,2) AS guest_deposits
-        `,
-        [propertyId, endDate]
-      );
       const bsRow = balanceSheetRes.rows[0] || {};
 
-      // Compute Profit & Loss numbers from active (non-cancelled, non-complimentary) room sales and POS sales
+      // Compute Profit & Loss numbers from active (non-cancelled, non-complimentary) room sales, POS sales, and Minibar sales
       const sb = financialsData.sales_breakdown;
       const activeRoomSalesTotal = roomSalesRes.rows
         .filter((r: any) => !r.is_complimentary)
         .reduce((s: number, r: any) => s + (Number(r.total_price) || 0), 0);
-      const activePosSalesTotal = posItemsRes.rows
-        .filter((p: any) => !p.is_complimentary)
+      const activePosOnlySalesTotal = posItemsRes.rows
+        .filter((p: any) => !p.is_complimentary && String(p.sale_source || 'POS').toUpperCase() !== 'MINIBAR')
+        .reduce((s: number, p: any) => s + (Number(p.line_total) || 0), 0);
+      const activeMinibarSalesTotal = posItemsRes.rows
+        .filter((p: any) => !p.is_complimentary && String(p.sale_source || '').toUpperCase() === 'MINIBAR')
         .reduce((s: number, p: any) => s + (Number(p.line_total) || 0), 0);
       const roomRevTotal =
         activeRoomSalesTotal > 0
@@ -1761,18 +1990,27 @@ export function createReportsRouter(pool: Pool): Router {
           ? Number(sb.room_total)
           : roomsRankingRes.rows.reduce((s: number, r: any) => s + (Number(r.room_revenue) || 0), 0);
       const posRevTotal =
-        activePosSalesTotal > 0
-          ? activePosSalesTotal
+        activePosOnlySalesTotal > 0
+          ? activePosOnlySalesTotal
           : sb && sb.pos_total > 0
           ? Number(sb.pos_total)
-          : posItemsRes.rows.reduce((s: number, p: any) => s + (Number(p.line_total) || 0), 0);
+          : 0;
+      const minibarRevTotal =
+        activeMinibarSalesTotal > 0
+          ? activeMinibarSalesTotal
+          : sb && sb.minibar_total > 0
+          ? Number(sb.minibar_total)
+          : 0;
       const otherIncTotal = Number(financialsData.other_income?.total || 0);
-      const totalRevenue = roomRevTotal + posRevTotal + otherIncTotal;
+      const totalRevenue = roomRevTotal + posRevTotal + minibarRevTotal + otherIncTotal;
 
-      const totalPosHpp = posItemsRes.rows.reduce(
-        (s: number, p: any) => s + (Number(p.total_hpp) || 0),
-        0
-      );
+      const totalPosOnlyHpp = posItemsRes.rows
+        .filter((p: any) => String(p.sale_source || 'POS').toUpperCase() !== 'MINIBAR')
+        .reduce((s: number, p: any) => s + (Number(p.total_hpp) || 0), 0);
+      const totalMinibarHpp = posItemsRes.rows
+        .filter((p: any) => String(p.sale_source || '').toUpperCase() === 'MINIBAR')
+        .reduce((s: number, p: any) => s + (Number(p.total_hpp) || 0), 0);
+      const totalPosHpp = totalPosOnlyHpp + totalMinibarHpp;
       const grossProfit = totalRevenue - totalPosHpp;
 
       const totalExpenses = Number(financialsData.expense?.total || 0);
@@ -1790,6 +2028,7 @@ export function createReportsRouter(pool: Pool): Router {
         revenue: {
           room_sales: roomRevTotal,
           product_sales: posRevTotal,
+          minibar_sales: minibarRevTotal,
           other_income: otherIncTotal,
           shipping_revenue: 0,
           tax_exclude: Number(txAgg.sales_tax || 0),
@@ -1800,7 +2039,8 @@ export function createReportsRouter(pool: Pool): Router {
           total_revenue: totalRevenue
         },
         cogs: {
-          sales_cogs: totalPosHpp,
+          sales_cogs: totalPosOnlyHpp,
+          minibar_cogs: totalMinibarHpp,
           returns_cogs: 0,
           total_cogs: totalPosHpp
         },
@@ -2488,6 +2728,16 @@ export function createReportsRouter(pool: Pool): Router {
     }
   });
 
+  router.get('/accounting/payables', async (req: Request, res: Response) => {
+    try {
+      const propertyId = parsePositiveInt(req.query.property_id) || 1;
+      const payables = await fetchAccountingPayablesOnly(pool, propertyId);
+      return res.json({ status: 'SUCCESS', data: payables });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal memuat data voucher pembayaran' });
+    }
+  });
+
   router.post('/accounting/payables', async (req: Request, res: Response) => {
     try {
       const propertyId = parsePositiveInt(req.body.property_id) || 1;
@@ -2517,7 +2767,7 @@ export function createReportsRouter(pool: Pool): Router {
     }
   });
 
-  router.post('/accounting/payables/:id/settle', async (req: Request, res: Response) => {
+  router.post('/accounting/payables/:id/settle', uploadPayableProof.single('file'), async (req: Request, res: Response) => {
     try {
       const rawId = String(req.params.id || '');
       const propertyId = parsePositiveInt(req.body.property_id) || 1;
@@ -2534,10 +2784,35 @@ export function createReportsRouter(pool: Pool): Router {
         const currentPaid = Number(row.paid_amount || 0);
         const newPaid = payAmount !== null && payAmount > 0 ? Math.min(total, currentPaid + payAmount) : total;
         const newStatus = newPaid >= total ? 'PAID' : newPaid > 0 ? 'PARTIAL' : 'UNPAID';
-        await pool.query(
-          `UPDATE accounting_manual_payables SET paid_amount = $2, status = $3, updated_at = NOW() WHERE id = $1`,
-          [id, newPaid, newStatus]
-        );
+
+        const proofUrl = req.file ? `/uploads/transactions/${req.file.filename}` : null;
+        const proofFilename = req.file ? req.file.originalname : null;
+        let proofData: Buffer | null = null;
+        let proofMimeType: string | null = null;
+        if (req.file) {
+          try {
+            if (req.file.path && fs.existsSync(req.file.path)) {
+              proofData = fs.readFileSync(req.file.path);
+              proofMimeType = req.file.mimetype;
+            }
+          } catch {
+            // non-fatal read cache error
+          }
+        }
+
+        if (proofUrl) {
+          await pool.query(
+            `UPDATE accounting_manual_payables
+             SET paid_amount = $2, status = $3, proof_url = $4, proof_filename = $5, proof_data = $6, proof_mime_type = $7, updated_at = NOW()
+             WHERE id = $1`,
+            [id, newPaid, newStatus, proofUrl, proofFilename, proofData, proofMimeType]
+          );
+        } else {
+          await pool.query(
+            `UPDATE accounting_manual_payables SET paid_amount = $2, status = $3, updated_at = NOW() WHERE id = $1`,
+            [id, newPaid, newStatus]
+          );
+        }
         return res.json({ status: 'SUCCESS' });
       } else if (rawId.startsWith('HIMS-PUR-')) {
         const txId = parsePositiveInt(rawId.replace('HIMS-PUR-', ''));
@@ -2570,10 +2845,55 @@ export function createReportsRouter(pool: Pool): Router {
           });
         } else {
           await pool.query(
-            `UPDATE transactions SET payment_status = 'PAID', updated_at = NOW() WHERE id = $1`,
+            `UPDATE transactions
+             SET payment_status = 'PAID',
+                 approval_status = 'APPROVED',
+                 verification_status = 'VERIFIED',
+                 verified_at = COALESCE(verified_at, NOW()),
+                 verified_by_name_snapshot = COALESCE(verified_by_name_snapshot, 'Akuntansi'),
+                 purchase_workflow_status = CASE WHEN transaction_type IN ('PURCHASE', 'EXPENSE') THEN 'SELESAI' ELSE purchase_workflow_status END,
+                 expense_workflow_status = CASE WHEN transaction_type = 'EXPENSE' THEN 'SELESAI' ELSE expense_workflow_status END,
+                 updated_at = NOW()
+             WHERE id = $1`,
             [txId]
           );
         }
+        await pool.query(
+          `UPDATE pos_purchase_orders
+              SET approval_status = 'APPROVED',
+                  status = CASE WHEN status IN ('DRAFT', 'PENDING_APPROVAL', 'REJECTED') THEN 'APPROVED' ELSE status END,
+                  approved_by_name_snapshot = COALESCE(approved_by_name_snapshot, 'Akuntansi'),
+                  approved_at = COALESCE(approved_at, NOW()),
+                  rejection_reason = NULL,
+                  updated_at = NOW()
+            WHERE id = (SELECT po_id FROM transactions WHERE id = $1 AND po_id IS NOT NULL)`,
+          [txId]
+        );
+
+        // Upload payment proof if provided
+        if (req.file) {
+          const storagePath = `/uploads/transactions/${req.file.filename}`;
+          let fileData: Buffer | null = null;
+          try {
+            if (req.file.path && fs.existsSync(req.file.path)) {
+              fileData = fs.readFileSync(req.file.path);
+            }
+          } catch {
+            // ignore
+          }
+
+          await addTransactionAttachment(pool, propId, txId, {
+            fileName: req.file.filename,
+            originalName: req.file.originalname,
+            mimeType: req.file.mimetype,
+            fileSize: req.file.size,
+            storagePath,
+            uploadedBy: 'Akuntansi',
+            attachmentPurpose: 'PAYMENT_PROOF',
+            fileData,
+          });
+        }
+
         return res.json({ status: 'SUCCESS' });
       }
       return res.status(400).json({ status: 'ERROR', message: 'Format ID hutang tidak dikenali' });
@@ -2582,19 +2902,380 @@ export function createReportsRouter(pool: Pool): Router {
     }
   });
 
+  router.patch('/accounting/payables/:id/approval', async (req: Request, res: Response) => {
+    try {
+      const rawId = String(req.params.id || '');
+      const propertyId = parsePositiveInt(req.body.property_id) || 1;
+      const approvalStatus = String(req.body.approval_status || '').toUpperCase() as 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+      const reason = req.body.reason ? String(req.body.reason) : null;
+      const actorName = req.body.actor_name ? String(req.body.actor_name) : 'Akuntansi';
+
+      if (!['PENDING_APPROVAL', 'APPROVED', 'REJECTED'].includes(approvalStatus)) {
+        return res.status(400).json({ status: 'ERROR', message: 'Status persetujuan tidak valid' });
+      }
+
+      if (rawId.startsWith('HIMS-PUR-')) {
+        const txId = parsePositiveInt(rawId.replace('HIMS-PUR-', ''));
+        if (!txId) return res.status(400).json({ status: 'ERROR', message: 'ID transaksi tidak valid' });
+        const cur = await pool.query(
+          `SELECT id, property_id, transaction_type FROM transactions WHERE id = $1 AND deleted_at IS NULL`,
+          [txId]
+        );
+        if (!cur.rowCount) {
+          return res.status(404).json({ status: 'ERROR', message: 'Transaksi tidak ditemukan' });
+        }
+        const row = cur.rows[0];
+        const propId = Number(row.property_id || propertyId);
+        const txType = String(row.transaction_type || '').toUpperCase();
+
+        if (txType === 'EXPENSE') {
+          const updated = await executeExpenseLifecycle(pool, txId, {
+            property_id: propId,
+            action: 'SET_APPROVAL',
+            approval_status: approvalStatus,
+            reason,
+            actor_name: actorName,
+          });
+          return res.json({ status: 'SUCCESS', data: updated });
+        } else {
+          const updated = await executePurchaseLifecycle(pool, txId, {
+            property_id: propId,
+            action: 'SET_APPROVAL',
+            approval_status: approvalStatus,
+            reason,
+            actor_name: actorName,
+          });
+          return res.json({ status: 'SUCCESS', data: updated });
+        }
+      }
+
+      return res.status(400).json({ status: 'ERROR', message: 'Persetujuan hanya berlaku untuk pengajuan pembelian atau pengeluaran HIMS' });
+    } catch (err: any) {
+      return res.status(err.statusCode || 500).json({ status: 'ERROR', message: err.message || 'Gagal memperbarui status persetujuan' });
+    }
+  });
+
+  router.post('/accounting/payables/:id/proof', uploadPayableProof.single('file'), async (req: Request, res: Response) => {
+    try {
+      const rawId = String(req.params.id || '');
+      const propertyId = parsePositiveInt(req.body.property_id) || 1;
+      await ensureAccountingSchema(pool, propertyId);
+
+      if (!req.file) {
+        return res.status(400).json({ status: 'ERROR', message: 'Silakan pilih file bukti bayar terlebih dahulu.' });
+      }
+
+      const storagePath = `/uploads/transactions/${req.file.filename}`;
+      let fileData: Buffer | null = null;
+      try {
+        if (req.file.path && fs.existsSync(req.file.path)) {
+          fileData = fs.readFileSync(req.file.path);
+        }
+      } catch {
+        // ignore
+      }
+
+      if (rawId.startsWith('MANUAL-AP-')) {
+        const id = parsePositiveInt(rawId.replace('MANUAL-AP-', ''));
+        if (!id) return res.status(400).json({ status: 'ERROR', message: 'ID hutang tidak valid' });
+        await pool.query(
+          `UPDATE accounting_manual_payables
+           SET proof_url = $2, proof_filename = $3, proof_mime_type = $4, proof_data = $5, updated_at = NOW()
+           WHERE id = $1`,
+          [id, storagePath, req.file.originalname, req.file.mimetype, fileData]
+        );
+        return res.json({
+          status: 'SUCCESS',
+          data: {
+            file_path: `/api/reports/accounting/payables/${id}/proof?t=${Date.now()}`,
+          },
+        });
+      }
+
+      const txId = rawId.startsWith('HIMS-PUR-')
+        ? parsePositiveInt(rawId.replace('HIMS-PUR-', ''))
+        : parsePositiveInt(rawId);
+      if (!txId) {
+        return res.status(400).json({ status: 'ERROR', message: 'ID transaksi pembelian tidak valid' });
+      }
+
+      const txRes = await pool.query(`SELECT id, property_id FROM transactions WHERE id = $1`, [txId]);
+      if (!txRes.rowCount) {
+        return res.status(404).json({ status: 'ERROR', message: 'Transaksi pembelian tidak ditemukan' });
+      }
+      const propId = Number(txRes.rows[0].property_id || propertyId);
+
+      const created = await addTransactionAttachment(pool, propId, txId, {
+        fileName: req.file.filename,
+        originalName: req.file.originalname,
+        mimeType: req.file.mimetype,
+        fileSize: req.file.size,
+        storagePath,
+        uploadedBy: 'Akuntansi',
+        attachmentPurpose: 'PAYMENT_PROOF',
+        fileData,
+      });
+
+      return res.json({
+        status: 'SUCCESS',
+        data: {
+          attachment: created,
+          file_path: `/api/transactions/${txId}/attachments/${created.id}/file?t=${Date.now()}`,
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal mengunggah bukti bayar' });
+    }
+  });
+
+  router.get('/accounting/payables/:id/proof', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ status: 'ERROR', message: 'Akses ditolak. Silakan login terlebih dahulu.' });
+      }
+      try {
+        verifyToken(authHeader.split(' ')[1]);
+      } catch {
+        return res.status(401).json({ status: 'ERROR', message: 'Sesi login telah kedaluwarsa.' });
+      }
+
+      const id = parsePositiveInt(req.params.id);
+      if (!id) return res.status(400).json({ status: 'ERROR', message: 'ID hutang tidak valid' });
+
+      const cur = await pool.query(
+        `SELECT id, proof_url, proof_filename, proof_mime_type, proof_data FROM accounting_manual_payables WHERE id = $1`,
+        [id]
+      );
+      if (!cur.rowCount) return res.status(404).json({ status: 'ERROR', message: 'Data hutang tidak ditemukan' });
+      const row = cur.rows[0];
+
+      const mimeType = row.proof_mime_type || 'application/octet-stream';
+      const downloadName = row.proof_filename || `proof-ap-${id}`;
+
+      if (row.proof_url) {
+        const basename = path.basename(row.proof_url);
+        const diskPath = path.join(TRANSACTION_ATTACHMENT_UPLOAD_DIR, basename);
+        if (fs.existsSync(diskPath)) {
+          res.setHeader('Content-Type', mimeType);
+          res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadName)}"`);
+          res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+          res.setHeader('Pragma', 'no-cache');
+          res.setHeader('Expires', '0');
+          return res.sendFile(diskPath);
+        }
+      }
+
+      if (row.proof_data && Buffer.isBuffer(row.proof_data)) {
+        if (row.proof_url) {
+          try {
+            fs.mkdirSync(TRANSACTION_ATTACHMENT_UPLOAD_DIR, { recursive: true });
+            const basename = path.basename(row.proof_url);
+            const diskPath = path.join(TRANSACTION_ATTACHMENT_UPLOAD_DIR, basename);
+            fs.writeFileSync(diskPath, row.proof_data);
+          } catch {
+            // cache write non-fatal
+          }
+        }
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadName)}"`);
+        res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+        return res.send(row.proof_data);
+      }
+
+      return res.status(404).json({ status: 'ERROR', message: 'File lampiran tidak ditemukan. Silakan unggah ulang bukti bayar.' });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal memuat bukti bayar' });
+    }
+  });
+
+  router.get('/accounting/payables/:id/items', async (req: Request, res: Response) => {
+    try {
+      const rawId = String(req.params.id || '');
+      if (rawId.startsWith('HIMS-PUR-')) {
+        const txId = parsePositiveInt(rawId.replace('HIMS-PUR-', ''));
+        if (!txId) return res.status(400).json({ status: 'ERROR', message: 'ID transaksi pembelian tidak valid' });
+
+        const txRes = await pool.query(
+          `SELECT t.id, t.transaction_no, to_char(t.transaction_date, 'YYYY-MM-DD') AS tx_date,
+                  COALESCE(s.name, NULLIF(BTRIM(t.party_name), ''), 'Supplier / Vendor') AS supplier_name,
+                  t.description, t.net_amount, t.payment_status,
+                  t.po_id, ppo.po_number,
+                  COALESCE(
+                    sl_po.code,
+                    (
+                      SELECT sl_gr.code
+                      FROM pos_goods_receipts gr
+                      JOIN stock_locations sl_gr ON sl_gr.id = gr.location_id
+                      WHERE (gr.transaction_id = t.id OR (t.po_id IS NOT NULL AND gr.po_id = t.po_id))
+                      LIMIT 1
+                    ),
+                    '—'
+                  ) AS warehouse_code
+           FROM transactions t
+           LEFT JOIN suppliers s ON s.id = t.supplier_id
+           LEFT JOIN pos_purchase_orders ppo ON ppo.id = t.po_id AND ppo.property_id = t.property_id
+           LEFT JOIN stock_locations sl_po ON sl_po.id = ppo.destination_location_id AND sl_po.property_id = t.property_id
+           WHERE t.id = $1`,
+          [txId]
+        );
+        if (!txRes.rowCount) {
+          return res.status(404).json({ status: 'ERROR', message: 'Transaksi tidak ditemukan' });
+        }
+        const tx = txRes.rows[0];
+
+        // 1. Check transaction_lines
+        const linesRes = await pool.query(
+          `SELECT tl.id, tl.description_snapshot AS item_name, tl.quantity, tl.unit, tl.unit_price, tl.line_total
+           FROM transaction_lines tl
+           WHERE tl.transaction_id = $1
+           ORDER BY tl.sort_order ASC, tl.id ASC`,
+          [txId]
+        );
+
+        let items: any[] = [];
+        if (linesRes.rowCount && linesRes.rowCount > 0) {
+          items = linesRes.rows.map((r: any) => ({
+            id: r.id,
+            item_name: r.item_name,
+            quantity: Number(r.quantity || 1),
+            unit: r.unit || 'PCS',
+            unit_price: Number(r.unit_price || 0),
+            line_total: Number(r.line_total || 0),
+          }));
+        } else if (tx.po_id) {
+          // 2. Check pos_purchase_order_items
+          const poItemsRes = await pool.query(
+            `SELECT poi.id, mi.name AS item_name, poi.ordered_qty AS quantity,
+                    COALESCE(uom.code, 'PCS') AS unit,
+                    poi.unit_cost AS unit_price,
+                    ROUND(poi.ordered_qty * poi.unit_cost) AS line_total
+             FROM pos_purchase_order_items poi
+             JOIN pos_menu_items mi ON mi.id = poi.product_id
+             LEFT JOIN pos_product_uoms uom ON uom.id = poi.uom_id
+             WHERE poi.po_id = $1
+             ORDER BY poi.id ASC`,
+            [tx.po_id]
+          );
+          if (poItemsRes.rowCount && poItemsRes.rowCount > 0) {
+            items = poItemsRes.rows.map((r: any) => ({
+              id: r.id,
+              item_name: r.item_name,
+              quantity: Number(r.quantity || 1),
+              unit: r.unit || 'PCS',
+              unit_price: Number(r.unit_price || 0),
+              line_total: Number(r.line_total || 0),
+            }));
+          }
+        }
+
+        // 3. Fallback to transaction description
+        if (items.length === 0) {
+          items = [
+            {
+              id: 1,
+              item_name: tx.description || 'Pembelian Operasional / Barang',
+              quantity: 1,
+              unit: 'PAKET',
+              unit_price: Number(tx.net_amount || 0),
+              line_total: Number(tx.net_amount || 0),
+            },
+          ];
+        }
+
+        return res.json({
+          status: 'SUCCESS',
+          data: {
+            transaction_no: tx.transaction_no,
+            supplier_name: tx.supplier_name,
+            tx_date: tx.tx_date,
+            total_amount: Number(tx.net_amount || 0),
+            warehouse_code: tx.warehouse_code,
+            notes: tx.description,
+            items,
+          },
+        });
+      } else if (rawId.startsWith('MANUAL-AP-')) {
+        const id = parsePositiveInt(rawId.replace('MANUAL-AP-', ''));
+        if (!id) return res.status(400).json({ status: 'ERROR', message: 'ID hutang manual tidak valid' });
+
+        const cur = await pool.query(
+          `SELECT id, supplier_name, transaction_no, total_amount, paid_amount, notes,
+                  to_char(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS tx_date,
+                  COALESCE(warehouse_code, '—') AS warehouse_code
+           FROM accounting_manual_payables
+           WHERE id = $1`,
+          [id]
+        );
+        if (!cur.rowCount) return res.status(404).json({ status: 'ERROR', message: 'Hutang tidak ditemukan' });
+        const row = cur.rows[0];
+        return res.json({
+          status: 'SUCCESS',
+          data: {
+            transaction_no: row.transaction_no,
+            supplier_name: row.supplier_name,
+            tx_date: row.tx_date,
+            total_amount: Number(row.total_amount || 0),
+            warehouse_code: row.warehouse_code,
+            notes: row.notes,
+            items: [
+              {
+                id: 1,
+                item_name: row.notes || 'Pencatatan Hutang Usaha Manual',
+                quantity: 1,
+                unit: 'LOT',
+                unit_price: Number(row.total_amount || 0),
+                line_total: Number(row.total_amount || 0),
+              },
+            ],
+          },
+        });
+      }
+      return res.status(400).json({ status: 'ERROR', message: 'Format ID hutang tidak dikenali' });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal memuat rincian pembelian' });
+    }
+  });
+
   router.delete('/accounting/payables/:id', async (req: Request, res: Response) => {
     try {
       const rawId = String(req.params.id || '');
-      await ensureAccountingSchema(pool, 1);
+      const propertyId = parsePositiveInt(req.query.property_id) || parsePositiveInt(req.body?.property_id) || 1;
+      await ensureAccountingSchema(pool, propertyId);
       if (rawId.startsWith('MANUAL-AP-')) {
         const id = parsePositiveInt(rawId.replace('MANUAL-AP-', ''));
         if (!id) return res.status(400).json({ status: 'ERROR', message: 'ID tidak valid' });
         await pool.query(`DELETE FROM accounting_manual_payables WHERE id = $1`, [id]);
         return res.json({ status: 'SUCCESS' });
       }
+      if (rawId.startsWith('HIMS-PUR-')) {
+        const txId = parsePositiveInt(rawId.replace('HIMS-PUR-', ''));
+        if (!txId) return res.status(400).json({ status: 'ERROR', message: 'ID transaksi tidak valid' });
+        await hardDeleteTransaction(pool, propertyId, txId, { actorName: 'Akuntansi' });
+        return res.json({ status: 'SUCCESS' });
+      }
+      if (rawId.startsWith('HIMS-PO-')) {
+        const poId = parsePositiveInt(rawId.replace('HIMS-PO-', ''));
+        if (!poId) return res.status(400).json({ status: 'ERROR', message: 'ID PO tidak valid' });
+        const linkedTxRes = await pool.query(
+          `SELECT id FROM transactions WHERE property_id = $1 AND po_id = $2 ORDER BY id DESC LIMIT 1`,
+          [propertyId, poId]
+        );
+        if ((linkedTxRes.rowCount ?? 0) > 0) {
+          await hardDeleteTransaction(pool, propertyId, Number(linkedTxRes.rows[0].id), { actorName: 'Akuntansi' });
+        } else {
+          await pool.query(
+            `UPDATE pos_purchase_orders SET status = 'CANCELLED', archived_at = NOW(), updated_at = NOW() WHERE id = $1 AND property_id = $2`,
+            [poId, propertyId]
+          );
+        }
+        return res.json({ status: 'SUCCESS' });
+      }
       return res.status(400).json({
         status: 'ERROR',
-        message: 'Transaksi pembelian HIMS hanya dapat dibatalkan melalui menu Pusat Transaksi',
+        message: 'Format ID hutang tidak dikenali',
       });
     } catch (err: any) {
       return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal menghapus hutang' });
@@ -2630,7 +3311,7 @@ export function createReportsRouter(pool: Pool): Router {
     }
   });
 
-  router.post('/accounting/receivables/:id/settle', async (req: Request, res: Response) => {
+  router.post('/accounting/receivables/:id/settle', uploadPayableProof.single('file'), async (req: Request, res: Response) => {
     try {
       const rawId = String(req.params.id || '');
       const propertyId = parsePositiveInt(req.body.property_id) || 1;
@@ -2774,6 +3455,136 @@ export function createReportsRouter(pool: Pool): Router {
           });
         }
         return res.json({ status: 'SUCCESS' });
+      } else if (rawId.startsWith('OTA-AR-')) {
+        const bid = rawId.replace('OTA-AR-', '').trim();
+        if (!bid) return res.status(400).json({ status: 'ERROR', message: 'Kode BID reservasi OTA tidak valid' });
+
+        // Find active reservations for this BID
+        const resList = await pool.query(
+          `SELECT r.id AS reservation_id, r.total_price, r.amount_paid, r.remaining_balance, r.payment_status,
+                  b.id AS booking_id, b.bid, b.property_id
+           FROM reservations r
+           JOIN bookings b ON b.id = r.booking_id
+           WHERE b.property_id = $1
+             AND (b.bid = $2 OR r.booking_number = $2)
+             AND r.stay_status NOT IN ('CANCELLED', 'NO_SHOW')
+           ORDER BY r.id ASC`,
+          [propertyId, bid]
+        );
+
+        if (!resList.rowCount) {
+          return res.status(404).json({ status: 'ERROR', message: `Reservasi OTA dengan BID ${bid} tidak ditemukan` });
+        }
+
+        let budgetLeft = payAmount !== null && payAmount > 0 ? payAmount : Number.MAX_SAFE_INTEGER;
+        let settledAny = false;
+
+        for (const rRow of resList.rows) {
+          if (budgetLeft <= 0) break;
+          const resId = Number(rRow.reservation_id);
+          const total = Math.max(0, Math.round(Number(rRow.total_price) || 0));
+          const currentPaid = Math.max(0, Math.round(Number(rRow.amount_paid) || 0));
+          const rem = Math.max(0, Math.round(Number(rRow.remaining_balance ?? (total - currentPaid))));
+          if (rem <= 0) continue;
+
+          const alloc = Math.min(budgetLeft, rem);
+          if (alloc <= 0) continue;
+
+          const newPaid = currentPaid + alloc;
+          const newRem = Math.max(0, total - newPaid);
+          const newStatus = newRem <= 0 ? 'PAID' : newPaid > 0 ? 'PARTIALLY_PAID' : 'UNPAID';
+          const newResStatus = newRem <= 0 ? 'PAID' : newPaid > 0 ? 'PARTIAL' : 'UNPAID';
+
+          // 1. Record in payment_transactions
+          const pmtInsert = await pool.query(
+            `INSERT INTO payment_transactions (
+               property_id, reservation_id, booking_id, amount, payment_method,
+               status, transaction_type, reference_code, notes, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, 'SUCCESS', 'PAYMENT', $6, $7, NOW(), NOW())
+             RETURNING id`,
+            [
+              propertyId,
+              resId,
+              rRow.booking_id,
+              alloc,
+              paymentMethod || 'TRANSFER',
+              `PENCAIRAN-OTA-${bid}`,
+              `Pencairan dana reservasi OTA ${bid}`
+            ]
+          );
+
+          // 2. Update reservations
+          await pool.query(
+            `UPDATE reservations
+             SET amount_paid = $1,
+                 remaining_balance = $2,
+                 payment_status = $3,
+                 updated_at = NOW()
+             WHERE id = $4`,
+            [newPaid, newRem, newResStatus, resId]
+          );
+
+          // 3. Update transactions (if any)
+          await pool.query(
+            `UPDATE transactions
+             SET payment_status = $1,
+                 payment_method = $2,
+                 updated_at = NOW()
+             WHERE reservation_id = $3
+               AND property_id = $4
+               AND transaction_type = 'SALE'
+               AND deleted_at IS NULL`,
+            [newStatus, paymentMethod || 'TRANSFER', resId, propertyId]
+          );
+
+          // 4. Save proof attachment if file uploaded
+          if (req.file && pmtInsert.rows[0]?.id) {
+            const storagePath = `/uploads/transactions/${req.file.filename}`;
+            let fileData: Buffer | null = null;
+            try {
+              if (req.file.path && fs.existsSync(req.file.path)) {
+                fileData = fs.readFileSync(req.file.path);
+              }
+            } catch {
+              // non-fatal read cache error
+            }
+            await pool.query(
+              `INSERT INTO transaction_attachments (
+                 property_id, reservation_id, original_name, file_name, file_size,
+                 mime_type, storage_path, file_data, uploaded_by, attachment_purpose, created_at, updated_at
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Akuntansi', 'PAYMENT_PROOF', NOW(), NOW())`,
+              [
+                propertyId,
+                resId,
+                req.file.originalname,
+                req.file.filename,
+                req.file.size,
+                req.file.mimetype,
+                storagePath,
+                fileData,
+              ]
+            ).catch(() => {});
+          }
+
+          budgetLeft -= alloc;
+          settledAny = true;
+        }
+
+        if (!settledAny) {
+          return res.status(400).json({
+            status: 'ERROR',
+            message: `Tagihan reservasi OTA ${bid} sudah lunas atau tidak memiliki sisa piutang.`,
+          });
+        }
+
+        // Record audit log
+        await pool.query(
+          `INSERT INTO audit_logs (property_id, module, action, description, created_at)
+           VALUES ($1, 'ACCOUNTING', 'SETTLE_OTA_RECEIVABLE', $2, NOW())`,
+          [propertyId, `Pencairan dana piutang OTA untuk BID ${bid} sebesar Rp ${(payAmount || 0).toLocaleString('id-ID')}`]
+        ).catch(() => {});
+
+        return res.json({ status: 'SUCCESS' });
       }
       return res.status(400).json({
         status: 'ERROR',
@@ -2796,7 +3607,7 @@ export function createReportsRouter(pool: Pool): Router {
       }
       return res.status(400).json({
         status: 'ERROR',
-        message: 'Piutang reservasi kamar berasal dari Sheet Piutang HIMS dan tidak dapat dihapus manual.',
+        message: 'Piutang reservasi kamar (HIMS / OTA) berasal dari transaksi sistem dan tidak dapat dihapus manual.',
       });
     } catch (err: any) {
       return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal menghapus piutang' });

@@ -1,6 +1,10 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Image as ImageIcon, Pencil, Trash2 } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, CheckCircle2, Copy, Image as ImageIcon, Pencil, Trash2 } from 'lucide-react';
 import { authenticatedFetch } from '../../../lib/authenticatedFetch';
+import { PaymentProofModal } from '../../transactions/PaymentProofModal';
+import { clearPaymentVoucherCache } from '../../transactions/PaymentVoucherWorkspace';
+import { PurchaseItemsSummaryModal } from '../../transactions/PurchaseItemsSummaryModal';
+import { buildTransactionAttachmentFilePath } from '../../common/securePrivateMedia';
 import {
   EmptyState,
   ErrorState,
@@ -15,6 +19,7 @@ import {
   IconCreditCard,
   IconDownload,
   IconFileSpreadsheet,
+  IconFileText,
   IconLayoutGrid,
   IconPackage,
   IconScale,
@@ -25,6 +30,7 @@ import {
 } from './LaporanIcons';
 import { LaporanTabKeseluruhan } from './LaporanTabKeseluruhan';
 import { downloadExportXml } from './exportLaporan';
+import { printJurnalUmumPdf } from './printAccountingPdf';
 import { downloadAssetsXlsx, parseUploadedAssetsFile } from './xlsxAsetUtils';
 import {
   AddAssetModal,
@@ -88,6 +94,7 @@ export interface LaporanTabAkuntansiProps {
   financials: FinancialsData | null;
   financialsError: { endpoint: string; message: string } | null;
   analytics: AnalyticsHubData | null;
+  analyticsError?: { endpoint: string; message: string } | null;
   loading: boolean;
   onRetry: () => void;
   subView: AkuntansiSubView;
@@ -105,6 +112,249 @@ function formatMediumDateId(ymd: string | null | undefined): string {
   return `${day} ${MONTH_SHORT_ID[monthIdx] || parts[1]} ${parts[0]}`;
 }
 
+type HutangFilterColKey = 'supplier' | 'jenis' | 'lokasi';
+
+function getPayableJenisLabel(item: AccountingPayableItem): string {
+  if (item.source === 'HIMS_PURCHASE' && item.tx_type === 'EXPENSE') return 'Pengeluaran';
+  if (item.source === 'HIMS_PURCHASE') return 'Pembelian';
+  return 'Hutang Manual';
+}
+
+function getPayableLokasiLabel(item: AccountingPayableItem): string {
+  const code = String(item.warehouse_code || '—').trim();
+  return code || '—';
+}
+
+interface PayableColumnFilterThProps {
+  label: string;
+  colKey: HutangFilterColKey;
+  allValues: string[];
+  selectedValues: Set<string> | null;
+  onApply: (colKey: HutangFilterColKey, next: Set<string> | null) => void;
+  sortDir?: 'asc' | 'desc' | null;
+  onSortChange?: (colKey: HutangFilterColKey, dir: 'asc' | 'desc' | null) => void;
+  align?: 'left' | 'center';
+}
+
+const PayableColumnFilterTh: React.FC<PayableColumnFilterThProps> = ({
+  label,
+  colKey,
+  allValues,
+  selectedValues,
+  onApply,
+  sortDir,
+  onSortChange,
+  align = 'left',
+}) => {
+  const [open, setOpen] = useState(false);
+  const [fixedPos, setFixedPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [searchText, setSearchText] = useState('');
+  const [draft, setDraft] = useState<Set<string>>(() => new Set(allValues));
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const isFiltered = selectedValues !== null && selectedValues.size < allValues.length;
+
+  useEffect(() => {
+    if (open) {
+      setSearchText('');
+      setDraft(selectedValues === null ? new Set(allValues) : new Set(selectedValues));
+    }
+  }, [open, selectedValues, allValues]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [open]);
+
+  const visibleOptions = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    if (!q) return allValues;
+    return allValues.filter((v) => v.toLowerCase().includes(q));
+  }, [allValues, searchText]);
+
+  const toggleOption = (val: string) => {
+    setDraft((prev) => {
+      const next = new Set(prev);
+      if (next.has(val)) next.delete(val);
+      else next.add(val);
+      return next;
+    });
+  };
+
+  const selectAllVisible = () => {
+    setDraft((prev) => {
+      const next = new Set(prev);
+      for (const v of visibleOptions) next.add(v);
+      return next;
+    });
+  };
+
+  const clearAllVisible = () => {
+    setDraft((prev) => {
+      const next = new Set(prev);
+      for (const v of visibleOptions) next.delete(v);
+      return next;
+    });
+  };
+
+  const handleConfirm = () => {
+    if (draft.size >= allValues.length) {
+      onApply(colKey, null);
+    } else {
+      onApply(colKey, new Set(draft));
+    }
+    setOpen(false);
+  };
+
+  return (
+    <th
+      className={`py-3 px-3.5 font-semibold bg-[#123524] relative select-none ${
+        align === 'center' ? 'text-center' : 'text-left'
+      }`}
+    >
+      <div
+        ref={popoverRef}
+        className={`inline-flex items-center gap-1.5 ${align === 'center' ? 'justify-center' : ''}`}
+      >
+        <span>{label}</span>
+        <button
+          type="button"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const popW = 256;
+            const nextLeft = Math.max(12, Math.min(rect.left, window.innerWidth - popW - 12));
+            setFixedPos({ top: rect.bottom + 6, left: nextLeft });
+            setOpen((o) => !o);
+          }}
+          title={`Filter / Urutkan ${label}`}
+          className={`inline-flex items-center justify-center w-5 h-5 rounded transition cursor-pointer ${
+            isFiltered || sortDir
+              ? 'bg-[#E6C786] text-[#123524] shadow-2xs'
+              : 'text-emerald-200/80 hover:bg-emerald-900 hover:text-white'
+          }`}
+        >
+          <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3">
+            <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+          </svg>
+        </button>
+
+        {open && (
+          <div
+            style={{ top: fixedPos.top, left: fixedPos.left }}
+            className="fixed z-50 w-64 rounded-xl bg-white border border-slate-200 shadow-xl p-3 text-left font-normal normal-case tracking-normal text-slate-700"
+          >
+            <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-100">
+              <button
+                type="button"
+                onClick={selectAllVisible}
+                className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+              >
+                Pilih semua ({allValues.length} opsi)
+              </button>
+              <button
+                type="button"
+                onClick={clearAllVisible}
+                className="text-[11px] font-semibold text-rose-600 hover:underline cursor-pointer"
+              >
+                Kosongkan
+              </button>
+            </div>
+
+            <div className="relative mb-2">
+              <input
+                type="text"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder={`Cari ${label.toLowerCase()}...`}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 focus:outline-none focus:border-emerald-700 bg-slate-50/60 text-slate-800"
+              />
+            </div>
+
+            <div className="max-h-48 overflow-y-auto divide-y divide-slate-50 border border-slate-100 rounded-lg p-1 bg-slate-50/30">
+              {visibleOptions.length === 0 ? (
+                <div className="py-4 text-center text-[11px] text-slate-400">Tidak ada hasil</div>
+              ) : (
+                visibleOptions.map((val) => {
+                  const checked = draft.has(val);
+                  return (
+                    <label
+                      key={val}
+                      className="flex items-center gap-2 px-2 py-1.5 text-xs text-slate-700 hover:bg-emerald-50/60 rounded cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleOption(val)}
+                        className="rounded border-slate-300 text-emerald-800 focus:ring-emerald-700"
+                      />
+                      <span className="truncate font-medium" title={val}>
+                        {val || '—'}
+                      </span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+
+            {onSortChange && (
+              <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between gap-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Urutkan:</span>
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onSortChange(colKey, sortDir === 'asc' ? null : 'asc')}
+                    className={`px-2 py-1 rounded text-[11px] font-semibold border transition cursor-pointer ${
+                      sortDir === 'asc'
+                        ? 'bg-[#123524] text-white border-[#123524]'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    ↑ A-Z
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSortChange(colKey, sortDir === 'desc' ? null : 'desc')}
+                    className={`px-2 py-1 rounded text-[11px] font-semibold border transition cursor-pointer ${
+                      sortDir === 'desc'
+                        ? 'bg-[#123524] text-white border-[#123524]'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    ↓ Z-A
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 mt-2.5 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="px-2.5 py-1 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirm}
+                className="px-3 py-1 rounded-lg text-xs font-semibold bg-[#123524] text-white hover:bg-emerald-900 cursor-pointer"
+              >
+                Oke
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </th>
+  );
+};
+
 export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
   propertyId,
   startDate,
@@ -114,6 +364,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
   financials,
   financialsError,
   analytics,
+  analyticsError,
   loading,
   onRetry,
   subView,
@@ -122,10 +373,23 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
   // Search & filter states across sub-views
   const [jurnalSearch, setJurnalSearch] = useState('');
   const [jurnalBadgeFilter, setJurnalBadgeFilter] = useState<string>('ALL');
-  const [hutangFilter, setHutangFilter] = useState<'ALL' | 'UNPAID' | 'PARTIAL' | 'PAID'>('ALL');
+  const [jurnalPageSize, setJurnalPageSize] = useState<'30' | '50' | '100' | 'semua'>('30');
+  const [jurnalPage, setJurnalPage] = useState<number>(1);
+  const [hutangFilter, setHutangFilter] = useState<'ALL' | 'UNPAID' | 'PARTIAL' | 'PAID'>('UNPAID');
   const [hutangSearch, setHutangSearch] = useState('');
+  const [hutangPageSize, setHutangPageSize] = useState<'30' | '50' | '100' | 'semua'>('30');
+  const [hutangPage, setHutangPage] = useState<number>(1);
+  const [hutangColFilters, setHutangColFilters] = useState<
+    Partial<Record<HutangFilterColKey, Set<string> | null>>
+  >({});
+  const [hutangSortSpec, setHutangSortSpec] = useState<{
+    colKey: HutangFilterColKey;
+    dir: 'asc' | 'desc';
+  } | null>(null);
   const [piutangFilter, setPiutangFilter] = useState<'ALL' | 'UNPAID' | 'PARTIAL' | 'PAID'>('ALL');
   const [piutangSearch, setPiutangSearch] = useState('');
+  const [piutangCategoryTab, setPiutangCategoryTab] = useState<'GUEST' | 'OTA'>('GUEST');
+  const [piutangOtaPlatformFilter, setPiutangOtaPlatformFilter] = useState<string>('ALL');
   const [coaSearch, setCoaSearch] = useState('');
   const [ppnSourceFilter, setPpnSourceFilter] = useState<'ALL' | 'KAMAR' | 'POS' | 'PEMBELIAN'>('ALL');
   const [serviceSourceFilter, setServiceSourceFilter] = useState<'ALL' | 'KAMAR' | 'POS'>('ALL');
@@ -140,7 +404,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
   const [showAddPayableModal, setShowAddPayableModal] = useState(false);
   const [showAddReceivableModal, setShowAddReceivableModal] = useState(false);
 
-  // Asset filter, sort, & search state
+  // Asset filter, sort, search & pagination state
   const [assetSearch, setAssetSearch] = useState('');
   const [assetCategoryFilter, setAssetCategoryFilter] = useState('ALL');
   const [assetLocationFilter, setAssetLocationFilter] = useState('ALL');
@@ -148,12 +412,61 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
   const [assetSortBy, setAssetSortBy] = useState<
     'NEWEST' | 'CATEGORY' | 'LOCATION' | 'BRAND' | 'NAME' | 'VALUE_DESC'
   >('NEWEST');
+  const [assetPageSize, setAssetPageSize] = useState<'30' | '50' | '100' | 'semua'>('30');
+  const [assetPage, setAssetPage] = useState<number>(1);
 
   // Settle modal state (Gambar 2 reference popup)
   const [settleModalState, setSettleModalState] = useState<{
     mode: 'PAYABLE' | 'RECEIVABLE';
     item: AccountingPayableItem | AccountingReceivableItem;
   } | null>(null);
+
+  // Payables extras: Popover, Summary modal, Proof modal
+  const [activeBankPopoverPayable, setActiveBankPopoverPayable] = useState<AccountingPayableItem | null>(null);
+  const [bankPopoverPos, setBankPopoverPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [bankCopiedField, setBankCopiedField] = useState<string | null>(null);
+  const [selectedSummaryPayable, setSelectedSummaryPayable] = useState<AccountingPayableItem | null>(null);
+  const [selectedProofModal, setSelectedProofModal] = useState<{
+    filePath: string | null;
+    title: string;
+    uploadId?: string | number | null;
+  } | null>(null);
+
+  const handleCopyText = async (fieldKey: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setBankCopiedField(fieldKey);
+      setTimeout(() => setBankCopiedField(null), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleOpenBankPopover = (item: AccountingPayableItem, e: React.MouseEvent<HTMLElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const popoverWidth = 280;
+    let left = rect.left + window.scrollX;
+    if (left + popoverWidth > window.innerWidth - 16) {
+      left = window.innerWidth - popoverWidth - 16;
+    }
+    setBankPopoverPos({
+      top: rect.bottom + window.scrollY + 6,
+      left: Math.max(16, left),
+    });
+    setActiveBankPopoverPayable(item);
+  };
+
+  useEffect(() => {
+    if (!activeBankPopoverPayable) return;
+    const handleDown = (e: MouseEvent) => {
+      const el = document.getElementById('payable-bank-popover');
+      if (el && !el.contains(e.target as Node)) {
+        setActiveBankPopoverPayable(null);
+      }
+    };
+    document.addEventListener('mousedown', handleDown);
+    return () => document.removeEventListener('mousedown', handleDown);
+  }, [activeBankPopoverPayable]);
 
   // Confirm delete modal state
   const [confirmDeleteState, setConfirmDeleteState] = useState<{
@@ -185,12 +498,28 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     });
   }, [subledger, jurnalSearch, jurnalBadgeFilter]);
 
-  // Filtered Payables
-  const filteredPayables = useMemo(() => {
+  const jurnalNumericSize = jurnalPageSize === 'semua' ? filteredJournalRows.length || 1 : Number(jurnalPageSize);
+  const jurnalTotalPages =
+    jurnalPageSize === 'semua'
+      ? 1
+      : Math.max(1, Math.ceil(filteredJournalRows.length / jurnalNumericSize));
+  const jurnalSafePage = Math.min(Math.max(1, jurnalPage), jurnalTotalPages);
+  const jurnalStartIdx = jurnalPageSize === 'semua' ? 0 : (jurnalSafePage - 1) * jurnalNumericSize;
+  const paginatedJournalRows = useMemo(() => {
+    if (jurnalPageSize === 'semua') return filteredJournalRows;
+    return filteredJournalRows.slice(jurnalStartIdx, jurnalStartIdx + jurnalNumericSize);
+  }, [filteredJournalRows, jurnalPageSize, jurnalStartIdx, jurnalNumericSize]);
+
+  // Period-scoped & status-filtered Payables (before column checkbox filters)
+  const periodScopedPayables = useMemo(() => {
     const items = subledger?.payables.items || [];
     const q = hutangSearch.trim().toLowerCase();
     return items.filter((it) => {
       if (hutangFilter !== 'ALL' && it.status !== hutangFilter) return false;
+      const txDate = String(it.tx_date || '').slice(0, 10);
+      if (startDate && endDate && txDate) {
+        if (txDate < startDate || txDate > endDate) return false;
+      }
       if (!q) return true;
       return (
         it.supplier_name.toLowerCase().includes(q) ||
@@ -198,23 +527,122 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
         (it.notes || '').toLowerCase().includes(q)
       );
     });
-  }, [subledger, hutangFilter, hutangSearch]);
+  }, [subledger, hutangFilter, hutangSearch, startDate, endDate]);
+
+  const hutangUniqueOptions = useMemo(() => {
+    const suppliers = new Set<string>();
+    const jenisSet = new Set<string>();
+    const lokasiSet = new Set<string>();
+    for (const it of periodScopedPayables) {
+      suppliers.add((it.supplier_name || '—').trim() || '—');
+      jenisSet.add(getPayableJenisLabel(it));
+      lokasiSet.add(getPayableLokasiLabel(it));
+    }
+    const sortAlpha = (arr: string[]) =>
+      arr.sort((a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' }));
+    return {
+      supplier: sortAlpha(Array.from(suppliers)),
+      jenis: sortAlpha(Array.from(jenisSet)),
+      lokasi: sortAlpha(Array.from(lokasiSet)),
+    };
+  }, [periodScopedPayables]);
+
+  // Filtered Payables (with Excel-style column filters & sorting applied)
+  const filteredPayables = useMemo(() => {
+    const supSet = hutangColFilters.supplier ?? null;
+    const jenSet = hutangColFilters.jenis ?? null;
+    const lokSet = hutangColFilters.lokasi ?? null;
+
+    const list = periodScopedPayables.filter((it) => {
+      const supVal = (it.supplier_name || '—').trim() || '—';
+      const jenVal = getPayableJenisLabel(it);
+      const lokVal = getPayableLokasiLabel(it);
+      if (supSet !== null && !supSet.has(supVal)) return false;
+      if (jenSet !== null && !jenSet.has(jenVal)) return false;
+      if (lokSet !== null && !lokSet.has(lokVal)) return false;
+      return true;
+    });
+
+    if (!hutangSortSpec) return list;
+    const { colKey, dir } = hutangSortSpec;
+    const mult = dir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      const getVal = (row: AccountingPayableItem) => {
+        if (colKey === 'supplier') return (row.supplier_name || '—').trim() || '—';
+        if (colKey === 'jenis') return getPayableJenisLabel(row);
+        return getPayableLokasiLabel(row);
+      };
+      return getVal(a).localeCompare(getVal(b), 'id', { sensitivity: 'base' }) * mult;
+    });
+  }, [periodScopedPayables, hutangColFilters, hutangSortSpec]);
+
+  const handleApplyHutangColFilter = (colKey: HutangFilterColKey, next: Set<string> | null) => {
+    setHutangColFilters((prev) => ({ ...prev, [colKey]: next }));
+    setHutangPage(1);
+  };
+
+  const handleHutangSortChange = (colKey: HutangFilterColKey, dir: 'asc' | 'desc' | null) => {
+    if (!dir) setHutangSortSpec(null);
+    else setHutangSortSpec({ colKey, dir });
+    setHutangPage(1);
+  };
+
+  const hasActiveHutangColFilter = useMemo(
+    () => Object.values(hutangColFilters).some((s) => s !== null && s !== undefined),
+    [hutangColFilters]
+  );
+
+  const hutangNumericSize =
+    hutangPageSize === 'semua' ? filteredPayables.length || 1 : Number(hutangPageSize);
+  const hutangTotalPages =
+    hutangPageSize === 'semua'
+      ? 1
+      : Math.max(1, Math.ceil(filteredPayables.length / hutangNumericSize));
+  const hutangSafePage = Math.min(Math.max(1, hutangPage), hutangTotalPages);
+  const hutangStartIdx = hutangPageSize === 'semua' ? 0 : (hutangSafePage - 1) * hutangNumericSize;
+  const paginatedPayables = useMemo(() => {
+    if (hutangPageSize === 'semua') return filteredPayables;
+    return filteredPayables.slice(hutangStartIdx, hutangStartIdx + hutangNumericSize);
+  }, [filteredPayables, hutangPageSize, hutangStartIdx, hutangNumericSize]);
 
   // Filtered Receivables
+  const availableOtaPlatforms = useMemo(() => {
+    const items = subledger?.receivables.items || [];
+    const set = new Set<string>();
+    for (const it of items) {
+      if (it.source === 'OTA' && it.platform) {
+        set.add(it.platform.toUpperCase());
+      }
+    }
+    return Array.from(set).sort();
+  }, [subledger]);
+
   const filteredReceivables = useMemo(() => {
     const items = subledger?.receivables.items || [];
     const q = piutangSearch.trim().toLowerCase();
     return items.filter((it) => {
+      if (piutangCategoryTab === 'OTA') {
+        if (it.source !== 'OTA') return false;
+        if (
+          piutangOtaPlatformFilter !== 'ALL' &&
+          (it.platform || '').toUpperCase() !== piutangOtaPlatformFilter.toUpperCase()
+        ) {
+          return false;
+        }
+      } else {
+        if (it.source === 'OTA') return false;
+      }
       if (piutangFilter !== 'ALL' && it.status !== piutangFilter) return false;
       if (!q) return true;
       return (
         it.customer_name.toLowerCase().includes(q) ||
         it.transaction_no.toLowerCase().includes(q) ||
         (it.room_summary || '').toLowerCase().includes(q) ||
-        (it.notes || '').toLowerCase().includes(q)
+        (it.notes || '').toLowerCase().includes(q) ||
+        (it.platform || '').toLowerCase().includes(q)
       );
     });
-  }, [subledger, piutangFilter, piutangSearch]);
+  }, [subledger, piutangCategoryTab, piutangOtaPlatformFilter, piutangFilter, piutangSearch]);
 
   // Filtered COA
   const filteredCoa = useMemo(() => {
@@ -326,10 +754,56 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     assetSortBy,
   ]);
 
-  if (loading && !analytics && !financials) {
+  const hasActiveAssetFilter = useMemo(
+    () =>
+      Boolean(
+        assetSearch.trim() !== '' ||
+          assetCategoryFilter !== 'ALL' ||
+          assetLocationFilter !== 'ALL' ||
+          assetBrandFilter !== 'ALL'
+      ),
+    [assetSearch, assetCategoryFilter, assetLocationFilter, assetBrandFilter]
+  );
+
+  const filteredAssetsTotalPurchasePrice = useMemo(
+    () =>
+      filteredAndSortedAssets.reduce((sum, a) => sum + (Number(a.purchase_price) || 0), 0),
+    [filteredAndSortedAssets]
+  );
+
+  const filteredAssetsTotalCurrentValue = useMemo(
+    () =>
+      filteredAndSortedAssets.reduce((sum, a) => sum + (Number(a.current_value) || 0), 0),
+    [filteredAndSortedAssets]
+  );
+
+  const assetNumericSize =
+    assetPageSize === 'semua' ? filteredAndSortedAssets.length || 1 : Number(assetPageSize);
+  const assetTotalPages =
+    assetPageSize === 'semua'
+      ? 1
+      : Math.max(1, Math.ceil(filteredAndSortedAssets.length / assetNumericSize));
+  const assetSafePage = Math.min(Math.max(1, assetPage), assetTotalPages);
+  const assetStartIdx = assetPageSize === 'semua' ? 0 : (assetSafePage - 1) * assetNumericSize;
+  const paginatedAssets = useMemo(() => {
+    if (assetPageSize === 'semua') return filteredAndSortedAssets;
+    return filteredAndSortedAssets.slice(assetStartIdx, assetStartIdx + assetNumericSize);
+  }, [filteredAndSortedAssets, assetPageSize, assetStartIdx, assetNumericSize]);
+
+  const isAnalyticsDependent = ['transaksi', 'neraca', 'laba_rugi', 'arus_kas', 'jurnal', 'data_ppn', 'data_service_charge'].includes(subView);
+
+  if (loading && !analytics && !financials && isAnalyticsDependent) {
     return <LoadingState label="Memuat data akuntansi OAK HIMS..." />;
   }
-  if (!analytics && (dailyOpsError || financialsError)) {
+  if (isAnalyticsDependent && analyticsError) {
+    return (
+      <ErrorState
+        message={analyticsError.message}
+        onRetry={onRetry}
+      />
+    );
+  }
+  if (isAnalyticsDependent && !analytics && (dailyOpsError || financialsError)) {
     return (
       <ErrorState
         message={(dailyOpsError || financialsError)!.message}
@@ -337,7 +811,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
       />
     );
   }
-  if (!analytics) {
+  if (isAnalyticsDependent && !analytics) {
     return <EmptyState title="Belum ada data akuntansi" message="Pilih periode untuk memuat laporan akuntansi." />;
   }
 
@@ -367,6 +841,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
         alert(json.message || 'Gagal menghapus data');
       } else {
         setConfirmDeleteState(null);
+        clearPaymentVoucherCache();
         onRetry();
       }
     } catch (err: any) {
@@ -446,9 +921,9 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     ]);
   };
 
-  const pl = analytics.accounting_statements?.profit_loss;
-  const bs = analytics.accounting_statements?.balance_sheet;
-  const cf = analytics.accounting_statements?.cash_flow;
+  const pl = analytics?.accounting_statements?.profit_loss;
+  const bs = analytics?.accounting_statements?.balance_sheet;
+  const cf = analytics?.accounting_statements?.cash_flow;
 
   return (
     <div className="space-y-5">
@@ -611,13 +1086,35 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                 Kronologi transaksi uang masuk, uang keluar, dan saldo berjalan dari seluruh aktivitas HIMS ({startDate} s/d {endDate}).
               </p>
             </div>
-            <button
-              onClick={handleExportJurnalExcel}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#123524] hover:bg-emerald-950 text-[#E6C786] text-xs font-bold shadow-xs transition"
-            >
-              <IconDownload className="w-3.5 h-3.5" />
-              Export Excel
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void printJurnalUmumPdf({
+                    startDate,
+                    endDate,
+                    badgeFilter: jurnalBadgeFilter,
+                    searchQuery: jurnalSearch,
+                    totalIn: subledger?.general_journal.total_in || 0,
+                    totalOut: subledger?.general_journal.total_out || 0,
+                    closingBalance: subledger?.general_journal.closing_balance || 0,
+                    rows: filteredJournalRows,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-200 bg-rose-50/70 hover:bg-rose-100 text-rose-700 text-xs font-bold shadow-xs transition cursor-pointer"
+              >
+                <IconFileText className="w-3.5 h-3.5" />
+                <span>PDF</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportJurnalExcel}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#123524] hover:bg-emerald-950 text-[#E6C786] text-xs font-bold shadow-xs transition cursor-pointer"
+              >
+                <IconDownload className="w-3.5 h-3.5" />
+                Export Excel
+              </button>
+            </div>
           </div>
 
           {/* 4 Summary Cards matching ANKA reference in OAK Emerald/Gold */}
@@ -650,23 +1147,47 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
 
           {/* Search & Category Filter */}
           <div className="bg-white rounded-xl border border-slate-200 p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            <div className="relative flex-1">
-              <IconSearch className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={jurnalSearch}
-                onChange={(e) => setJurnalSearch(e.target.value)}
-                placeholder="Cari BID, nomor transaksi, atau keterangan..."
-                className="w-full pl-9 pr-4 py-2 text-xs rounded-lg border border-slate-200 focus:outline-hidden focus:ring-2 focus:ring-emerald-700"
-              />
+            <div className="flex flex-1 items-center gap-2.5">
+              <div className="relative flex-1">
+                <IconSearch className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={jurnalSearch}
+                  onChange={(e) => {
+                    setJurnalSearch(e.target.value);
+                    setJurnalPage(1);
+                  }}
+                  placeholder="Cari BID, nomor transaksi, atau keterangan..."
+                  className="w-full pl-9 pr-4 py-2 text-xs rounded-lg border border-slate-200 focus:outline-hidden focus:ring-2 focus:ring-emerald-700"
+                />
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label className="text-[11px] text-slate-400 shrink-0">Baris</label>
+                <select
+                  value={jurnalPageSize}
+                  onChange={(e) => {
+                    setJurnalPageSize(e.target.value as '30' | '50' | '100' | 'semua');
+                    setJurnalPage(1);
+                  }}
+                  className="text-xs bg-white border border-slate-200 rounded-lg px-2 py-1.5 text-slate-700 font-medium focus:outline-hidden focus:ring-1 focus:ring-emerald-400 cursor-pointer"
+                >
+                  <option value="30">30</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                  <option value="semua">Semua</option>
+                </select>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               {(['ALL', 'Penjualan', 'Pemasukan', 'Pengeluaran', 'Pembelian', 'Transfer Investor'] as const).map(
                 (cat) => (
                   <button
                     key={cat}
-                    onClick={() => setJurnalBadgeFilter(cat)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                    onClick={() => {
+                      setJurnalBadgeFilter(cat);
+                      setJurnalPage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
                       jurnalBadgeFilter === cat
                         ? 'bg-[#123524] text-[#E6C786]'
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
@@ -696,14 +1217,14 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredJournalRows.length === 0 ? (
+                  {paginatedJournalRows.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="py-10 text-center text-slate-400">
                         Belum ada transaksi jurnal pada periode ini.
                       </td>
                     </tr>
                   ) : (
-                    filteredJournalRows.map((row, idx) => {
+                    paginatedJournalRows.map((row, idx) => {
                       const badgeColor =
                         row.badge_type === 'Penjualan'
                           ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
@@ -716,7 +1237,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                           : 'bg-rose-50 text-rose-800 border-rose-200';
                       return (
                         <tr key={row.id} className="hover:bg-emerald-50/30 transition">
-                          <td className="py-3 px-3 text-slate-500 font-medium">{idx + 1}</td>
+                          <td className="py-3 px-3 text-slate-500 font-medium">{jurnalStartIdx + idx + 1}</td>
                           <td className="py-3 px-3">
                             <div className="font-bold text-slate-800">{row.bid_or_ref}</div>
                             <span
@@ -748,43 +1269,91 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                 </tbody>
               </table>
             </div>
+            {filteredJournalRows.length > 0 && (
+              <div className="px-4 py-2.5 bg-slate-50/70 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                <span>
+                  {jurnalStartIdx + 1}&ndash;{Math.min(jurnalStartIdx + paginatedJournalRows.length, filteredJournalRows.length)} dari {filteredJournalRows.length}
+                </span>
+                {jurnalPageSize !== 'semua' && jurnalTotalPages > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={jurnalSafePage <= 1}
+                      onClick={() => setJurnalPage((p) => Math.max(1, p - 1))}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                    >
+                      Sebelumnya
+                    </button>
+                    <span className="px-2 font-semibold text-slate-700">
+                      Hal {jurnalSafePage} / {jurnalTotalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={jurnalSafePage >= jurnalTotalPages}
+                      onClick={() => setJurnalPage((p) => Math.min(jurnalTotalPages, p + 1))}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                    >
+                      Berikutnya
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {/* =====================================================================
-          6. SUB-VIEW: HUTANG (Semua Hutang — Pembelian HIMS + Hutang Manual)
+          6. SUB-VIEW: HUTANG (Buku Pencatatan Hutang Usaha — Pembelian HIMS + Hutang Manual)
          ===================================================================== */}
       {subView === 'hutang' && (
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div>
-              <h2 className="text-lg font-extrabold text-slate-900">Semua Hutang</h2>
+              <h2 className="text-lg font-extrabold text-slate-900">Buku Pencatatan Hutang Usaha</h2>
               <p className="text-xs text-slate-500">
-                Terintegrasi otomatis dengan Transaksi Pembelian HIMS & pencatatan hutang usaha manual.
+                Rekapitulasi & pencatatan kewajiban hutang dari Purchase Order, Pengeluaran, dan Hutang Manual. Eksekusi approve & pembayaran dilakukan melalui menu <strong>Voucher Pembayaran</strong>.
               </p>
             </div>
-            <button
-              onClick={() => setShowAddPayableModal(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#123524] hover:bg-emerald-950 text-[#E6C786] text-xs font-bold shadow-xs transition cursor-pointer"
-            >
-              + Tambah Hutang
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent('oak_hims_navigate_menu', { detail: 'Voucher Pembayaran' })
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-bold shadow-2xs transition cursor-pointer"
+                title="Buka Menu Voucher Pembayaran untuk Approve & Pelunasan"
+              >
+                <span>Buka Voucher Pembayaran →</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAddPayableModal(true)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#123524] hover:bg-emerald-950 text-[#E6C786] text-xs font-bold shadow-xs transition cursor-pointer"
+              >
+                + Catat Hutang Manual
+              </button>
+            </div>
           </div>
 
           <div className="bg-white rounded-xl border border-slate-200 p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
-                  { key: 'ALL', label: 'Semua' },
                   { key: 'UNPAID', label: 'Belum Bayar' },
                   { key: 'PARTIAL', label: 'Sebagian' },
                   { key: 'PAID', label: 'Lunas' },
+                  { key: 'ALL', label: 'Semua' },
                 ] as const
               ).map((tab) => (
                 <button
                   key={tab.key}
-                  onClick={() => setHutangFilter(tab.key)}
+                  onClick={() => {
+                    setHutangFilter(tab.key);
+                    setHutangPage(1);
+                  }}
                   className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
                     hutangFilter === tab.key
                       ? 'bg-[#123524] text-[#E6C786]'
@@ -794,16 +1363,50 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                   {tab.label}
                 </button>
               ))}
+              {(hasActiveHutangColFilter || hutangSortSpec) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHutangColFilters({});
+                    setHutangSortSpec(null);
+                    setHutangPage(1);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition cursor-pointer"
+                >
+                  Reset Filter Kolom
+                </button>
+              )}
             </div>
-            <div className="relative w-full sm:w-72">
-              <IconSearch className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={hutangSearch}
-                onChange={(e) => setHutangSearch(e.target.value)}
-                placeholder="Cari supplier atau transaksi..."
-                className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200"
-              />
+            <div className="flex items-center gap-2.5 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-64">
+                <IconSearch className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={hutangSearch}
+                  onChange={(e) => {
+                    setHutangSearch(e.target.value);
+                    setHutangPage(1);
+                  }}
+                  placeholder="Cari supplier atau transaksi..."
+                  className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200"
+                />
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label className="text-[11px] text-slate-400 shrink-0">Baris</label>
+                <select
+                  value={hutangPageSize}
+                  onChange={(e) => {
+                    setHutangPageSize(e.target.value as '30' | '50' | '100' | 'semua');
+                    setHutangPage(1);
+                  }}
+                  className="text-xs bg-white border border-slate-200 rounded-lg px-2 py-1.5 text-slate-700 font-medium focus:outline-hidden focus:ring-1 focus:ring-emerald-400 cursor-pointer"
+                >
+                  <option value="30">30</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                  <option value="semua">Semua</option>
+                </select>
+              </div>
             </div>
           </div>
 
@@ -812,43 +1415,236 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               <table className="w-full text-xs">
                 <thead className="sticky top-0 z-20">
                   <tr className="bg-[#123524] text-white text-left">
-                    <th className="py-3 px-4 font-semibold bg-[#123524]">Supplier</th>
+                    <PayableColumnFilterTh
+                      label="Supplier / Penerima"
+                      colKey="supplier"
+                      allValues={hutangUniqueOptions.supplier}
+                      selectedValues={hutangColFilters.supplier ?? null}
+                      onApply={handleApplyHutangColFilter}
+                      sortDir={hutangSortSpec?.colKey === 'supplier' ? hutangSortSpec.dir : null}
+                      onSortChange={handleHutangSortChange}
+                    />
+                    <th className="py-3 px-3.5 font-semibold bg-[#123524] whitespace-nowrap">Tanggal</th>
+                    <th className="py-3 px-3 font-semibold text-center bg-[#123524] whitespace-nowrap">Data Rekening</th>
                     <th className="py-3 px-4 font-semibold bg-[#123524]">Transaksi</th>
+                    <PayableColumnFilterTh
+                      label="Jenis"
+                      colKey="jenis"
+                      allValues={hutangUniqueOptions.jenis}
+                      selectedValues={hutangColFilters.jenis ?? null}
+                      onApply={handleApplyHutangColFilter}
+                      sortDir={hutangSortSpec?.colKey === 'jenis' ? hutangSortSpec.dir : null}
+                      onSortChange={handleHutangSortChange}
+                      align="center"
+                    />
+                    <PayableColumnFilterTh
+                      label="Lokasi / Dept"
+                      colKey="lokasi"
+                      allValues={hutangUniqueOptions.lokasi}
+                      selectedValues={hutangColFilters.lokasi ?? null}
+                      onApply={handleApplyHutangColFilter}
+                      sortDir={hutangSortSpec?.colKey === 'lokasi' ? hutangSortSpec.dir : null}
+                      onSortChange={handleHutangSortChange}
+                      align="center"
+                    />
+                    <th className="py-3 px-3.5 font-semibold bg-[#123524] whitespace-nowrap">Diajukan Oleh</th>
                     <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Total</th>
                     <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sudah Bayar</th>
                     <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sisa</th>
                     <th className="py-3 px-4 font-semibold bg-[#123524]">Jatuh Tempo</th>
+                    <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Nota</th>
+                    <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Persetujuan</th>
+                    <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Bukti Bayar</th>
                     <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Status</th>
                     <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredPayables.length === 0 ? (
+                  {paginatedPayables.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-10 text-center text-slate-400">
-                        Tidak ada data hutang pada filter ini.
+                      <td colSpan={16} className="py-10 text-center text-slate-400">
+                        Tidak ada data hutang pada periode dan filter ini.
                       </td>
                     </tr>
                   ) : (
-                    filteredPayables.map((item) => (
+                    paginatedPayables.map((item) => {
+                      const effApproval = item.status === 'PAID' ? 'APPROVED' : (item.approval_status || 'APPROVED');
+                      const isExpenseItem = item.source === 'HIMS_PURCHASE' && item.tx_type === 'EXPENSE';
+                      const isPurchaseItem = item.source === 'HIMS_PURCHASE' && item.tx_type !== 'EXPENSE';
+                      return (
                       <tr key={item.id} className="hover:bg-emerald-50/30 transition">
-                        <td className="py-3 px-4 font-bold text-slate-900">
+                        {/* 1. Supplier */}
+                        <td className="py-3 px-3.5 font-bold text-slate-900">
                           {item.supplier_name}
-                          <div className="text-[10px] font-normal text-slate-400">
-                            {item.source === 'HIMS_PURCHASE' ? 'Pembelian HIMS' : 'Hutang Manual'}
-                          </div>
                         </td>
-                        <td className="py-3 px-4 font-semibold text-emerald-800">{item.transaction_no}</td>
+                        {/* 2. Tanggal */}
+                        <td className="py-3 px-3.5 text-slate-600 font-medium whitespace-nowrap">
+                          {formatMediumDateId(item.tx_date)}
+                        </td>
+                        {/* 3. Rekening Supplier */}
+                        <td className="py-3 px-3 text-center">
+                          <button
+                            type="button"
+                            onClick={(e) => handleOpenBankPopover(item, e)}
+                            onMouseEnter={(e) => handleOpenBankPopover(item, e)}
+                            className="inline-flex items-center justify-center p-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+                            title="Lihat Rekening, Kontak & Salin Info Supplier"
+                          >
+                            <IconCreditCard className="w-4 h-4" />
+                          </button>
+                        </td>
+                        {/* 4. Transaksi */}
+                        <td className="py-3 px-4 font-semibold">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSummaryPayable(item)}
+                            className="text-emerald-800 hover:text-emerald-950 hover:underline font-bold text-left cursor-pointer transition-colors"
+                            title="Klik untuk melihat ringkasan item"
+                          >
+                            {item.transaction_no}
+                          </button>
+                          {item.notes && (
+                            <div className="text-[10px] font-normal text-slate-500 truncate max-w-[200px]" title={item.notes}>
+                              {item.notes}
+                            </div>
+                          )}
+                        </td>
+                        {/* 5. Jenis */}
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          {isExpenseItem ? (
+                            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                              Pengeluaran
+                            </span>
+                          ) : isPurchaseItem ? (
+                            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                              Pembelian
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
+                              Hutang Manual
+                            </span>
+                          )}
+                        </td>
+                        {/* 6. Lokasi Gudang / Dept */}
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          {item.warehouse_code ? (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-slate-100 text-slate-700 border border-slate-200">
+                              {item.warehouse_code}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400 text-xs">—</span>
+                          )}
+                        </td>
+                        {/* 7. Diajukan Oleh */}
+                        <td className="py-3 px-3.5 whitespace-nowrap">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                            {item.requested_by || 'Staff'}
+                          </span>
+                        </td>
+                        {/* 8. Total */}
                         <td className="py-3 px-4 text-right font-bold text-slate-800">
                           {formatIdr(item.total_amount)}
                         </td>
+                        {/* 9. Sudah Bayar */}
                         <td className="py-3 px-4 text-right font-semibold text-emerald-700">
                           {formatIdr(item.paid_amount)}
                         </td>
+                        {/* 10. Sisa */}
                         <td className="py-3 px-4 text-right font-bold text-rose-600">
                           {formatIdr(item.remaining_amount)}
                         </td>
-                        <td className="py-3 px-4 text-slate-600">{formatMediumDateId(item.due_date)}</td>
+                        {/* 11. Jatuh Tempo */}
+                        <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                          {formatMediumDateId(item.due_date)}
+                        </td>
+                        {/* 12. Nota */}
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          {item.invoice_attachment ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedProofModal({
+                                  filePath: buildTransactionAttachmentFilePath(
+                                    item.raw_id,
+                                    item.invoice_attachment!.id
+                                  ),
+                                  title: `Nota Pengajuan — ${item.transaction_no}`,
+                                  uploadId: null,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
+                              title="Lihat Lampiran Nota Pengajuan"
+                            >
+                              <span>📎 Nota</span>
+                            </button>
+                          ) : (
+                            <span className="text-slate-400 text-xs">—</span>
+                          )}
+                        </td>
+                        {/* 13. Persetujuan (Read-only status pencatatan) */}
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                              effApproval === 'APPROVED'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : effApproval === 'REJECTED'
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {effApproval === 'APPROVED'
+                              ? 'Disetujui'
+                              : effApproval === 'REJECTED'
+                              ? 'Ditolak'
+                              : 'Menunggu'}
+                          </span>
+                        </td>
+                        {/* 14. Bukti Bayar */}
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          {item.payment_proof_attachment ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedProofModal({
+                                  filePath: buildTransactionAttachmentFilePath(
+                                    item.raw_id,
+                                    item.payment_proof_attachment!.id
+                                  ),
+                                  title: `Bukti Bayar — ${item.transaction_no}`,
+                                  uploadId: null,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
+                              title="Lihat Bukti Bayar"
+                            >
+                              <svg className="w-3 h-3 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
+                              </svg>
+                              <span>Bukti</span>
+                            </button>
+                          ) : item.proof_url ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedProofModal({
+                                  filePath: item.proof_url!,
+                                  title: `Bukti Bayar — ${item.transaction_no}`,
+                                  uploadId: null,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
+                              title="Lihat Bukti Bayar"
+                            >
+                              <svg className="w-3 h-3 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
+                              </svg>
+                              <span>Bukti</span>
+                            </button>
+                          ) : (
+                            <span className="text-slate-400 text-xs">—</span>
+                          )}
+                        </td>
+                        {/* 15. Status */}
                         <td className="py-3 px-4 text-center">
                           <span
                             className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
@@ -866,16 +1662,23 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                               : 'Belum Bayar'}
                           </span>
                         </td>
-                        <td className="py-3 px-4 text-center">
+                        {/* 16. Aksi */}
+                        <td className="py-3 px-4 text-center whitespace-nowrap">
                           <div className="flex items-center justify-center gap-1.5">
                             {item.status !== 'PAID' && (
                               <button
                                 type="button"
-                                onClick={() => setSettleModalState({ mode: 'PAYABLE', item })}
-                                title="Lunasi Hutang"
-                                className="w-8 h-8 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 inline-flex items-center justify-center transition cursor-pointer"
+                                onClick={() =>
+                                  window.dispatchEvent(
+                                    new CustomEvent('oak_hims_navigate_menu', {
+                                      detail: 'Voucher Pembayaran',
+                                    })
+                                  )
+                                }
+                                title="Proses Approve & Pembayaran di Menu Voucher Pembayaran"
+                                className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 transition cursor-pointer"
                               >
-                                <CheckCircle2 className="w-4 h-4" />
+                                Ke Voucher →
                               </button>
                             )}
                             {item.source === 'MANUAL' && (
@@ -883,12 +1686,12 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                                 type="button"
                                 onClick={() =>
                                   setConfirmDeleteState({
-                                    title: 'Hapus Data Hutang',
-                                    description: `Apakah Anda yakin ingin menghapus data hutang "${item.supplier_name}" (${item.transaction_no}) sebesar ${formatIdr(item.total_amount)}?`,
-                                    endpoint: `/api/reports/accounting/payables/${encodeURIComponent(item.id)}`,
+                                    title: 'Hapus Catatan Hutang Manual',
+                                    description: `Apakah Anda yakin ingin menghapus catatan hutang manual "${item.supplier_name}" (${item.transaction_no}) sebesar ${formatIdr(item.total_amount)}?`,
+                                    endpoint: `/api/reports/accounting/payables/${encodeURIComponent(item.id)}?property_id=${propertyId}`,
                                   })
                                 }
-                                title="Hapus Hutang"
+                                title="Hapus Catatan Hutang Manual"
                                 className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
                               >
                                 <Trash2 className="w-4 h-4" />
@@ -897,85 +1700,212 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                           </div>
                         </td>
                       </tr>
-                    ))
+                    );
+                  })
                   )}
                 </tbody>
-                <tfoot>
-                  <tr className="bg-emerald-950/5 font-extrabold text-slate-900 border-t border-slate-200">
-                    <td colSpan={2} className="py-3 px-4">
+                <tfoot className="sticky bottom-0 z-10 bg-[#f3f6f4] shadow-[0_-1px_0_0_#e2e8f0]">
+                  <tr className="font-extrabold text-slate-900 border-t border-slate-200">
+                    <td colSpan={7} className="py-3 px-4 whitespace-nowrap bg-[#f3f6f4]">
                       Total ({filteredPayables.length} transaksi)
                     </td>
-                    <td className="py-3 px-4 text-right">
+                    <td className="py-3 px-4 text-right whitespace-nowrap bg-[#f3f6f4]">
                       {formatIdr(filteredPayables.reduce((s, i) => s + i.total_amount, 0))}
                     </td>
-                    <td className="py-3 px-4 text-right text-emerald-700">
+                    <td className="py-3 px-4 text-right text-emerald-700 whitespace-nowrap bg-[#f3f6f4]">
                       Dibayar: {formatIdr(filteredPayables.reduce((s, i) => s + i.paid_amount, 0))}
                     </td>
-                    <td className="py-3 px-4 text-right text-rose-600">
+                    <td className="py-3 px-4 text-right text-rose-600 whitespace-nowrap bg-[#f3f6f4]">
                       Belum dibayar: {formatIdr(filteredPayables.reduce((s, i) => s + i.remaining_amount, 0))}
                     </td>
-                    <td colSpan={3} />
+                    <td colSpan={6} className="bg-[#f3f6f4]" />
                   </tr>
                 </tfoot>
               </table>
             </div>
+            {filteredPayables.length > 0 && (
+              <div className="px-4 py-2.5 bg-slate-50/70 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                <span>
+                  {hutangStartIdx + 1}&ndash;
+                  {Math.min(hutangStartIdx + paginatedPayables.length, filteredPayables.length)} dari{' '}
+                  {filteredPayables.length} transaksi
+                </span>
+                {hutangPageSize !== 'semua' && hutangTotalPages > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={hutangSafePage <= 1}
+                      onClick={() => setHutangPage((p) => Math.max(1, p - 1))}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                    >
+                      Sebelumnya
+                    </button>
+                    <span className="px-2 font-semibold text-slate-700">
+                      Hal {hutangSafePage} / {hutangTotalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={hutangSafePage >= hutangTotalPages}
+                      onClick={() => setHutangPage((p) => Math.min(hutangTotalPages, p + 1))}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                    >
+                      Berikutnya
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {/* =====================================================================
-          7. SUB-VIEW: PIUTANG (Semua Piutang — Sheet Piutang Reservasi + Manual)
+          7. SUB-VIEW: PIUTANG (Dual Tab: Piutang Tamu & Korporat + Piutang OTA)
          ===================================================================== */}
       {subView === 'piutang' && (
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div>
-              <h2 className="text-lg font-extrabold text-slate-900">Semua Piutang</h2>
-              <p className="text-xs text-slate-500">
-                Otomatis menarik seluruh reservasi Check-Out yang belum lunas dari Sheet Piutang HIMS & piutang manual.
-              </p>
-            </div>
+          {/* Dual-Tab Category Header */}
+          <div className="flex border-b border-slate-200 gap-2 pb-1">
             <button
-              onClick={() => setShowAddReceivableModal(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#123524] hover:bg-emerald-950 text-[#E6C786] text-xs font-bold shadow-xs transition cursor-pointer"
+              type="button"
+              onClick={() => {
+                setPiutangCategoryTab('GUEST');
+                setPiutangFilter('ALL');
+              }}
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-t-xl text-xs font-bold transition-all border-b-2 cursor-pointer ${
+                piutangCategoryTab === 'GUEST'
+                  ? 'border-[#123524] text-[#123524] bg-emerald-50/50'
+                  : 'border-transparent text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+              }`}
             >
-              + Tambah Piutang
+              <span>Piutang Tamu & Korporat</span>
+              {(subledger?.receivables.guest_unpaid_count || 0) > 0 && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-100 text-rose-700">
+                  {subledger?.receivables.guest_unpaid_count} belum lunas
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPiutangCategoryTab('OTA');
+                setPiutangFilter('ALL');
+              }}
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-t-xl text-xs font-bold transition-all border-b-2 cursor-pointer ${
+                piutangCategoryTab === 'OTA'
+                  ? 'border-[#123524] text-[#123524] bg-emerald-50/50'
+                  : 'border-transparent text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+              }`}
+            >
+              <span>Piutang OTA (Online Travel Agent)</span>
+              {(subledger?.receivables.ota_unpaid_count || 0) > 0 && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800">
+                  {subledger?.receivables.ota_unpaid_count} belum cair
+                </span>
+              )}
             </button>
           </div>
 
-          <div className="bg-white rounded-xl border border-slate-200 p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { key: 'ALL', label: 'Semua' },
-                  { key: 'UNPAID', label: 'Belum Terima' },
-                  { key: 'PARTIAL', label: 'Sebagian' },
-                  { key: 'PAID', label: 'Lunas' },
-                ] as const
-              ).map((tab) => (
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-extrabold text-slate-900">
+                {piutangCategoryTab === 'GUEST' ? 'Piutang Tamu & Korporat' : 'Piutang OTA (City Ledger)'}
+              </h2>
+              <p className="text-xs text-slate-500">
+                {piutangCategoryTab === 'GUEST'
+                  ? 'Otomatis menarik seluruh reservasi Check-Out yang belum lunas dari Sheet Piutang HIMS & piutang manual.'
+                  : 'Daftar reservasi tamu OTA (Agoda, Trip.com, Traveloka, Booking.com, dll.) yang telah check-out namun dana pembayaran kamar belum dicairkan ke rekening hotel.'}
+              </p>
+            </div>
+            {piutangCategoryTab === 'GUEST' && (
+              <button
+                onClick={() => setShowAddReceivableModal(true)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#123524] hover:bg-emerald-950 text-[#E6C786] text-xs font-bold shadow-xs transition cursor-pointer"
+              >
+                + Tambah Piutang Manual
+              </button>
+            )}
+          </div>
+
+          {/* Filter Bar */}
+          <div className="bg-white rounded-xl border border-slate-200 p-3.5 flex flex-col gap-3">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  piutangCategoryTab === 'GUEST'
+                    ? [
+                        { key: 'ALL', label: 'Semua' },
+                        { key: 'UNPAID', label: 'Belum Terima' },
+                        { key: 'PARTIAL', label: 'Sebagian' },
+                        { key: 'PAID', label: 'Lunas' },
+                      ]
+                    : [
+                        { key: 'ALL', label: 'Semua Status' },
+                        { key: 'UNPAID', label: 'Belum Cair' },
+                        { key: 'PARTIAL', label: 'Cair Sebagian' },
+                        { key: 'PAID', label: 'Lunas / Cair' },
+                      ]
+                ).map((tab) => (
+                  <button
+                    key={tab.key}
+                    onClick={() => setPiutangFilter(tab.key as any)}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                      piutangFilter === tab.key
+                        ? 'bg-[#123524] text-[#E6C786]'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <div className="relative w-full sm:w-72">
+                <IconSearch className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={piutangSearch}
+                  onChange={(e) => setPiutangSearch(e.target.value)}
+                  placeholder={
+                    piutangCategoryTab === 'GUEST'
+                      ? 'Cari pelanggan atau transaksi...'
+                      : 'Cari tamu, BID, kamar, atau OTA...'
+                  }
+                  className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200"
+                />
+              </div>
+            </div>
+
+            {/* Platform filter pills for OTA */}
+            {piutangCategoryTab === 'OTA' && availableOtaPlatforms.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 text-xs">
+                <span className="text-[11px] font-bold text-slate-500 mr-1">Platform OTA:</span>
                 <button
-                  key={tab.key}
-                  onClick={() => setPiutangFilter(tab.key)}
-                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                    piutangFilter === tab.key
-                      ? 'bg-[#123524] text-[#E6C786]'
+                  type="button"
+                  onClick={() => setPiutangOtaPlatformFilter('ALL')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                    piutangOtaPlatformFilter === 'ALL'
+                      ? 'bg-emerald-900 text-white'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
-                  {tab.label}
+                  Semua OTA
                 </button>
-              ))}
-            </div>
-            <div className="relative w-full sm:w-72">
-              <IconSearch className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={piutangSearch}
-                onChange={(e) => setPiutangSearch(e.target.value)}
-                placeholder="Cari pelanggan atau transaksi..."
-                className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200"
-              />
-            </div>
+                {availableOtaPlatforms.map((plat) => (
+                  <button
+                    key={plat}
+                    type="button"
+                    onClick={() => setPiutangOtaPlatformFilter(plat)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                      piutangOtaPlatformFilter === plat
+                        ? 'bg-emerald-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {plat}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
@@ -983,95 +1913,179 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               <table className="w-full text-xs">
                 <thead className="sticky top-0 z-20">
                   <tr className="bg-[#123524] text-white text-left">
-                    <th className="py-3 px-4 font-semibold bg-[#123524]">Pelanggan</th>
-                    <th className="py-3 px-4 font-semibold bg-[#123524]">Transaksi</th>
-                    <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Total</th>
-                    <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sudah Terima</th>
-                    <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sisa</th>
-                    <th className="py-3 px-4 font-semibold bg-[#123524]">Jatuh Tempo</th>
-                    <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Status</th>
-                    <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Aksi</th>
+                    {piutangCategoryTab === 'GUEST' ? (
+                      <>
+                        <th className="py-3 px-4 font-semibold bg-[#123524]">Pelanggan</th>
+                        <th className="py-3 px-4 font-semibold bg-[#123524]">Transaksi</th>
+                        <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Total</th>
+                        <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sudah Terima</th>
+                        <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sisa</th>
+                        <th className="py-3 px-4 font-semibold bg-[#123524]">Jatuh Tempo</th>
+                        <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Status</th>
+                        <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Aksi</th>
+                      </>
+                    ) : (
+                      <>
+                        <th className="py-3 px-4 font-semibold bg-[#123524]">Nama Tamu & Kamar</th>
+                        <th className="py-3 px-4 font-semibold bg-[#123524]">Platform OTA & BID</th>
+                        <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Tagihan Kamar</th>
+                        <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Pencairan Diterima</th>
+                        <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sisa Piutang OTA</th>
+                        <th className="py-3 px-4 font-semibold bg-[#123524]">Tgl Check-Out</th>
+                        <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Status Pencairan</th>
+                        <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Aksi</th>
+                      </>
+                    )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredReceivables.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="py-10 text-center text-slate-400">
-                        Tidak ada data piutang pada filter ini.
+                        {piutangCategoryTab === 'GUEST'
+                          ? 'Tidak ada data piutang tamu pada filter ini.'
+                          : 'Tidak ada data piutang OTA pada filter ini.'}
                       </td>
                     </tr>
                   ) : (
                     filteredReceivables.map((item) => (
                       <tr key={item.id} className="hover:bg-emerald-50/30 transition">
-                        <td className="py-3 px-4 font-bold text-slate-900">
-                          {item.customer_name}
-                          {item.room_summary && (
-                            <div className="text-[10px] font-normal text-slate-500">{item.room_summary}</div>
-                          )}
-                        </td>
-                        <td className="py-3 px-4">
-                          <div className="font-bold text-emerald-800">{item.transaction_no}</div>
-                          <span className="text-[10px] text-slate-400">
-                            {item.source === 'HIMS_RESERVATION' ? 'Sheet Piutang HIMS' : 'Piutang Manual'}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right font-bold text-slate-800">
-                          {formatIdr(item.total_amount)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-semibold text-emerald-700">
-                          {formatIdr(item.paid_amount)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-bold text-rose-600">
-                          {formatIdr(item.remaining_amount)}
-                        </td>
-                        <td className="py-3 px-4 text-slate-600">{formatMediumDateId(item.due_date)}</td>
-                        <td className="py-3 px-4 text-center">
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
-                              item.status === 'PAID'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : item.status === 'PARTIAL'
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-rose-100 text-rose-800'
-                            }`}
-                          >
-                            {item.status === 'PAID'
-                              ? 'Lunas'
-                              : item.status === 'PARTIAL'
-                              ? 'Sebagian'
-                              : 'Belum Terima'}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          <div className="flex items-center justify-center gap-1.5">
-                            {item.status !== 'PAID' && (
-                              <button
-                                type="button"
-                                onClick={() => setSettleModalState({ mode: 'RECEIVABLE', item })}
-                                title="Terima Pembayaran Piutang"
-                                className="w-8 h-8 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 inline-flex items-center justify-center transition cursor-pointer"
+                        {piutangCategoryTab === 'GUEST' ? (
+                          <>
+                            <td className="py-3 px-4 font-bold text-slate-900">
+                              {item.customer_name}
+                              {item.room_summary && (
+                                <div className="text-[10px] font-normal text-slate-500">{item.room_summary}</div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="font-bold text-emerald-800">{item.transaction_no}</div>
+                              <span className="text-[10px] text-slate-400">
+                                {item.source === 'HIMS_RESERVATION' ? 'Sheet Piutang HIMS' : 'Piutang Manual'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-slate-800">
+                              {formatIdr(item.total_amount)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold text-emerald-700">
+                              {formatIdr(item.paid_amount)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-rose-600">
+                              {formatIdr(item.remaining_amount)}
+                            </td>
+                            <td className="py-3 px-4 text-slate-600">{formatMediumDateId(item.due_date)}</td>
+                            <td className="py-3 px-4 text-center">
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                  item.status === 'PAID'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : item.status === 'PARTIAL'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-rose-100 text-rose-800'
+                                }`}
                               >
-                                <CheckCircle2 className="w-4 h-4" />
-                              </button>
-                            )}
-                            {item.source === 'MANUAL' && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmDeleteState({
-                                    title: 'Hapus Data Piutang',
-                                    description: `Apakah Anda yakin ingin menghapus piutang "${item.customer_name}" (${item.transaction_no}) sebesar ${formatIdr(item.total_amount)}?`,
-                                    endpoint: `/api/reports/accounting/receivables/${encodeURIComponent(item.id)}`,
-                                  })
-                                }
-                                title="Hapus Piutang"
-                                className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
+                                {item.status === 'PAID'
+                                  ? 'Lunas'
+                                  : item.status === 'PARTIAL'
+                                  ? 'Sebagian'
+                                  : 'Belum Terima'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              <div className="flex items-center justify-center gap-1.5">
+                                {item.status !== 'PAID' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSettleModalState({ mode: 'RECEIVABLE', item })}
+                                    title="Terima Pembayaran Piutang"
+                                    className="w-8 h-8 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 inline-flex items-center justify-center transition cursor-pointer"
+                                  >
+                                    <CheckCircle2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                                {item.source === 'MANUAL' && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmDeleteState({
+                                        title: 'Hapus Data Piutang',
+                                        description: `Apakah Anda yakin ingin menghapus piutang "${item.customer_name}" (${item.transaction_no}) sebesar ${formatIdr(item.total_amount)}?`,
+                                        endpoint: `/api/reports/accounting/receivables/${encodeURIComponent(item.id)}`,
+                                      })
+                                    }
+                                    title="Hapus Piutang"
+                                    className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="py-3 px-4 font-bold text-slate-900">
+                              {item.customer_name}
+                              {item.room_summary && (
+                                <div className="text-[10px] font-normal text-slate-500">{item.room_summary}</div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="flex items-center gap-1.5 mb-0.5">
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                  {item.platform || 'OTA'}
+                                </span>
+                              </div>
+                              <div className="font-mono text-[11px] font-bold text-emerald-800">{item.transaction_no}</div>
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-slate-800">
+                              {formatIdr(item.total_amount)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold text-emerald-700">
+                              {formatIdr(item.paid_amount)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-rose-600">
+                              {formatIdr(item.remaining_amount)}
+                            </td>
+                            <td className="py-3 px-4 text-slate-600">{formatMediumDateId(item.due_date)}</td>
+                            <td className="py-3 px-4 text-center">
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                  item.status === 'PAID'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : item.status === 'PARTIAL'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-rose-100 text-rose-800'
+                                }`}
                               >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
-                        </td>
+                                {item.status === 'PAID'
+                                  ? 'Lunas / Cair'
+                                  : item.status === 'PARTIAL'
+                                  ? 'Cair Sebagian'
+                                  : 'Belum Cair'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              <div className="flex items-center justify-center gap-1.5">
+                                {item.status !== 'PAID' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSettleModalState({ mode: 'RECEIVABLE', item })}
+                                    title="Catat Pencairan Dana OTA"
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs transition cursor-pointer"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-200" />
+                                    <span>Pencairan</span>
+                                  </button>
+                                ) : (
+                                  <span className="text-[11px] font-semibold text-emerald-600 inline-flex items-center gap-1">
+                                    <Check className="w-3.5 h-3.5" /> Sudah Cair
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                          </>
+                        )}
                       </tr>
                     ))
                   )}
@@ -1085,10 +2099,12 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                       {formatIdr(filteredReceivables.reduce((s, i) => s + i.total_amount, 0))}
                     </td>
                     <td className="py-3 px-4 text-right text-emerald-700">
-                      Diterima: {formatIdr(filteredReceivables.reduce((s, i) => s + i.paid_amount, 0))}
+                      {piutangCategoryTab === 'GUEST' ? 'Diterima: ' : 'Telah Cair: '}
+                      {formatIdr(filteredReceivables.reduce((s, i) => s + i.paid_amount, 0))}
                     </td>
                     <td className="py-3 px-4 text-right text-rose-600">
-                      Belum diterima: {formatIdr(filteredReceivables.reduce((s, i) => s + i.remaining_amount, 0))}
+                      {piutangCategoryTab === 'GUEST' ? 'Belum diterima: ' : 'Belum Cair: '}
+                      {formatIdr(filteredReceivables.reduce((s, i) => s + i.remaining_amount, 0))}
                     </td>
                     <td colSpan={3} />
                   </tr>
@@ -1106,15 +2122,30 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div>
-              <h2 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
-                Aset
-                <span className="text-xs font-semibold text-slate-500">
-                  ({subledger?.fixed_assets.active_count || 0} aktif · Total nilai:{' '}
-                  <strong className="text-emerald-800">
-                    {formatIdr(subledger?.fixed_assets.active_total_value || 0)}
-                  </strong>
-                  )
-                </span>
+              <h2 className="text-lg font-extrabold text-slate-900 flex flex-wrap items-center gap-2">
+                <span>Aset</span>
+                {hasActiveAssetFilter ? (
+                  <span className="text-xs font-semibold text-slate-600">
+                    ({filteredAndSortedAssets.length} barang sesuai pencarian dari{' '}
+                    {subledger?.fixed_assets.active_count || 0} aset aktif · Total Harga Beli:{' '}
+                    <strong className="text-slate-800">
+                      {formatIdr(filteredAssetsTotalPurchasePrice)}
+                    </strong>{' '}
+                    · Total Nilai Aset:{' '}
+                    <strong className="text-emerald-800">
+                      {formatIdr(filteredAssetsTotalCurrentValue)}
+                    </strong>
+                    )
+                  </span>
+                ) : (
+                  <span className="text-xs font-semibold text-slate-500">
+                    ({subledger?.fixed_assets.active_count || 0} aktif · Total nilai:{' '}
+                    <strong className="text-emerald-800">
+                      {formatIdr(subledger?.fixed_assets.active_total_value || 0)}
+                    </strong>
+                    )
+                  </span>
+                )}
               </h2>
               <p className="text-xs text-slate-500">
                 Total nilai aset aktif otomatis mengisi akun <code className="font-bold">12000 - Aset Tetap</code> di Daftar Akun (COA) dan Laporan Neraca.
@@ -1168,78 +2199,172 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
             </div>
           )}
 
-          {/* Toolbar Filter, Sort & Search Aset */}
-          <div className="bg-white rounded-xl border border-slate-200 p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-            <div className="relative lg:col-span-1">
-              <IconSearch className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={assetSearch}
-                onChange={(e) => setAssetSearch(e.target.value)}
-                placeholder="Cari kode, nama, merek, no seri..."
-                className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-800"
-              />
+          {/* Toolbar Filter, Sort, Search & Baris Aset */}
+          <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center">
+              <div className="relative lg:col-span-3">
+                <IconSearch className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={assetSearch}
+                  onChange={(e) => {
+                    setAssetSearch(e.target.value);
+                    setAssetPage(1);
+                  }}
+                  placeholder="Cari kode, nama, merek, no seri..."
+                  className="w-full pl-9 pr-7 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-800"
+                />
+                {assetSearch && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAssetSearch('');
+                      setAssetPage(1);
+                    }}
+                    title="Bersihkan pencarian"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 font-bold text-xs cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+
+              <div className="lg:col-span-2">
+                <select
+                  value={assetCategoryFilter}
+                  onChange={(e) => {
+                    setAssetCategoryFilter(e.target.value);
+                    setAssetPage(1);
+                  }}
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-700 font-medium"
+                >
+                  <option value="ALL">Semua Kategori</option>
+                  {assetCategoryOptions.map((cat) => (
+                    <option key={cat} value={cat}>
+                      Kategori: {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="lg:col-span-2">
+                <select
+                  value={assetLocationFilter}
+                  onChange={(e) => {
+                    setAssetLocationFilter(e.target.value);
+                    setAssetPage(1);
+                  }}
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-700 font-medium"
+                >
+                  <option value="ALL">Semua Lokasi Penyimpanan</option>
+                  {assetLocationOptions.map((loc) => (
+                    <option key={loc} value={loc}>
+                      Lokasi: {loc}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="lg:col-span-2">
+                <select
+                  value={assetBrandFilter}
+                  onChange={(e) => {
+                    setAssetBrandFilter(e.target.value);
+                    setAssetPage(1);
+                  }}
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-700 font-medium"
+                >
+                  <option value="ALL">Semua Merek</option>
+                  {assetBrandOptions.map((br) => (
+                    <option key={br} value={br}>
+                      Merek: {br}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="lg:col-span-2">
+                <select
+                  value={assetSortBy}
+                  onChange={(e) => {
+                    setAssetSortBy(e.target.value as any);
+                    setAssetPage(1);
+                  }}
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-700 font-bold"
+                >
+                  <option value="NEWEST">Urutkan: Terbaru</option>
+                  <option value="CATEGORY">Urutkan: Kategori (A-Z)</option>
+                  <option value="LOCATION">Urutkan: Lokasi Penyimpanan (A-Z)</option>
+                  <option value="BRAND">Urutkan: Merek (A-Z)</option>
+                  <option value="NAME">Urutkan: Nama Barang (A-Z)</option>
+                  <option value="VALUE_DESC">Urutkan: Nilai Saat Ini Tertinggi</option>
+                </select>
+              </div>
+
+              <div className="lg:col-span-1 flex items-center justify-end gap-1.5">
+                <label className="text-[11px] text-slate-400 shrink-0">Baris</label>
+                <select
+                  value={assetPageSize}
+                  onChange={(e) => {
+                    setAssetPageSize(e.target.value as '30' | '50' | '100' | 'semua');
+                    setAssetPage(1);
+                  }}
+                  className="w-full sm:w-auto text-xs bg-white border border-slate-200 rounded-lg px-2 py-2 text-slate-700 font-medium focus:outline-hidden focus:ring-1 focus:ring-emerald-400 cursor-pointer"
+                >
+                  <option value="30">30</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                  <option value="semua">Semua</option>
+                </select>
+              </div>
             </div>
 
-            <div>
-              <select
-                value={assetCategoryFilter}
-                onChange={(e) => setAssetCategoryFilter(e.target.value)}
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-700 font-medium"
-              >
-                <option value="ALL">Semua Kategori</option>
-                {assetCategoryOptions.map((cat) => (
-                  <option key={cat} value={cat}>
-                    Kategori: {cat}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <select
-                value={assetLocationFilter}
-                onChange={(e) => setAssetLocationFilter(e.target.value)}
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-700 font-medium"
-              >
-                <option value="ALL">Semua Lokasi Penyimpanan</option>
-                {assetLocationOptions.map((loc) => (
-                  <option key={loc} value={loc}>
-                    Lokasi: {loc}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <select
-                value={assetBrandFilter}
-                onChange={(e) => setAssetBrandFilter(e.target.value)}
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-700 font-medium"
-              >
-                <option value="ALL">Semua Merek</option>
-                {assetBrandOptions.map((br) => (
-                  <option key={br} value={br}>
-                    Merek: {br}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <select
-                value={assetSortBy}
-                onChange={(e) => setAssetSortBy(e.target.value as any)}
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white text-slate-700 font-bold"
-              >
-                <option value="NEWEST">Urutkan: Terbaru</option>
-                <option value="CATEGORY">Urutkan: Kategori (A-Z)</option>
-                <option value="LOCATION">Urutkan: Lokasi Penyimpanan (A-Z)</option>
-                <option value="BRAND">Urutkan: Merek (A-Z)</option>
-                <option value="NAME">Urutkan: Nama Barang (A-Z)</option>
-                <option value="VALUE_DESC">Urutkan: Nilai Saat Ini Tertinggi</option>
-              </select>
-            </div>
+            {hasActiveAssetFilter && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50/80 border border-emerald-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-3 text-slate-700">
+                  <span>
+                    Hasil Pencarian
+                    {assetSearch.trim() ? (
+                      <>
+                        {' '}
+                        untuk <strong className="text-emerald-950">&ldquo;{assetSearch.trim()}&rdquo;</strong>
+                      </>
+                    ) : (
+                      ' Filter'
+                    )}
+                    :
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#123524] text-[#E6C786] font-extrabold">
+                    {filteredAndSortedAssets.length} Barang Ditemukan
+                  </span>
+                  <span>
+                    Total Harga Beli:{' '}
+                    <strong className="text-slate-900">
+                      {formatIdr(filteredAssetsTotalPurchasePrice)}
+                    </strong>
+                  </span>
+                  <span>
+                    Total Nilai Aset Saat Ini:{' '}
+                    <strong className="text-emerald-800">
+                      {formatIdr(filteredAssetsTotalCurrentValue)}
+                    </strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAssetSearch('');
+                    setAssetCategoryFilter('ALL');
+                    setAssetLocationFilter('ALL');
+                    setAssetBrandFilter('ALL');
+                    setAssetPage(1);
+                  }}
+                  className="text-xs font-bold text-rose-700 hover:text-rose-900 underline cursor-pointer"
+                >
+                  Reset Pencarian &amp; Filter
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
@@ -1256,110 +2381,158 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                 Tidak ada aset yang cocok dengan filter atau pencarian saat ini.
               </div>
             ) : (
-              <div className="overflow-auto max-h-[calc(100vh-270px)]">
-                <table className="w-full text-xs">
-                  <thead className="sticky top-0 z-20">
-                    <tr className="bg-[#123524] text-white text-left">
-                      <th className="py-3 px-3.5 font-semibold bg-[#123524]">Kode Aset</th>
-                      <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Foto/Gambar</th>
-                      <th className="py-3 px-3.5 font-semibold bg-[#123524]">Nama Barang</th>
-                      <th className="py-3 px-3.5 font-semibold bg-[#123524]">Merek</th>
-                      <th className="py-3 px-3.5 font-semibold bg-[#123524]">No. Seri</th>
-                      <th className="py-3 px-3.5 font-semibold bg-[#123524]">Lokasi Penyimpanan</th>
-                      <th className="py-3 px-3.5 font-semibold text-right bg-[#123524]">Harga Beli</th>
-                      <th className="py-3 px-3.5 font-semibold text-right bg-[#123524]">Nilai Saat Ini</th>
-                      <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Depresiasi</th>
-                      <th className="py-3 px-3.5 font-semibold bg-[#123524]">Catatan</th>
-                      <th className="py-3 px-3.5 font-semibold text-center bg-[#123524]">Aksi</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {filteredAndSortedAssets.map((asset) => (
-                      <tr key={asset.id} className="hover:bg-emerald-50/30 transition">
-                        <td className="py-3 px-3.5 font-mono text-[11px] font-bold text-[#123524]">
-                          <div>{asset.asset_code || `AST-${String(asset.id).padStart(4, '0')}`}</div>
-                          <div className="font-sans text-[10px] font-normal text-slate-400">
-                            {formatMediumDateId(asset.purchase_date)}
-                          </div>
-                          <div className="mt-1">
-                            <span className="inline-block px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-sans font-semibold text-[10px]">
-                              {asset.category}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3 text-center">
-                          <button
-                            type="button"
-                            onClick={() => setQuickPhotoAsset(asset)}
-                            title={
-                              asset.photo_data_url
-                                ? 'Klik untuk lihat / ganti foto aset'
-                                : 'Klik untuk upload foto atau buka kamera'
-                            }
-                            className="w-11 h-11 rounded-xl border border-dashed border-slate-300 hover:border-emerald-700 bg-slate-50/70 inline-flex items-center justify-center overflow-hidden transition cursor-pointer group mx-auto"
-                          >
-                            {asset.photo_data_url ? (
-                              <img
-                                src={asset.photo_data_url}
-                                alt={asset.asset_name}
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <ImageIcon className="w-5 h-5 text-slate-400 group-hover:text-emerald-800 transition" />
-                            )}
-                          </button>
-                        </td>
-                        <td className="py-3 px-3.5 font-bold text-slate-900">{asset.asset_name}</td>
-                        <td className="py-3 px-3.5 font-medium text-slate-700">
-                          {asset.brand || '-'}
-                        </td>
-                        <td className="py-3 px-3.5 font-mono text-[11px] text-slate-700">
-                          {asset.serial_number || '-'}
-                        </td>
-                        <td className="py-3 px-3.5 font-medium text-slate-700">
-                          {asset.storage_location || '-'}
-                        </td>
-                        <td className="py-3 px-3.5 text-right font-semibold text-slate-700">
-                          {formatIdr(asset.purchase_price)}
-                        </td>
-                        <td className="py-3 px-3.5 text-right font-extrabold text-emerald-800">
-                          {formatIdr(asset.current_value)}
-                        </td>
-                        <td className="py-3 px-3 text-center text-slate-600">
-                          {asset.depreciation_rate}% / thn
-                        </td>
-                        <td className="py-3 px-3.5 text-slate-500">{asset.notes || '-'}</td>
-                        <td className="py-3 px-3.5 text-center">
-                          <div className="flex items-center justify-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setEditingAssetItem(asset)}
-                              title="Edit Aset"
-                              className="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 inline-flex items-center justify-center transition cursor-pointer"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setConfirmDeleteState({
-                                  title: 'Hapus Aset Tetap',
-                                  description: `Apakah Anda yakin ingin menghapus aset tetap "${asset.asset_name}" (${asset.category})?`,
-                                  endpoint: `/api/reports/accounting/assets/${asset.id}`,
-                                })
-                              }
-                              title="Hapus Aset"
-                              className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
+              <>
+                <div className="overflow-auto max-h-[calc(100vh-270px)]">
+                  <table className="w-full text-xs">
+                    <thead className="sticky top-0 z-20">
+                      <tr className="bg-[#123524] text-white text-left">
+                        <th className="py-3 px-3.5 font-semibold bg-[#123524]">Kode Aset</th>
+                        <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Foto/Gambar</th>
+                        <th className="py-3 px-3.5 font-semibold bg-[#123524]">Nama Barang</th>
+                        <th className="py-3 px-3.5 font-semibold bg-[#123524]">Merek</th>
+                        <th className="py-3 px-3.5 font-semibold bg-[#123524]">No. Seri</th>
+                        <th className="py-3 px-3.5 font-semibold bg-[#123524]">Lokasi Penyimpanan</th>
+                        <th className="py-3 px-3.5 font-semibold text-right bg-[#123524]">Harga Beli</th>
+                        <th className="py-3 px-3.5 font-semibold text-right bg-[#123524]">Nilai Saat Ini</th>
+                        <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Depresiasi</th>
+                        <th className="py-3 px-3.5 font-semibold bg-[#123524]">Catatan</th>
+                        <th className="py-3 px-3.5 font-semibold text-center bg-[#123524]">Aksi</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {paginatedAssets.map((asset) => (
+                        <tr key={asset.id} className="hover:bg-emerald-50/30 transition">
+                          <td className="py-3 px-3.5 font-mono text-[11px] font-bold text-[#123524]">
+                            <div>{asset.asset_code || `AST-${String(asset.id).padStart(4, '0')}`}</div>
+                            <div className="font-sans text-[10px] font-normal text-slate-400">
+                              {formatMediumDateId(asset.purchase_date)}
+                            </div>
+                            <div className="mt-1">
+                              <span className="inline-block px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-sans font-semibold text-[10px]">
+                                {asset.category}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-center">
+                            <button
+                              type="button"
+                              onClick={() => setQuickPhotoAsset(asset)}
+                              title={
+                                asset.photo_data_url
+                                  ? 'Klik untuk lihat / ganti foto aset'
+                                  : 'Klik untuk upload foto atau buka kamera'
+                              }
+                              className="w-11 h-11 rounded-xl border border-dashed border-slate-300 hover:border-emerald-700 bg-slate-50/70 inline-flex items-center justify-center overflow-hidden transition cursor-pointer group mx-auto"
+                            >
+                              {asset.photo_data_url ? (
+                                <img
+                                  src={asset.photo_data_url}
+                                  alt={asset.asset_name}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <ImageIcon className="w-5 h-5 text-slate-400 group-hover:text-emerald-800 transition" />
+                              )}
+                            </button>
+                          </td>
+                          <td className="py-3 px-3.5 font-bold text-slate-900">{asset.asset_name}</td>
+                          <td className="py-3 px-3.5 font-medium text-slate-700">
+                            {asset.brand || '-'}
+                          </td>
+                          <td className="py-3 px-3.5 font-mono text-[11px] text-slate-700">
+                            {asset.serial_number || '-'}
+                          </td>
+                          <td className="py-3 px-3.5 font-medium text-slate-700">
+                            {asset.storage_location || '-'}
+                          </td>
+                          <td className="py-3 px-3.5 text-right font-semibold text-slate-700">
+                            {formatIdr(asset.purchase_price)}
+                          </td>
+                          <td className="py-3 px-3.5 text-right font-extrabold text-emerald-800">
+                            {formatIdr(asset.current_value)}
+                          </td>
+                          <td className="py-3 px-3 text-center text-slate-600">
+                            {asset.depreciation_rate}% / thn
+                          </td>
+                          <td className="py-3 px-3.5 text-slate-500">{asset.notes || '-'}</td>
+                          <td className="py-3 px-3.5 text-center">
+                            <div className="flex items-center justify-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingAssetItem(asset)}
+                                title="Edit Aset"
+                                className="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 inline-flex items-center justify-center transition cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConfirmDeleteState({
+                                    title: 'Hapus Aset Tetap',
+                                    description: `Apakah Anda yakin ingin menghapus aset tetap "${asset.asset_name}" (${asset.category})?`,
+                                    endpoint: `/api/reports/accounting/assets/${asset.id}`,
+                                  })
+                                }
+                                title="Hapus Aset"
+                                className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot className="sticky bottom-0 z-10 bg-[#f3f6f4] shadow-[0_-1px_0_0_#e2e8f0]">
+                      <tr className="font-extrabold text-slate-900 border-t border-slate-200">
+                        <td colSpan={6} className="py-3 px-3.5 whitespace-nowrap bg-[#f3f6f4]">
+                          Total {hasActiveAssetFilter ? 'Sesuai Pencarian' : 'Keseluruhan'} ({filteredAndSortedAssets.length} barang)
+                        </td>
+                        <td className="py-3 px-3.5 text-right text-slate-800 whitespace-nowrap bg-[#f3f6f4]">
+                          {formatIdr(filteredAssetsTotalPurchasePrice)}
+                        </td>
+                        <td className="py-3 px-3.5 text-right text-emerald-800 whitespace-nowrap bg-[#f3f6f4]">
+                          {formatIdr(filteredAssetsTotalCurrentValue)}
+                        </td>
+                        <td colSpan={3} className="bg-[#f3f6f4]" />
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+                {filteredAndSortedAssets.length > 0 && (
+                  <div className="px-4 py-2.5 bg-slate-50/70 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                    <span>
+                      {assetStartIdx + 1}&ndash;
+                      {Math.min(assetStartIdx + paginatedAssets.length, filteredAndSortedAssets.length)} dari{' '}
+                      {filteredAndSortedAssets.length} aset
+                    </span>
+                    {assetPageSize !== 'semua' && assetTotalPages > 1 && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={assetSafePage <= 1}
+                          onClick={() => setAssetPage((p) => Math.max(1, p - 1))}
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                        >
+                          Sebelumnya
+                        </button>
+                        <span className="px-2 font-semibold text-slate-700">
+                          Hal {assetSafePage} / {assetTotalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={assetSafePage >= assetTotalPages}
+                          onClick={() => setAssetPage((p) => Math.min(assetTotalPages, p + 1))}
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                        >
+                          Berikutnya
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -1883,7 +3056,10 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
           mode="PAYABLE"
           propertyId={propertyId}
           onClose={() => setShowAddPayableModal(false)}
-          onSaved={onRetry}
+          onSaved={() => {
+            clearPaymentVoucherCache();
+            onRetry();
+          }}
         />
       )}
       {showAddReceivableModal && (
@@ -1910,6 +3086,134 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
           busy={deleteBusy}
           onCancel={() => setConfirmDeleteState(null)}
           onConfirm={executeConfirmDelete}
+        />
+      )}
+
+      {/* Popover Rekening & Info Supplier */}
+      {activeBankPopoverPayable && (
+        <div
+          id="payable-bank-popover"
+          style={{
+            position: 'absolute',
+            top: `${bankPopoverPos.top}px`,
+            left: `${bankPopoverPos.left}px`,
+            zIndex: 60,
+          }}
+          className="bg-white rounded-xl shadow-xl border border-slate-200 p-3.5 w-72 text-xs text-slate-800 animate-in fade-in zoom-in-95 duration-100"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-100">
+            <div className="font-bold text-slate-900 truncate">
+              {activeBankPopoverPayable.supplier_name}
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveBankPopoverPayable(null)}
+              className="text-slate-400 hover:text-slate-600 p-0.5 rounded cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div className="space-y-2.5">
+            <div>
+              <span className="text-[10px] uppercase tracking-wider font-semibold text-slate-400 block">Rekening Bank</span>
+              {activeBankPopoverPayable.bank_account || activeBankPopoverPayable.bank_name || activeBankPopoverPayable.bank_holder ? (
+                <div className="mt-0.5 space-y-1">
+                  <div className="font-medium text-slate-800">
+                    {activeBankPopoverPayable.bank_name || 'Bank'}
+                    {activeBankPopoverPayable.bank_holder ? ` a.n ${activeBankPopoverPayable.bank_holder}` : ''}
+                  </div>
+                  {activeBankPopoverPayable.bank_account && (
+                    <div className="flex items-center justify-between gap-1.5 bg-slate-50 p-1.5 rounded-lg border border-slate-200">
+                      <span className="font-mono font-bold text-slate-900 text-xs">
+                        {activeBankPopoverPayable.bank_account}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText('bank', activeBankPopoverPayable.bank_account!)}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold transition flex items-center gap-1 cursor-pointer ${
+                          bankCopiedField === 'bank'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
+                        }`}
+                      >
+                        {bankCopiedField === 'bank' ? (
+                          <>
+                            <Check className="w-3 h-3" />
+                            <span>Tersalin</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Salin</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <span className="text-slate-400 italic text-[11px]">Belum diatur</span>
+              )}
+            </div>
+
+            <div>
+              <span className="text-[10px] uppercase tracking-wider font-semibold text-slate-400 block">Email Supplier</span>
+              {activeBankPopoverPayable.supplier_email ? (
+                <div className="flex items-center justify-between gap-1.5 mt-1 bg-slate-50 p-1.5 rounded-lg border border-slate-200">
+                  <span className="font-medium text-slate-800 text-xs truncate max-w-[170px]" title={activeBankPopoverPayable.supplier_email}>
+                    {activeBankPopoverPayable.supplier_email}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText('email', activeBankPopoverPayable.supplier_email!)}
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold transition flex items-center gap-1 cursor-pointer ${
+                      bankCopiedField === 'email'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
+                    }`}
+                  >
+                    {bankCopiedField === 'email' ? (
+                      <>
+                        <Check className="w-3 h-3" />
+                        <span>Tersalin</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>Salin</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <span className="text-slate-400 italic text-[11px]">Belum diatur</span>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Ringkasan Item Transaksi */}
+      {selectedSummaryPayable && (
+        <PurchaseItemsSummaryModal
+          payableId={selectedSummaryPayable.id}
+          transactionNo={selectedSummaryPayable.transaction_no}
+          supplierName={selectedSummaryPayable.supplier_name}
+          onClose={() => setSelectedSummaryPayable(null)}
+        />
+      )}
+
+      {/* Modal Preview Bukti Bayar */}
+      {selectedProofModal && (
+        <PaymentProofModal
+          filePath={selectedProofModal.filePath}
+          title={selectedProofModal.title}
+          uploadId={selectedProofModal.uploadId}
+          propertyId={propertyId}
+          onUploaded={() => onRetry?.()}
+          onClose={() => setSelectedProofModal(null)}
         />
       )}
     </div>
