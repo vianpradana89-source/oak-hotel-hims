@@ -3355,8 +3355,39 @@ export function createReportsRouter(pool: Pool): Router {
       const rawId = String(req.params.id || '');
       const propertyId = parsePositiveInt(req.body.property_id) || 1;
       const payAmount = req.body.amount !== undefined ? Math.round(Number(req.body.amount)) : null;
-      const paymentMethod = String(req.body.payment_method || 'CASH').trim().toUpperCase();
+      const paymentMethod = String(req.body.payment_method || 'TRANSFER').trim().toUpperCase();
       await ensureAccountingSchema(pool, propertyId);
+
+      let uploadedStoragePath: string | null = null;
+      let uploadedFileData: Buffer | null = null;
+      if (req.file) {
+        uploadedStoragePath = `/uploads/transactions/${req.file.filename}`;
+        try {
+          if (req.file.path && fs.existsSync(req.file.path)) {
+            uploadedFileData = fs.readFileSync(req.file.path);
+          }
+        } catch {
+          // ignore read error
+        }
+        await pool.query(
+          `INSERT INTO accounting_receivable_proofs (
+             property_id, receivable_id, proof_url, proof_filename, proof_mime_type, proof_data, uploaded_by, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, 'Akuntansi', NOW())
+           ON CONFLICT (property_id, receivable_id)
+           DO UPDATE SET
+             proof_url = EXCLUDED.proof_url,
+             proof_filename = EXCLUDED.proof_filename,
+             proof_mime_type = EXCLUDED.proof_mime_type,
+             proof_data = EXCLUDED.proof_data,
+             updated_at = NOW()`,
+          [propertyId, rawId, uploadedStoragePath, req.file.originalname, req.file.mimetype, uploadedFileData]
+        ).catch(() => {});
+      }
+
+      const returnProofUrl = req.file
+        ? `/api/reports/accounting/receivables/${encodeURIComponent(rawId)}/proof?property_id=${propertyId}&t=${Date.now()}`
+        : null;
+
       if (rawId.startsWith('MANUAL-AR-')) {
         const id = parsePositiveInt(rawId.replace('MANUAL-AR-', ''));
         if (!id) return res.status(400).json({ status: 'ERROR', message: 'ID piutang tidak valid' });
@@ -3367,11 +3398,28 @@ export function createReportsRouter(pool: Pool): Router {
         const currentPaid = Number(row.paid_amount || 0);
         const newPaid = payAmount !== null && payAmount > 0 ? Math.min(total, currentPaid + payAmount) : total;
         const newStatus = newPaid >= total ? 'PAID' : newPaid > 0 ? 'PARTIAL' : 'UNPAID';
-        await pool.query(
-          `UPDATE accounting_manual_receivables SET paid_amount = $2, status = $3, updated_at = NOW() WHERE id = $1`,
-          [id, newPaid, newStatus]
-        );
-        return res.json({ status: 'SUCCESS' });
+        if (req.file && uploadedStoragePath) {
+          await pool.query(
+            `UPDATE accounting_manual_receivables
+             SET paid_amount = $2, status = $3, proof_url = $4, proof_filename = $5, proof_mime_type = $6, proof_data = $7, updated_at = NOW()
+             WHERE id = $1`,
+            [id, newPaid, newStatus, uploadedStoragePath, req.file.originalname, req.file.mimetype, uploadedFileData]
+          );
+        } else {
+          await pool.query(
+            `UPDATE accounting_manual_receivables SET paid_amount = $2, status = $3, updated_at = NOW() WHERE id = $1`,
+            [id, newPaid, newStatus]
+          );
+        }
+        return res.json({
+          status: 'SUCCESS',
+          data: {
+            paid_amount: newPaid,
+            remaining_amount: Math.max(0, total - newPaid),
+            payment_status: newStatus,
+            proof_url: returnProofUrl,
+          },
+        });
       } else if (rawId.startsWith('HIMS-AR-')) {
         const bid = rawId.replace('HIMS-AR-', '').trim();
         if (!bid) return res.status(400).json({ status: 'ERROR', message: 'Kode BID piutang tidak valid' });
@@ -3399,6 +3447,7 @@ export function createReportsRouter(pool: Pool): Router {
         let budgetLeft = payAmount !== null && payAmount > 0 ? payAmount : Number.MAX_SAFE_INTEGER;
         let settledAny = false;
         let lastError = '';
+        let proofSavedToTx = false;
         const seenReservations = new Set<number>();
 
         for (const tx of txRes.rows) {
@@ -3447,6 +3496,20 @@ export function createReportsRouter(pool: Pool): Router {
               actor_name: 'Akuntansi',
             });
 
+            if (req.file && uploadedStoragePath && !proofSavedToTx) {
+              await addTransactionAttachment(pool, propId, Number(tx.id), {
+                fileName: req.file.filename,
+                originalName: req.file.originalname,
+                mimeType: req.file.mimetype,
+                fileSize: req.file.size,
+                storagePath: uploadedStoragePath,
+                uploadedBy: 'Akuntansi',
+                attachmentPurpose: 'PAYMENT_PROOF',
+                fileData: uploadedFileData,
+              }).catch(() => {});
+              proofSavedToTx = true;
+            }
+
             if (resId > 0) {
               const afterCollectible = await calculateHotelCollectibleBalance(
                 pool,
@@ -3492,7 +3555,12 @@ export function createReportsRouter(pool: Pool): Router {
             message: lastError || `Tagihan reservasi ${bid} sudah lunas atau tidak memiliki sisa tagihan yang dapat dibayar.`,
           });
         }
-        return res.json({ status: 'SUCCESS' });
+        return res.json({
+          status: 'SUCCESS',
+          data: {
+            proof_url: returnProofUrl,
+          },
+        });
       } else if (rawId.startsWith('OTA-AR-')) {
         const bid = rawId.replace('OTA-AR-', '').trim();
         if (!bid) return res.status(400).json({ status: 'ERROR', message: 'Kode BID reservasi OTA tidak valid' });
@@ -3516,6 +3584,7 @@ export function createReportsRouter(pool: Pool): Router {
 
         let budgetLeft = payAmount !== null && payAmount > 0 ? payAmount : Number.MAX_SAFE_INTEGER;
         let settledAny = false;
+        let proofSavedToTx = false;
 
         for (const rRow of resList.rows) {
           if (budgetLeft <= 0) break;
@@ -3577,32 +3646,18 @@ export function createReportsRouter(pool: Pool): Router {
 
           // 4. Save proof attachment if file uploaded
           const targetTxId = txUpd.rows[0]?.id ?? null;
-          if (req.file && pmtInsert.rows[0]?.id && targetTxId) {
-            const storagePath = `/uploads/transactions/${req.file.filename}`;
-            let fileData: Buffer | null = null;
-            try {
-              if (req.file.path && fs.existsSync(req.file.path)) {
-                fileData = fs.readFileSync(req.file.path);
-              }
-            } catch {
-              // non-fatal read cache error
-            }
-            await pool.query(
-              `INSERT INTO transaction_attachments (
-                 property_id, transaction_id, original_name, file_name, file_size,
-                 mime_type, storage_path, file_data, uploaded_by, attachment_purpose, uploaded_at
-               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Akuntansi', 'PAYMENT_PROOF', NOW())`,
-              [
-                propertyId,
-                targetTxId,
-                req.file.originalname,
-                req.file.filename,
-                req.file.size,
-                req.file.mimetype,
-                storagePath,
-                fileData,
-              ]
-            ).catch(() => {});
+          if (req.file && uploadedStoragePath && pmtInsert.rows[0]?.id && targetTxId && !proofSavedToTx) {
+            await addTransactionAttachment(pool, propertyId, Number(targetTxId), {
+              fileName: req.file.filename,
+              originalName: req.file.originalname,
+              mimeType: req.file.mimetype,
+              fileSize: req.file.size,
+              storagePath: uploadedStoragePath,
+              uploadedBy: 'Akuntansi',
+              attachmentPurpose: 'PAYMENT_PROOF',
+              fileData: uploadedFileData,
+            }).catch(() => {});
+            proofSavedToTx = true;
           }
 
           budgetLeft -= alloc;
@@ -3623,7 +3678,12 @@ export function createReportsRouter(pool: Pool): Router {
           [propertyId, `Pencairan dana piutang OTA untuk BID ${bid} sebesar Rp ${(payAmount || 0).toLocaleString('id-ID')}`]
         ).catch(() => {});
 
-        return res.json({ status: 'SUCCESS' });
+        return res.json({
+          status: 'SUCCESS',
+          data: {
+            proof_url: returnProofUrl,
+          },
+        });
       }
       return res.status(400).json({
         status: 'ERROR',
@@ -3634,19 +3694,420 @@ export function createReportsRouter(pool: Pool): Router {
     }
   });
 
+  router.post('/accounting/receivables/:id/proof', uploadPayableProof.single('file'), async (req: Request, res: Response) => {
+    try {
+      const rawId = String(req.params.id || '').trim();
+      const propertyId = parsePositiveInt(req.body.property_id) || parsePositiveInt(req.query.property_id) || 1;
+      await ensureAccountingSchema(pool, propertyId);
+
+      if (!req.file) {
+        return res.status(400).json({ status: 'ERROR', message: 'Silakan pilih file bukti bayar terlebih dahulu.' });
+      }
+
+      const storagePath = `/uploads/transactions/${req.file.filename}`;
+      let fileData: Buffer | null = null;
+      try {
+        if (req.file.path && fs.existsSync(req.file.path)) {
+          fileData = fs.readFileSync(req.file.path);
+        }
+      } catch {
+        // ignore
+      }
+
+      await pool.query(
+        `INSERT INTO accounting_receivable_proofs (
+           property_id, receivable_id, proof_url, proof_filename, proof_mime_type, proof_data, uploaded_by, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'Akuntansi', NOW())
+         ON CONFLICT (property_id, receivable_id)
+         DO UPDATE SET
+           proof_url = EXCLUDED.proof_url,
+           proof_filename = EXCLUDED.proof_filename,
+           proof_mime_type = EXCLUDED.proof_mime_type,
+           proof_data = EXCLUDED.proof_data,
+           updated_at = NOW()`,
+        [propertyId, rawId, storagePath, req.file.originalname, req.file.mimetype, fileData]
+      );
+
+      if (rawId.startsWith('MANUAL-AR-')) {
+        const id = parsePositiveInt(rawId.replace('MANUAL-AR-', ''));
+        if (id) {
+          await pool.query(
+            `UPDATE accounting_manual_receivables
+             SET proof_url = $2, proof_filename = $3, proof_mime_type = $4, proof_data = $5, updated_at = NOW()
+             WHERE id = $1`,
+            [id, storagePath, req.file.originalname, req.file.mimetype, fileData]
+          ).catch(() => {});
+        }
+      } else if (rawId.startsWith('HIMS-AR-') || rawId.startsWith('OTA-AR-')) {
+        const bid = rawId.replace(/^(HIMS-AR-|OTA-AR-)/, '').trim();
+        if (bid) {
+          const txRes = await pool.query(
+            `SELECT t.id, t.property_id
+             FROM transactions t
+             LEFT JOIN reservations r ON r.id = t.reservation_id
+             LEFT JOIN bookings b ON b.id = COALESCE(t.booking_id, r.booking_id)
+             WHERE t.property_id = $1
+               AND t.deleted_at IS NULL
+               AND (b.bid = $2 OR r.booking_number = $2 OR t.transaction_no = $2)
+             ORDER BY t.id DESC
+             LIMIT 1`,
+            [propertyId, bid]
+          );
+          if (txRes.rowCount) {
+            const txId = Number(txRes.rows[0].id);
+            const propId = Number(txRes.rows[0].property_id || propertyId);
+            await addTransactionAttachment(pool, propId, txId, {
+              fileName: req.file.filename,
+              originalName: req.file.originalname,
+              mimeType: req.file.mimetype,
+              fileSize: req.file.size,
+              storagePath,
+              uploadedBy: 'Akuntansi',
+              attachmentPurpose: 'PAYMENT_PROOF',
+              fileData,
+            }).catch(() => {});
+          }
+        }
+      }
+
+      return res.json({
+        status: 'SUCCESS',
+        data: {
+          file_path: `/api/reports/accounting/receivables/${encodeURIComponent(rawId)}/proof?property_id=${propertyId}&t=${Date.now()}`,
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal mengunggah bukti bayar piutang' });
+    }
+  });
+
+  router.get('/accounting/receivables/:id/proof', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ status: 'ERROR', message: 'Akses ditolak. Silakan login terlebih dahulu.' });
+      }
+      try {
+        verifyToken(authHeader.split(' ')[1]);
+      } catch {
+        return res.status(401).json({ status: 'ERROR', message: 'Sesi login telah kedaluwarsa.' });
+      }
+
+      const rawId = String(req.params.id || '').trim();
+      const propertyId = parsePositiveInt(req.query.property_id) || 1;
+      await ensureAccountingSchema(pool, propertyId);
+
+      const sendProofData = (proofUrl: string | null, proofFilename: string | null, proofMimeType: string | null, proofData: Buffer | null) => {
+        const mimeType = proofMimeType || 'application/octet-stream';
+        const downloadName = proofFilename || `proof-${rawId}`;
+
+        if (proofUrl) {
+          const basename = path.basename(proofUrl);
+          const diskPath = path.join(TRANSACTION_ATTACHMENT_UPLOAD_DIR, basename);
+          if (fs.existsSync(diskPath)) {
+            res.setHeader('Content-Type', mimeType);
+            res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadName)}"`);
+            res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+            res.sendFile(diskPath);
+            return true;
+          }
+        }
+
+        if (proofData && Buffer.isBuffer(proofData)) {
+          if (proofUrl) {
+            try {
+              fs.mkdirSync(TRANSACTION_ATTACHMENT_UPLOAD_DIR, { recursive: true });
+              const basename = path.basename(proofUrl);
+              const diskPath = path.join(TRANSACTION_ATTACHMENT_UPLOAD_DIR, basename);
+              fs.writeFileSync(diskPath, proofData);
+            } catch {
+              // non-fatal
+            }
+          }
+          res.setHeader('Content-Type', mimeType);
+          res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadName)}"`);
+          res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+          res.setHeader('Pragma', 'no-cache');
+          res.setHeader('Expires', '0');
+          res.send(proofData);
+          return true;
+        }
+        return false;
+      };
+
+      const directRes = await pool.query(
+        `SELECT proof_url, proof_filename, proof_mime_type, proof_data
+         FROM accounting_receivable_proofs
+         WHERE property_id = $1 AND receivable_id = $2
+         LIMIT 1`,
+        [propertyId, rawId]
+      );
+      if (directRes.rowCount) {
+        const r = directRes.rows[0];
+        if (sendProofData(r.proof_url, r.proof_filename, r.proof_mime_type, r.proof_data)) return;
+      }
+
+      if (rawId.startsWith('MANUAL-AR-')) {
+        const id = parsePositiveInt(rawId.replace('MANUAL-AR-', ''));
+        if (id) {
+          const manRes = await pool.query(
+            `SELECT proof_url, proof_filename, proof_mime_type, proof_data
+             FROM accounting_manual_receivables
+             WHERE id = $1`,
+            [id]
+          );
+          if (manRes.rowCount) {
+            const r = manRes.rows[0];
+            if (sendProofData(r.proof_url, r.proof_filename, r.proof_mime_type, r.proof_data)) return;
+          }
+        }
+      } else if (rawId.startsWith('HIMS-AR-') || rawId.startsWith('OTA-AR-')) {
+        const bid = rawId.replace(/^(HIMS-AR-|OTA-AR-)/, '').trim();
+        if (bid) {
+          const attRes = await pool.query(
+            `SELECT ta.storage_path AS proof_url, ta.original_name AS proof_filename, ta.mime_type AS proof_mime_type, ta.file_data AS proof_data
+             FROM transaction_attachments ta
+             JOIN transactions t ON t.id = ta.transaction_id
+             LEFT JOIN reservations r ON r.id = t.reservation_id
+             LEFT JOIN bookings b ON b.id = COALESCE(t.booking_id, r.booking_id)
+             WHERE ta.property_id = $1
+               AND t.deleted_at IS NULL
+               AND (b.bid = $2 OR r.booking_number = $2 OR t.transaction_no = $2)
+               AND (ta.attachment_purpose = 'PAYMENT_PROOF' OR COALESCE(ta.uploaded_by, '') = 'Akuntansi')
+             ORDER BY ta.id DESC
+             LIMIT 1`,
+            [propertyId, bid]
+          );
+          if (attRes.rowCount) {
+            const r = attRes.rows[0];
+            if (sendProofData(r.proof_url, r.proof_filename, r.proof_mime_type, r.proof_data)) return;
+          }
+        }
+      }
+
+      return res.status(404).json({ status: 'ERROR', message: 'File bukti bayar tidak ditemukan. Silakan unggah bukti bayar terlebih dahulu.' });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal memuat bukti bayar piutang' });
+    }
+  });
+
   router.delete('/accounting/receivables/:id', async (req: Request, res: Response) => {
     try {
-      const rawId = String(req.params.id || '');
-      await ensureAccountingSchema(pool, 1);
+      const rawId = String(req.params.id || '').trim();
+      const propertyId = parsePositiveInt(req.query.property_id) || parsePositiveInt(req.body?.property_id) || 1;
+      await ensureAccountingSchema(pool, propertyId);
+
+      await pool.query(
+        `DELETE FROM accounting_receivable_proofs WHERE property_id = $1 AND receivable_id = $2`,
+        [propertyId, rawId]
+      ).catch(() => {});
+
       if (rawId.startsWith('MANUAL-AR-')) {
         const id = parsePositiveInt(rawId.replace('MANUAL-AR-', ''));
         if (!id) return res.status(400).json({ status: 'ERROR', message: 'ID tidak valid' });
         await pool.query(`DELETE FROM accounting_manual_receivables WHERE id = $1`, [id]);
         return res.json({ status: 'SUCCESS' });
       }
+
+      if (rawId.startsWith('HIMS-AR-') || rawId.startsWith('OTA-AR-')) {
+        const bid = rawId.replace(/^(HIMS-AR-|OTA-AR-)/, '').trim();
+        if (!bid) return res.status(400).json({ status: 'ERROR', message: 'Kode BID tidak valid' });
+
+        await pool.query(
+          `DELETE FROM accounting_receivable_proofs WHERE property_id = $1 AND receivable_id IN ($2, $3)`,
+          [propertyId, `HIMS-AR-${bid}`, `OTA-AR-${bid}`]
+        ).catch(() => {});
+
+        // 1. Delete via hardDeleteTransaction if any transaction row exists for this BID
+        const txList = await pool.query(
+          `SELECT DISTINCT t.id
+           FROM transactions t
+           LEFT JOIN reservations r ON r.id = t.reservation_id
+           LEFT JOIN bookings b ON b.id = COALESCE(t.booking_id, r.booking_id)
+           WHERE t.property_id = $1
+             AND (b.bid = $2 OR r.booking_number = $2 OR t.transaction_no = $2 OR t.source_reference = $2)`,
+          [propertyId, bid]
+        );
+        for (const txRow of txList.rows) {
+          await hardDeleteTransaction(pool, propertyId, Number(txRow.id), {
+            actorName: 'Akuntansi',
+          }).catch(() => {});
+        }
+
+        // 2. Also clean up any remaining reservations / bookings for this BID that had no transactions row
+        const remRes = await pool.query(
+          `SELECT r.id AS reservation_id, r.booking_id, r.room_id, r.booked_room_type_id_snapshot,
+                  rm.room_type_id AS current_room_type_id,
+                  to_char(r.check_in::date, 'YYYY-MM-DD') AS check_in_key,
+                  to_char(r.check_out::date, 'YYYY-MM-DD') AS check_out_key
+           FROM reservations r
+           LEFT JOIN bookings b ON b.id = r.booking_id
+           LEFT JOIN rooms rm ON rm.id = r.room_id
+           WHERE (b.property_id = $1 OR b.property_id IS NULL)
+             AND (b.bid = $2 OR r.booking_number = $2)`,
+          [propertyId, bid]
+        );
+        const remBookings = await pool.query(
+          `SELECT id FROM bookings WHERE property_id = $1 AND bid = $2`,
+          [propertyId, bid]
+        );
+
+        if ((remRes.rowCount ?? 0) > 0 || (remBookings.rowCount ?? 0) > 0) {
+          const client = await pool.connect();
+          try {
+            await client.query('BEGIN');
+            const safeExec = async (sql: string, params: any[] = []) => {
+              await client.query('SAVEPOINT sp_ar_del');
+              try {
+                await client.query(sql, params);
+                await client.query('RELEASE SAVEPOINT sp_ar_del');
+              } catch {
+                await client.query('ROLLBACK TO SAVEPOINT sp_ar_del');
+              }
+            };
+
+            const resIds = remRes.rows.map((r: any) => Number(r.reservation_id)).filter((n: number) => n > 0);
+            const bookingIds = Array.from(
+              new Set([
+                ...remRes.rows.map((r: any) => Number(r.booking_id)).filter((n: number) => n > 0),
+                ...remBookings.rows.map((b: any) => Number(b.id)).filter((n: number) => n > 0),
+              ])
+            );
+
+            if (resIds.length > 0) {
+              const posRes = await client.query(
+                `SELECT id FROM pos_orders WHERE reservation_id = ANY($1::int[])`,
+                [resIds]
+              );
+              const posIds = posRes.rows.map((p: any) => Number(p.id));
+              if (posIds.length > 0) {
+                await safeExec(`DELETE FROM pos_complimentary_usages WHERE pos_order_id = ANY($1::int[])`, [posIds]);
+                await safeExec(`DELETE FROM pos_order_edit_requests WHERE order_id = ANY($1::int[])`, [posIds]);
+                await safeExec(`DELETE FROM pos_settlements WHERE order_id = ANY($1::int[])`, [posIds]);
+                await safeExec(`DELETE FROM pos_order_items WHERE order_id = ANY($1::int[])`, [posIds]);
+                await safeExec(`DELETE FROM pos_orders WHERE id = ANY($1::int[])`, [posIds]);
+              }
+            }
+
+            for (const bId of bookingIds) {
+              await safeExec(
+                `UPDATE deposit_events SET reversal_of_event_id = NULL
+                 WHERE reservation_id = ANY($1::int[])
+                    OR deposit_id IN (SELECT id FROM deposits WHERE reservation_id = ANY($1::int[]) OR booking_id = $2)
+                    OR payment_transaction_id IN (SELECT id FROM payment_transactions WHERE reservation_id = ANY($1::int[]) OR booking_id = $2)
+                    OR folio_entry_id IN (SELECT id FROM folio_entries WHERE reservation_id = ANY($1::int[]))`,
+                [resIds, bId]
+              );
+              await safeExec(
+                `DELETE FROM deposit_events
+                 WHERE reservation_id = ANY($1::int[])
+                    OR deposit_id IN (SELECT id FROM deposits WHERE reservation_id = ANY($1::int[]) OR booking_id = $2)
+                    OR payment_transaction_id IN (SELECT id FROM payment_transactions WHERE reservation_id = ANY($1::int[]) OR booking_id = $2)
+                    OR folio_entry_id IN (SELECT id FROM folio_entries WHERE reservation_id = ANY($1::int[]))`,
+                [resIds, bId]
+              );
+              await safeExec(`DELETE FROM deposits WHERE reservation_id = ANY($1::int[]) OR booking_id = $2`, [resIds, bId]);
+              await safeExec(`DELETE FROM identity_custody WHERE reservation_id = ANY($1::int[]) OR booking_id = $2`, [resIds, bId]);
+              await safeExec(
+                `DELETE FROM payment_evidences
+                 WHERE reservation_id = ANY($1::int[])
+                    OR payment_transaction_id IN (SELECT id FROM payment_transactions WHERE reservation_id = ANY($1::int[]) OR booking_id = $2)`,
+                [resIds, bId]
+              );
+              await safeExec(`DELETE FROM payment_allocations WHERE reservation_id = ANY($1::int[]) OR booking_id = $2`, [resIds, bId]);
+              await safeExec(
+                `UPDATE payment_transactions SET reference_payment_id = NULL
+                 WHERE reservation_id = ANY($1::int[]) OR booking_id = $2`,
+                [resIds, bId]
+              );
+              await safeExec(`DELETE FROM payment_transactions WHERE reservation_id = ANY($1::int[]) OR booking_id = $2`, [resIds, bId]);
+              await safeExec(`DELETE FROM booking_change_requests WHERE booking_id = $1`, [bId]);
+              await safeExec(`DELETE FROM booking_create_idempotency WHERE booking_id = $1`, [bId]);
+              await safeExec(`DELETE FROM booking_create_requests WHERE booking_id = $1`, [bId]);
+            }
+
+            if (resIds.length > 0) {
+              await safeExec(`DELETE FROM guest_receivables WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(`DELETE FROM reservation_complimentary_requests WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(`DELETE FROM reservation_special_requests WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(`DELETE FROM reservation_room_moves WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(`DELETE FROM reservation_nightly_rates WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(`DELETE FROM reservation_guests WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(`DELETE FROM availability_locks WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(`DELETE FROM housekeeping_findings WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(`DELETE FROM housekeeping_tasks WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(
+                `UPDATE folio_entries SET reversal_of_entry_id = NULL WHERE reservation_id = ANY($1::int[])`,
+                [resIds]
+              );
+              await safeExec(`DELETE FROM folio_entries WHERE reservation_id = ANY($1::int[])`, [resIds]);
+              await safeExec(
+                `DELETE FROM transactions WHERE property_id = $1 AND reservation_id = ANY($2::int[])`,
+                [propertyId, resIds]
+              );
+              await safeExec(`DELETE FROM reservations WHERE id = ANY($1::int[])`, [resIds]);
+            }
+
+            if (bookingIds.length > 0) {
+              await safeExec(
+                `DELETE FROM transactions WHERE property_id = $1 AND booking_id = ANY($2::bigint[])`,
+                [propertyId, bookingIds]
+              );
+              await safeExec(`DELETE FROM bookings WHERE id = ANY($1::bigint[]) AND property_id = $2`, [bookingIds, propertyId]);
+            }
+
+            for (const r of remRes.rows) {
+              const rtId = Number(r.current_room_type_id || r.booked_room_type_id_snapshot || 0);
+              if (rtId > 0 && r.check_in_key && r.check_out_key && r.check_in_key < r.check_out_key) {
+                await safeExec(
+                  `UPDATE availability_dates ad
+                      SET reserved_qty = LEAST(
+                        ad.total_rooms,
+                        GREATEST(
+                          0,
+                          (
+                            SELECT COUNT(*)::int
+                              FROM reservations res
+                              LEFT JOIN rooms rm ON rm.id = res.room_id
+                             WHERE res.status IN ('BOOKED', 'CHECKED_IN')
+                               AND COALESCE(res.stay_type, 'OVERNIGHT') <> 'DAY_USE'
+                               AND COALESCE(rm.room_type_id, res.booked_room_type_id_snapshot) = ad.room_type_id
+                               AND res.check_in::date <= ad.date::date
+                               AND res.check_out::date > ad.date::date
+                          )
+                        )
+                      )
+                    WHERE ad.room_type_id = $1
+                      AND ad.date >= $2::date
+                      AND ad.date < $3::date`,
+                  [rtId, r.check_in_key, r.check_out_key]
+                );
+              }
+            }
+
+            await client.query('COMMIT');
+          } catch (innerErr) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw innerErr;
+          } finally {
+            client.release();
+          }
+        }
+
+        await pool.query(
+          `INSERT INTO audit_logs (property_id, module, action, description, created_at)
+           VALUES ($1, 'ACCOUNTING', 'DELETE_RECEIVABLE_CASCADE', $2, NOW())`,
+          [propertyId, `Menghapus piutang dan seluruh riwayat transaksi terkait untuk kode ${bid}`]
+        ).catch(() => {});
+
+        return res.json({ status: 'SUCCESS' });
+      }
+
       return res.status(400).json({
         status: 'ERROR',
-        message: 'Piutang reservasi kamar (HIMS / OTA) berasal dari transaksi sistem dan tidak dapat dihapus manual.',
+        message: 'Format ID piutang tidak dikenali.',
       });
     } catch (err: any) {
       return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal menghapus piutang' });

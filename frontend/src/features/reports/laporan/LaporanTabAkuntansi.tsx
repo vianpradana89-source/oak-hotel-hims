@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CheckCircle2, Copy, Image as ImageIcon, Pencil, Trash2 } from 'lucide-react';
+import { Check, CheckCircle2, Copy, ExternalLink, Image as ImageIcon, Pencil, Trash2 } from 'lucide-react';
 import { authenticatedFetch } from '../../../lib/authenticatedFetch';
 import { PaymentProofModal } from '../../transactions/PaymentProofModal';
 import { clearPaymentVoucherCache } from '../../transactions/PaymentVoucherWorkspace';
@@ -473,8 +473,27 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     title: string;
     description: string;
     endpoint: string;
+    deletedId?: string;
   } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+
+  // Optimistic UI state for instant 0ms feedback on Piutang settle & delete
+  const [optimisticSettledMap, setOptimisticSettledMap] = useState<
+    Record<
+      string,
+      {
+        paidDelta: number;
+        proofUrl?: string | null;
+        proofFileName?: string | null;
+      }
+    >
+  >({});
+  const [optimisticDeletedIds, setOptimisticDeletedIds] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    setOptimisticSettledMap({});
+    setOptimisticDeletedIds(new Set());
+  }, [analytics]);
 
   // XLSX Import ref & state
   const assetFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -605,22 +624,59 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     return filteredPayables.slice(hutangStartIdx, hutangStartIdx + hutangNumericSize);
   }, [filteredPayables, hutangPageSize, hutangStartIdx, hutangNumericSize]);
 
-  // Filtered Receivables
+  // Filtered Receivables (with Optimistic UI state applied)
+  const effectiveReceivables = useMemo(() => {
+    const rawItems = subledger?.receivables.items || [];
+    return rawItems
+      .filter((it) => !optimisticDeletedIds.has(it.id))
+      .map((it) => {
+        const opt = optimisticSettledMap[it.id];
+        if (!opt) return it;
+        const total = Math.max(0, Number(it.total_amount || 0));
+        const newPaid = Math.min(total, Math.max(0, Number(it.paid_amount || 0) + (opt.paidDelta || 0)));
+        const newRem = Math.max(0, total - newPaid);
+        const newStatus: 'UNPAID' | 'PARTIAL' | 'PAID' =
+          newRem <= 0 ? 'PAID' : newPaid > 0 ? 'PARTIAL' : 'UNPAID';
+        return {
+          ...it,
+          paid_amount: newPaid,
+          remaining_amount: newRem,
+          status: newStatus,
+          proof_url: opt.proofUrl || it.proof_url || null,
+          payment_proof_attachment: opt.proofFileName
+            ? {
+                id: 0,
+                original_name: opt.proofFileName,
+                file_name: opt.proofFileName,
+              }
+            : it.payment_proof_attachment || null,
+        };
+      });
+  }, [subledger, optimisticDeletedIds, optimisticSettledMap]);
+
+  const effectiveGuestUnpaidCount = useMemo(
+    () => effectiveReceivables.filter((i) => i.source !== 'OTA' && i.remaining_amount > 0).length,
+    [effectiveReceivables]
+  );
+
+  const effectiveOtaUnpaidCount = useMemo(
+    () => effectiveReceivables.filter((i) => i.source === 'OTA' && i.remaining_amount > 0).length,
+    [effectiveReceivables]
+  );
+
   const availableOtaPlatforms = useMemo(() => {
-    const items = subledger?.receivables.items || [];
     const set = new Set<string>();
-    for (const it of items) {
+    for (const it of effectiveReceivables) {
       if (it.source === 'OTA' && it.platform) {
         set.add(it.platform.toUpperCase());
       }
     }
     return Array.from(set).sort();
-  }, [subledger]);
+  }, [effectiveReceivables]);
 
   const filteredReceivables = useMemo(() => {
-    const items = subledger?.receivables.items || [];
     const q = piutangSearch.trim().toLowerCase();
-    return items.filter((it) => {
+    return effectiveReceivables.filter((it) => {
       if (piutangCategoryTab === 'OTA') {
         if (it.source !== 'OTA') return false;
         if (
@@ -642,7 +698,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
         (it.platform || '').toLowerCase().includes(q)
       );
     });
-  }, [subledger, piutangCategoryTab, piutangOtaPlatformFilter, piutangFilter, piutangSearch]);
+  }, [effectiveReceivables, piutangCategoryTab, piutangOtaPlatformFilter, piutangFilter, piutangSearch]);
 
   // Filtered COA
   const filteredCoa = useMemo(() => {
@@ -840,6 +896,14 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
       if (!res.ok || json.status === 'ERROR') {
         alert(json.message || 'Gagal menghapus data');
       } else {
+        if (confirmDeleteState.deletedId) {
+          const targetId = confirmDeleteState.deletedId;
+          setOptimisticDeletedIds((prev) => {
+            const next = new Set(prev);
+            next.add(targetId);
+            return next;
+          });
+        }
         setConfirmDeleteState(null);
         clearPaymentVoucherCache();
         onRetry();
@@ -1779,9 +1843,9 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               }`}
             >
               <span>Piutang Tamu & Korporat</span>
-              {(subledger?.receivables.guest_unpaid_count || 0) > 0 && (
+              {effectiveGuestUnpaidCount > 0 && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-100 text-rose-700">
-                  {subledger?.receivables.guest_unpaid_count} belum lunas
+                  {effectiveGuestUnpaidCount} belum lunas
                 </span>
               )}
             </button>
@@ -1798,9 +1862,9 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               }`}
             >
               <span>Piutang OTA (Online Travel Agent)</span>
-              {(subledger?.receivables.ota_unpaid_count || 0) > 0 && (
+              {effectiveOtaUnpaidCount > 0 && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800">
-                  {subledger?.receivables.ota_unpaid_count} belum cair
+                  {effectiveOtaUnpaidCount} belum cair
                 </span>
               )}
             </button>
@@ -1843,7 +1907,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                         { key: 'ALL', label: 'Semua Status' },
                         { key: 'UNPAID', label: 'Belum Cair' },
                         { key: 'PARTIAL', label: 'Cair Sebagian' },
-                        { key: 'PAID', label: 'Lunas / Cair' },
+                        { key: 'PAID', label: 'Lunas' },
                       ]
                 ).map((tab) => (
                   <button
@@ -1921,6 +1985,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sudah Terima</th>
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sisa</th>
                         <th className="py-3 px-4 font-semibold bg-[#123524]">Jatuh Tempo</th>
+                        <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Bukti Bayar</th>
                         <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Status</th>
                         <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Aksi</th>
                       </>
@@ -1932,6 +1997,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Pencairan Diterima</th>
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sisa Piutang OTA</th>
                         <th className="py-3 px-4 font-semibold bg-[#123524]">Tgl Check-Out</th>
+                        <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Bukti Bayar</th>
                         <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Status Pencairan</th>
                         <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Aksi</th>
                       </>
@@ -1941,7 +2007,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                 <tbody className="divide-y divide-slate-100">
                   {filteredReceivables.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-10 text-center text-slate-400">
+                      <td colSpan={9} className="py-10 text-center text-slate-400">
                         {piutangCategoryTab === 'GUEST'
                           ? 'Tidak ada data piutang tamu pada filter ini.'
                           : 'Tidak ada data piutang OTA pada filter ini.'}
@@ -1975,6 +2041,29 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                             </td>
                             <td className="py-3 px-4 text-slate-600">{formatMediumDateId(item.due_date)}</td>
                             <td className="py-3 px-4 text-center">
+                              {item.proof_url || item.payment_proof_attachment ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSelectedProofModal({
+                                      filePath:
+                                        item.proof_url ||
+                                        `/api/reports/accounting/receivables/${encodeURIComponent(item.id)}/proof?property_id=${propertyId}`,
+                                      title: `Bukti Pembayaran Piutang — ${item.transaction_no} (${item.customer_name})`,
+                                      uploadId: item.id,
+                                    })
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-semibold text-[11px] inline-flex items-center gap-1 transition cursor-pointer"
+                                  title={item.payment_proof_attachment?.original_name || 'Lihat Bukti Pembayaran'}
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>Bukti</span>
+                                </button>
+                              ) : (
+                                <span className="text-slate-300">—</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-center">
                               <span
                                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
                                   item.status === 'PAID'
@@ -2003,22 +2092,21 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                                     <CheckCircle2 className="w-4 h-4" />
                                   </button>
                                 )}
-                                {item.source === 'MANUAL' && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setConfirmDeleteState({
-                                        title: 'Hapus Data Piutang',
-                                        description: `Apakah Anda yakin ingin menghapus piutang "${item.customer_name}" (${item.transaction_no}) sebesar ${formatIdr(item.total_amount)}?`,
-                                        endpoint: `/api/reports/accounting/receivables/${encodeURIComponent(item.id)}`,
-                                      })
-                                    }
-                                    title="Hapus Piutang"
-                                    className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
-                                  >
-                                    <Trash2 className="w-4 h-4" />
-                                  </button>
-                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmDeleteState({
+                                      title: 'Hapus Transaksi & Riwayat Piutang',
+                                      description: `Apakah Anda yakin ingin menghapus transaksi "${item.customer_name}" (${item.transaction_no}) sebesar ${formatIdr(item.total_amount)}? Seluruh riwayat transaksi yang bersangkutan juga akan dihapus permanen dari laporan transaksi dan penjualan.`,
+                                      endpoint: `/api/reports/accounting/receivables/${encodeURIComponent(item.id)}?property_id=${propertyId}`,
+                                      deletedId: item.id,
+                                    })
+                                  }
+                                  title="Hapus Transaksi & Riwayat"
+                                  className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
                               </div>
                             </td>
                           </>
@@ -2049,6 +2137,29 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                             </td>
                             <td className="py-3 px-4 text-slate-600">{formatMediumDateId(item.due_date)}</td>
                             <td className="py-3 px-4 text-center">
+                              {item.proof_url || item.payment_proof_attachment ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSelectedProofModal({
+                                      filePath:
+                                        item.proof_url ||
+                                        `/api/reports/accounting/receivables/${encodeURIComponent(item.id)}/proof?property_id=${propertyId}`,
+                                      title: `Bukti Pencairan Dana OTA — ${item.platform || 'OTA'} (${item.transaction_no} • ${item.customer_name})`,
+                                      uploadId: item.id,
+                                    })
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-semibold text-[11px] inline-flex items-center gap-1 transition cursor-pointer"
+                                  title={item.payment_proof_attachment?.original_name || 'Lihat Bukti Transfer Pencairan'}
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>Bukti</span>
+                                </button>
+                              ) : (
+                                <span className="text-slate-300">—</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-center">
                               <span
                                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
                                   item.status === 'PAID'
@@ -2059,7 +2170,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                                 }`}
                               >
                                 {item.status === 'PAID'
-                                  ? 'Lunas / Cair'
+                                  ? 'Lunas'
                                   : item.status === 'PARTIAL'
                                   ? 'Cair Sebagian'
                                   : 'Belum Cair'}
@@ -2082,6 +2193,21 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                                     <Check className="w-3.5 h-3.5" /> Sudah Cair
                                   </span>
                                 )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmDeleteState({
+                                      title: 'Hapus Transaksi & Riwayat Reservasi OTA',
+                                      description: `Apakah Anda yakin ingin menghapus transaksi OTA "${item.customer_name}" (${item.transaction_no}) sebesar ${formatIdr(item.total_amount)}? Seluruh riwayat transaksi yang bersangkutan akan dihapus permanen dari laporan transaksi, laporan penjualan, dan kalender reservasi.`,
+                                      endpoint: `/api/reports/accounting/receivables/${encodeURIComponent(item.id)}?property_id=${propertyId}`,
+                                      deletedId: item.id,
+                                    })
+                                  }
+                                  title="Hapus Transaksi & Riwayat"
+                                  className="w-7 h-7 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
                               </div>
                             </td>
                           </>
@@ -2106,7 +2232,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                       {piutangCategoryTab === 'GUEST' ? 'Belum diterima: ' : 'Belum Cair: '}
                       {formatIdr(filteredReceivables.reduce((s, i) => s + i.remaining_amount, 0))}
                     </td>
-                    <td colSpan={3} />
+                    <td colSpan={4} />
                   </tr>
                 </tfoot>
               </table>
@@ -3076,7 +3202,22 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
           propertyId={propertyId}
           item={settleModalState.item}
           onClose={() => setSettleModalState(null)}
-          onSaved={onRetry}
+          onSaved={(payload) => {
+            if (payload && settleModalState.mode === 'RECEIVABLE') {
+              setOptimisticSettledMap((prev) => {
+                const existing = prev[payload.id];
+                return {
+                  ...prev,
+                  [payload.id]: {
+                    paidDelta: (existing?.paidDelta || 0) + (payload.paidDelta || 0),
+                    proofUrl: payload.proofUrl || existing?.proofUrl || null,
+                    proofFileName: payload.proofFileName || existing?.proofFileName || null,
+                  },
+                };
+              });
+            }
+            onRetry();
+          }}
         />
       )}
       {confirmDeleteState && (
@@ -3212,7 +3353,23 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
           title={selectedProofModal.title}
           uploadId={selectedProofModal.uploadId}
           propertyId={propertyId}
-          onUploaded={() => onRetry?.()}
+          onUploaded={(newFilePath) => {
+            const upId = selectedProofModal.uploadId ? String(selectedProofModal.uploadId) : '';
+            if (upId && (upId.startsWith('OTA-AR-') || upId.startsWith('HIMS-AR-') || upId.startsWith('MANUAL-AR-'))) {
+              setOptimisticSettledMap((prev) => {
+                const existing = prev[upId];
+                return {
+                  ...prev,
+                  [upId]: {
+                    paidDelta: existing?.paidDelta || 0,
+                    proofUrl: newFilePath || `/api/reports/accounting/receivables/${encodeURIComponent(upId)}/proof?property_id=${propertyId}&t=${Date.now()}`,
+                    proofFileName: existing?.proofFileName || 'bukti-bayar',
+                  },
+                };
+              });
+            }
+            onRetry?.();
+          }}
           onClose={() => setSelectedProofModal(null)}
         />
       )}

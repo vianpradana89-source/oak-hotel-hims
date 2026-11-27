@@ -188,6 +188,24 @@ export async function ensureAccountingSchema(pool: Pool, propertyId = 1): Promis
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      ALTER TABLE accounting_manual_receivables ADD COLUMN IF NOT EXISTS proof_url TEXT NULL;
+      ALTER TABLE accounting_manual_receivables ADD COLUMN IF NOT EXISTS proof_filename TEXT NULL;
+      ALTER TABLE accounting_manual_receivables ADD COLUMN IF NOT EXISTS proof_data BYTEA NULL;
+      ALTER TABLE accounting_manual_receivables ADD COLUMN IF NOT EXISTS proof_mime_type VARCHAR(100) NULL;
+
+      CREATE TABLE IF NOT EXISTS accounting_receivable_proofs (
+        id SERIAL PRIMARY KEY,
+        property_id INT NOT NULL DEFAULT 1,
+        receivable_id VARCHAR(120) NOT NULL,
+        proof_url TEXT NULL,
+        proof_filename TEXT NULL,
+        proof_mime_type VARCHAR(100) NULL,
+        proof_data BYTEA NULL,
+        uploaded_by VARCHAR(100) NULL DEFAULT 'Akuntansi',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (property_id, receivable_id)
+      );
+
       CREATE INDEX IF NOT EXISTS idx_tx_prop_type_date_active
         ON transactions(property_id, transaction_type, transaction_date)
         WHERE deleted_at IS NULL;
@@ -783,6 +801,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     manualReceivablesRes,
     settledHimsArRes,
     otaReceivablesRes,
+    receivableProofsRes,
+    bidPaymentProofsRes,
   ] = await Promise.all([
     pool.query(
       `SELECT id, property_id, account_number, account_name, classification,
@@ -1046,7 +1066,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
               paid_amount::numeric(16,2) AS paid_amount,
               to_char(due_date, 'YYYY-MM-DD') AS due_date,
               status, notes,
-              to_char(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS tx_date
+              to_char(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS tx_date,
+              proof_url, proof_filename, proof_mime_type
        FROM accounting_manual_receivables
        WHERE property_id = $1
        ORDER BY created_at DESC, id DESC`,
@@ -1140,6 +1161,31 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
        GROUP BY b.bid, r.booking_number, os.name, b.booking_source, r.booking_channel, b.booking_channel, b.payment_responsibility
        ORDER BY MAX(r.check_out) DESC
        LIMIT 500`,
+      [ctx.propertyId]
+    ),
+    pool.query(
+      `SELECT id, receivable_id, proof_url, proof_filename, proof_mime_type
+       FROM accounting_receivable_proofs
+       WHERE property_id = $1`,
+      [ctx.propertyId]
+    ),
+    pool.query(
+      `SELECT DISTINCT ON (bid)
+         COALESCE(b.bid, r.booking_number, t.transaction_no) AS bid,
+         ta.id AS attachment_id,
+         ta.transaction_id,
+         ta.original_name,
+         ta.file_name,
+         ta.mime_type
+       FROM transaction_attachments ta
+       JOIN transactions t ON t.id = ta.transaction_id
+       LEFT JOIN reservations r ON r.id = t.reservation_id
+       LEFT JOIN bookings b ON b.id = COALESCE(t.booking_id, r.booking_id)
+       WHERE ta.property_id = $1
+         AND t.deleted_at IS NULL
+         AND (ta.attachment_purpose = 'PAYMENT_PROOF' OR COALESCE(ta.uploaded_by, '') = 'Akuntansi')
+         AND COALESCE(b.bid, r.booking_number, t.transaction_no) IS NOT NULL
+       ORDER BY bid, ta.id DESC`,
       [ctx.propertyId]
     ),
   ]);
@@ -1313,6 +1359,78 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
   const payablesUnpaidCount = approvedPayablesItems.filter((i) => i.remaining_amount > 0).length;
 
   // 4. Receivables (Real HIMS Sheet Piutang + Manual Receivables + Piutang OTA)
+  const receivableProofMap = new Map<
+    string,
+    { id: number; proof_url: string | null; proof_filename: string | null; proof_mime_type: string | null }
+  >();
+  for (const rp of receivableProofsRes.rows) {
+    const recId = String(rp.receivable_id || '').trim();
+    if (!recId) continue;
+    receivableProofMap.set(recId, {
+      id: Number(rp.id),
+      proof_url: rp.proof_url ? String(rp.proof_url) : null,
+      proof_filename: rp.proof_filename ? String(rp.proof_filename) : null,
+      proof_mime_type: rp.proof_mime_type ? String(rp.proof_mime_type) : null,
+    });
+  }
+
+  const bidProofAttachmentMap = new Map<
+    string,
+    { id: number; transaction_id: number; original_name: string; file_name: string; mime_type: string | null }
+  >();
+  for (const bp of bidPaymentProofsRes.rows) {
+    const bidStr = String(bp.bid || '').trim();
+    if (!bidStr) continue;
+    bidProofAttachmentMap.set(bidStr, {
+      id: Number(bp.attachment_id),
+      transaction_id: Number(bp.transaction_id),
+      original_name: String(bp.original_name || bp.file_name || 'bukti-bayar'),
+      file_name: String(bp.file_name || 'bukti-bayar'),
+      mime_type: bp.mime_type ? String(bp.mime_type) : null,
+    });
+  }
+
+  const resolveReceivableProof = (recId: string, bidStr?: string, manualRow?: any) => {
+    const directProof = receivableProofMap.get(recId);
+    if (directProof && (directProof.proof_url || directProof.proof_filename)) {
+      return {
+        proof_url: `/api/reports/accounting/receivables/${encodeURIComponent(recId)}/proof?property_id=${ctx.propertyId}`,
+        payment_proof_attachment: {
+          id: directProof.id,
+          original_name: directProof.proof_filename || 'bukti-bayar',
+          file_name: directProof.proof_filename || 'bukti-bayar',
+          mime_type: directProof.proof_mime_type || null,
+        },
+      };
+    }
+    if (manualRow && (manualRow.proof_url || manualRow.proof_filename)) {
+      return {
+        proof_url: `/api/reports/accounting/receivables/${encodeURIComponent(recId)}/proof?property_id=${ctx.propertyId}`,
+        payment_proof_attachment: {
+          id: Number(manualRow.id),
+          original_name: String(manualRow.proof_filename || 'bukti-bayar'),
+          file_name: String(manualRow.proof_filename || 'bukti-bayar'),
+          mime_type: manualRow.proof_mime_type ? String(manualRow.proof_mime_type) : null,
+        },
+      };
+    }
+    if (bidStr) {
+      const bidProof = bidProofAttachmentMap.get(bidStr);
+      if (bidProof) {
+        return {
+          proof_url: `/api/transactions/${bidProof.transaction_id}/attachments/${bidProof.id}/file`,
+          payment_proof_attachment: {
+            id: bidProof.id,
+            original_name: bidProof.original_name,
+            file_name: bidProof.file_name,
+            mime_type: bidProof.mime_type,
+          },
+        };
+      }
+    }
+    return { proof_url: null, payment_proof_attachment: null };
+  };
+
   const receivablesItems: Array<{
     id: string;
     source: 'HIMS_RESERVATION' | 'MANUAL' | 'OTA';
@@ -1328,6 +1446,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     remaining_amount: number;
     status: 'UNPAID' | 'PARTIAL' | 'PAID';
     notes: string | null;
+    proof_url?: string | null;
+    payment_proof_attachment?: any;
   }> = [];
 
   const activePiutangBids = new Set<string>();
@@ -1338,9 +1458,11 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     const status: 'UNPAID' | 'PARTIAL' | 'PAID' =
       remaining <= 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID';
     const bidStr = String(item.bid || '-');
+    const recId = `HIMS-AR-${bidStr}`;
+    const proofMeta = resolveReceivableProof(recId, bidStr);
     activePiutangBids.add(bidStr);
     receivablesItems.push({
-      id: `HIMS-AR-${bidStr}`,
+      id: recId,
       source: 'HIMS_RESERVATION',
       raw_id: bidStr,
       customer_name: String(item.guest_name || '-'),
@@ -1353,6 +1475,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       remaining_amount: remaining,
       status,
       notes: 'Reservasi Check-Out Belum Lunas (Sheet Piutang)',
+      proof_url: proofMeta.proof_url,
+      payment_proof_attachment: proofMeta.payment_proof_attachment,
     });
   }
 
@@ -1361,8 +1485,10 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     if (activePiutangBids.has(bidStr)) continue;
     const total = Math.max(0, Math.round(Number(sItem.net_amount) || 0));
     if (total <= 0) continue;
+    const recId = `HIMS-AR-${bidStr}`;
+    const proofMeta = resolveReceivableProof(recId, bidStr);
     receivablesItems.push({
-      id: `HIMS-AR-${bidStr}`,
+      id: recId,
       source: 'HIMS_RESERVATION',
       raw_id: bidStr,
       customer_name: String(sItem.guest_name || '-'),
@@ -1375,6 +1501,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       remaining_amount: 0,
       status: 'PAID',
       notes: 'Reservasi Piutang Lunas (Sheet Selesai)',
+      proof_url: proofMeta.proof_url,
+      payment_proof_attachment: proofMeta.payment_proof_attachment,
     });
   }
 
@@ -1388,8 +1516,10 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
         : paid > 0
         ? 'PARTIAL'
         : 'UNPAID';
+    const recId = `MANUAL-AR-${mr.id}`;
+    const proofMeta = resolveReceivableProof(recId, undefined, mr);
     receivablesItems.push({
-      id: `MANUAL-AR-${mr.id}`,
+      id: recId,
       source: 'MANUAL',
       raw_id: Number(mr.id),
       customer_name: String(mr.customer_name || '-'),
@@ -1401,6 +1531,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       remaining_amount: status === 'PAID' ? 0 : remaining,
       status,
       notes: mr.notes ? String(mr.notes) : null,
+      proof_url: proofMeta.proof_url,
+      payment_proof_attachment: proofMeta.payment_proof_attachment,
     });
   }
 
@@ -1413,8 +1545,10 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     const status: 'UNPAID' | 'PARTIAL' | 'PAID' =
       remaining <= 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID';
     const platform = String(ota.ota_platform || 'OTA').toUpperCase();
+    const recId = `OTA-AR-${bidStr}`;
+    const proofMeta = resolveReceivableProof(recId, bidStr);
     receivablesItems.push({
-      id: `OTA-AR-${bidStr}`,
+      id: recId,
       source: 'OTA',
       platform,
       raw_id: bidStr,
@@ -1428,6 +1562,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       remaining_amount: remaining,
       status,
       notes: `Tagihan Kamar Ditanggung OTA (${platform})`,
+      proof_url: proofMeta.proof_url,
+      payment_proof_attachment: proofMeta.payment_proof_attachment,
     });
   }
 

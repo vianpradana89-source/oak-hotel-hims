@@ -394,6 +394,13 @@ export interface AccountingReceivableItem {
   remaining_amount: number;
   status: 'UNPAID' | 'PARTIAL' | 'PAID';
   notes: string | null;
+  proof_url?: string | null;
+  payment_proof_attachment?: {
+    id: number;
+    original_name?: string;
+    file_name?: string;
+    mime_type?: string | null;
+  } | null;
 }
 
 export interface GeneralJournalRow {

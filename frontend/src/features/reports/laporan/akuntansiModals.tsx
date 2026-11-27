@@ -1603,12 +1603,20 @@ export const AddPayableOrReceivableModal: React.FC<AddPayableOrReceivableModalPr
 // POPUP MODAL BAYAR HUTANG / TERIMA PIUTANG (SESUAI REFERENSI GAMBAR 2 ANKA)
 // ============================================================================
 
+export interface SettlePaymentSavedPayload {
+  id: string;
+  paidDelta: number;
+  hadProof: boolean;
+  proofUrl?: string | null;
+  proofFileName?: string | null;
+}
+
 export interface SettlePaymentModalProps {
   mode: 'PAYABLE' | 'RECEIVABLE';
   propertyId: number;
   item: AccountingPayableItem | AccountingReceivableItem;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (payload?: SettlePaymentSavedPayload) => void;
 }
 
 export const SettlePaymentModal: React.FC<SettlePaymentModalProps> = ({
@@ -1624,7 +1632,7 @@ export const SettlePaymentModal: React.FC<SettlePaymentModalProps> = ({
     : (item as AccountingReceivableItem).customer_name;
   const remaining = Math.max(0, Number(item.remaining_amount || 0));
   const [payAmount, setPayAmount] = useState(String(remaining));
-  const [paymentMethod, setPaymentMethod] = useState('CASH');
+  const [paymentMethod, setPaymentMethod] = useState('TRANSFER');
   const [proofFile, setProofFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [saving, setSaving] = useState(false);
@@ -1673,7 +1681,13 @@ export const SettlePaymentModal: React.FC<SettlePaymentModalProps> = ({
       if (!res.ok || json.status === 'ERROR') {
         throw new Error(json.message || 'Gagal memproses pembayaran');
       }
-      onSaved();
+      onSaved({
+        id: item.id,
+        paidDelta: numAmt,
+        hadProof: Boolean(proofFile),
+        proofUrl: json.data?.proof_url || (proofFile ? `/api/reports/accounting/receivables/${encodeURIComponent(item.id)}/proof?property_id=${propertyId}&t=${Date.now()}` : null),
+        proofFileName: proofFile?.name || null,
+      });
       onClose();
     } catch (err: any) {
       setError(err.message || 'Gagal memproses pembayaran');
@@ -1745,8 +1759,8 @@ export const SettlePaymentModal: React.FC<SettlePaymentModalProps> = ({
               onChange={(e) => setPaymentMethod(e.target.value)}
               className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 font-medium"
             >
-              <option value="CASH">Cash / Tunai</option>
               <option value="TRANSFER">Transfer Bank</option>
+              <option value="CASH">Cash / Tunai</option>
               <option value="QRIS">QRIS</option>
             </select>
           </div>
