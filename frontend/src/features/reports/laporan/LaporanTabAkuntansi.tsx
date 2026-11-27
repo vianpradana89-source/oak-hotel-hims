@@ -386,7 +386,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     colKey: HutangFilterColKey;
     dir: 'asc' | 'desc';
   } | null>(null);
-  const [piutangFilter, setPiutangFilter] = useState<'ALL' | 'UNPAID' | 'PARTIAL' | 'PAID'>('ALL');
+  const [piutangFilter, setPiutangFilter] = useState<'UNPAID' | 'PARTIAL' | 'PAID'>('UNPAID');
   const [piutangSearch, setPiutangSearch] = useState('');
   const [piutangCategoryTab, setPiutangCategoryTab] = useState<'GUEST' | 'OTA'>('GUEST');
   const [piutangOtaPlatformFilter, setPiutangOtaPlatformFilter] = useState<string>('ALL');
@@ -624,7 +624,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     return filteredPayables.slice(hutangStartIdx, hutangStartIdx + hutangNumericSize);
   }, [filteredPayables, hutangPageSize, hutangStartIdx, hutangNumericSize]);
 
-  // Filtered Receivables (with Optimistic UI state applied)
+  // Filtered Receivables (with Optimistic UI state + Period Date Filter applied)
   const effectiveReceivables = useMemo(() => {
     const rawItems = subledger?.receivables.items || [];
     return rawItems
@@ -651,16 +651,45 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               }
             : it.payment_proof_attachment || null,
         };
+      })
+      .filter((it) => {
+        if (!startDate || !endDate) return true;
+        const txDate = String(it.tx_date || it.check_in_date || '').slice(0, 10);
+        const dueDate = String(it.due_date || '').slice(0, 10);
+        const inTxRange = txDate ? txDate >= startDate && txDate <= endDate : false;
+        const inDueRange = dueDate ? dueDate >= startDate && dueDate <= endDate : false;
+        if (!txDate && !dueDate) return true;
+        return inTxRange || inDueRange;
       });
-  }, [subledger, optimisticDeletedIds, optimisticSettledMap]);
+  }, [subledger, optimisticDeletedIds, optimisticSettledMap, startDate, endDate]);
 
   const effectiveGuestUnpaidCount = useMemo(
-    () => effectiveReceivables.filter((i) => i.source !== 'OTA' && i.remaining_amount > 0).length,
+    () => effectiveReceivables.filter((i) => i.source !== 'OTA' && i.status === 'UNPAID').length,
+    [effectiveReceivables]
+  );
+
+  const effectiveGuestPartialCount = useMemo(
+    () => effectiveReceivables.filter((i) => i.source !== 'OTA' && i.status === 'PARTIAL').length,
+    [effectiveReceivables]
+  );
+
+  const effectiveGuestPaidCount = useMemo(
+    () => effectiveReceivables.filter((i) => i.source !== 'OTA' && i.status === 'PAID').length,
     [effectiveReceivables]
   );
 
   const effectiveOtaUnpaidCount = useMemo(
-    () => effectiveReceivables.filter((i) => i.source === 'OTA' && i.remaining_amount > 0).length,
+    () => effectiveReceivables.filter((i) => i.source === 'OTA' && i.status === 'UNPAID').length,
+    [effectiveReceivables]
+  );
+
+  const effectiveOtaPartialCount = useMemo(
+    () => effectiveReceivables.filter((i) => i.source === 'OTA' && i.status === 'PARTIAL').length,
+    [effectiveReceivables]
+  );
+
+  const effectiveOtaPaidCount = useMemo(
+    () => effectiveReceivables.filter((i) => i.source === 'OTA' && i.status === 'PAID').length,
     [effectiveReceivables]
   );
 
@@ -688,11 +717,12 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
       } else {
         if (it.source === 'OTA') return false;
       }
-      if (piutangFilter !== 'ALL' && it.status !== piutangFilter) return false;
+      if (it.status !== piutangFilter) return false;
       if (!q) return true;
       return (
         it.customer_name.toLowerCase().includes(q) ||
         it.transaction_no.toLowerCase().includes(q) ||
+        (it.ota_booking_number || '').toLowerCase().includes(q) ||
         (it.room_summary || '').toLowerCase().includes(q) ||
         (it.notes || '').toLowerCase().includes(q) ||
         (it.platform || '').toLowerCase().includes(q)
@@ -1834,7 +1864,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               type="button"
               onClick={() => {
                 setPiutangCategoryTab('GUEST');
-                setPiutangFilter('ALL');
+                setPiutangFilter('UNPAID');
               }}
               className={`flex items-center gap-2 px-4 py-2.5 rounded-t-xl text-xs font-bold transition-all border-b-2 cursor-pointer ${
                 piutangCategoryTab === 'GUEST'
@@ -1843,9 +1873,9 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               }`}
             >
               <span>Piutang Tamu & Korporat</span>
-              {effectiveGuestUnpaidCount > 0 && (
+              {(effectiveGuestUnpaidCount + effectiveGuestPartialCount) > 0 && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-100 text-rose-700">
-                  {effectiveGuestUnpaidCount} belum lunas
+                  {effectiveGuestUnpaidCount + effectiveGuestPartialCount} belum lunas
                 </span>
               )}
             </button>
@@ -1853,7 +1883,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               type="button"
               onClick={() => {
                 setPiutangCategoryTab('OTA');
-                setPiutangFilter('ALL');
+                setPiutangFilter('UNPAID');
               }}
               className={`flex items-center gap-2 px-4 py-2.5 rounded-t-xl text-xs font-bold transition-all border-b-2 cursor-pointer ${
                 piutangCategoryTab === 'OTA'
@@ -1862,9 +1892,9 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               }`}
             >
               <span>Piutang OTA (Online Travel Agent)</span>
-              {effectiveOtaUnpaidCount > 0 && (
+              {(effectiveOtaUnpaidCount + effectiveOtaPartialCount) > 0 && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800">
-                  {effectiveOtaUnpaidCount} belum cair
+                  {effectiveOtaUnpaidCount + effectiveOtaPartialCount} belum lunas
                 </span>
               )}
             </button>
@@ -1895,31 +1925,53 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
           <div className="bg-white rounded-xl border border-slate-200 p-3.5 flex flex-col gap-3">
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  piutangCategoryTab === 'GUEST'
-                    ? [
-                        { key: 'ALL', label: 'Semua' },
-                        { key: 'UNPAID', label: 'Belum Terima' },
-                        { key: 'PARTIAL', label: 'Sebagian' },
-                        { key: 'PAID', label: 'Lunas' },
-                      ]
-                    : [
-                        { key: 'ALL', label: 'Semua Status' },
-                        { key: 'UNPAID', label: 'Belum Cair' },
-                        { key: 'PARTIAL', label: 'Cair Sebagian' },
-                        { key: 'PAID', label: 'Lunas' },
-                      ]
-                ).map((tab) => (
+                {[
+                  {
+                    key: 'UNPAID' as const,
+                    label: 'Belum Lunas',
+                    count:
+                      piutangCategoryTab === 'GUEST'
+                        ? effectiveGuestUnpaidCount
+                        : effectiveOtaUnpaidCount,
+                  },
+                  {
+                    key: 'PARTIAL' as const,
+                    label: 'Lunas Sebagian',
+                    count:
+                      piutangCategoryTab === 'GUEST'
+                        ? effectiveGuestPartialCount
+                        : effectiveOtaPartialCount,
+                  },
+                  {
+                    key: 'PAID' as const,
+                    label: 'Lunas',
+                    count:
+                      piutangCategoryTab === 'GUEST'
+                        ? effectiveGuestPaidCount
+                        : effectiveOtaPaidCount,
+                  },
+                ].map((tab) => (
                   <button
                     key={tab.key}
-                    onClick={() => setPiutangFilter(tab.key as any)}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    onClick={() => setPiutangFilter(tab.key)}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 ${
                       piutangFilter === tab.key
                         ? 'bg-[#123524] text-[#E6C786]'
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
-                    {tab.label}
+                    <span>{tab.label}</span>
+                    {tab.count > 0 && (
+                      <span
+                        className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
+                          piutangFilter === tab.key
+                            ? 'bg-[#E6C786] text-[#123524]'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {tab.count}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -1931,8 +1983,8 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                   onChange={(e) => setPiutangSearch(e.target.value)}
                   placeholder={
                     piutangCategoryTab === 'GUEST'
-                      ? 'Cari pelanggan atau transaksi...'
-                      : 'Cari tamu, BID, kamar, atau OTA...'
+                      ? 'Cari pelanggan, BID, atau kamar...'
+                      : 'Cari tamu, BID, No. Booking OTA, atau kamar...'
                   }
                   className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200"
                 />
@@ -1981,6 +2033,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                       <>
                         <th className="py-3 px-4 font-semibold bg-[#123524]">Pelanggan</th>
                         <th className="py-3 px-4 font-semibold bg-[#123524]">Transaksi</th>
+                        <th className="py-3 px-4 font-semibold bg-[#123524]">Tanggal</th>
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Total</th>
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sudah Terima</th>
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sisa</th>
@@ -1993,12 +2046,14 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                       <>
                         <th className="py-3 px-4 font-semibold bg-[#123524]">Nama Tamu & Kamar</th>
                         <th className="py-3 px-4 font-semibold bg-[#123524]">Platform OTA & BID</th>
+                        <th className="py-3 px-4 font-semibold bg-[#123524]">No. Booking OTA</th>
+                        <th className="py-3 px-4 font-semibold bg-[#123524]">Tanggal</th>
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Tagihan Kamar</th>
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Pencairan Diterima</th>
                         <th className="py-3 px-4 font-semibold text-right bg-[#123524]">Sisa Piutang OTA</th>
                         <th className="py-3 px-4 font-semibold bg-[#123524]">Tgl Check-Out</th>
                         <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Bukti Bayar</th>
-                        <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Status Pencairan</th>
+                        <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Status</th>
                         <th className="py-3 px-4 font-semibold text-center bg-[#123524]">Aksi</th>
                       </>
                     )}
@@ -2007,15 +2062,15 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                 <tbody className="divide-y divide-slate-100">
                   {filteredReceivables.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-10 text-center text-slate-400">
+                      <td colSpan={piutangCategoryTab === 'GUEST' ? 10 : 11} className="py-10 text-center text-slate-400">
                         {piutangCategoryTab === 'GUEST'
-                          ? 'Tidak ada data piutang tamu pada filter ini.'
-                          : 'Tidak ada data piutang OTA pada filter ini.'}
+                          ? 'Tidak ada data piutang tamu pada tab dan periode ini.'
+                          : 'Tidak ada data piutang OTA pada tab dan periode ini.'}
                       </td>
                     </tr>
                   ) : (
-                    filteredReceivables.map((item) => (
-                      <tr key={item.id} className="hover:bg-emerald-50/30 transition">
+                    filteredReceivables.map((item, rowIdx) => (
+                      <tr key={`${piutangCategoryTab}-${item.id}-${rowIdx}`} className="hover:bg-emerald-50/30 transition">
                         {piutangCategoryTab === 'GUEST' ? (
                           <>
                             <td className="py-3 px-4 font-bold text-slate-900">
@@ -2030,6 +2085,9 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                                 {item.source === 'HIMS_RESERVATION' ? 'Sheet Piutang HIMS' : 'Piutang Manual'}
                               </span>
                             </td>
+                            <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                              {formatMediumDateId(item.check_in_date || item.tx_date)}
+                            </td>
                             <td className="py-3 px-4 text-right font-bold text-slate-800">
                               {formatIdr(item.total_amount)}
                             </td>
@@ -2039,7 +2097,9 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                             <td className="py-3 px-4 text-right font-bold text-rose-600">
                               {formatIdr(item.remaining_amount)}
                             </td>
-                            <td className="py-3 px-4 text-slate-600">{formatMediumDateId(item.due_date)}</td>
+                            <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                              {formatMediumDateId(item.due_date)}
+                            </td>
                             <td className="py-3 px-4 text-center">
                               {item.proof_url || item.payment_proof_attachment ? (
                                 <button
@@ -2065,7 +2125,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                             </td>
                             <td className="py-3 px-4 text-center">
                               <span
-                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold whitespace-nowrap ${
                                   item.status === 'PAID'
                                     ? 'bg-emerald-100 text-emerald-800'
                                     : item.status === 'PARTIAL'
@@ -2076,8 +2136,8 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                                 {item.status === 'PAID'
                                   ? 'Lunas'
                                   : item.status === 'PARTIAL'
-                                  ? 'Sebagian'
-                                  : 'Belum Terima'}
+                                  ? 'Lunas Sebagian'
+                                  : 'Belum Lunas'}
                               </span>
                             </td>
                             <td className="py-3 px-4 text-center">
@@ -2126,6 +2186,18 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                               </div>
                               <div className="font-mono text-[11px] font-bold text-emerald-800">{item.transaction_no}</div>
                             </td>
+                            <td className="py-3 px-4">
+                              {item.ota_booking_number ? (
+                                <span className="font-mono text-[11px] font-bold text-slate-800 bg-slate-100 px-2 py-0.5 rounded-md border border-slate-200">
+                                  {item.ota_booking_number}
+                                </span>
+                              ) : (
+                                <span className="text-slate-300">—</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                              {formatMediumDateId(item.check_in_date || item.tx_date)}
+                            </td>
                             <td className="py-3 px-4 text-right font-bold text-slate-800">
                               {formatIdr(item.total_amount)}
                             </td>
@@ -2135,7 +2207,9 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                             <td className="py-3 px-4 text-right font-bold text-rose-600">
                               {formatIdr(item.remaining_amount)}
                             </td>
-                            <td className="py-3 px-4 text-slate-600">{formatMediumDateId(item.due_date)}</td>
+                            <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                              {formatMediumDateId(item.due_date)}
+                            </td>
                             <td className="py-3 px-4 text-center">
                               {item.proof_url || item.payment_proof_attachment ? (
                                 <button
@@ -2161,7 +2235,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                             </td>
                             <td className="py-3 px-4 text-center">
                               <span
-                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold whitespace-nowrap ${
                                   item.status === 'PAID'
                                     ? 'bg-emerald-100 text-emerald-800'
                                     : item.status === 'PARTIAL'
@@ -2172,8 +2246,8 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                                 {item.status === 'PAID'
                                   ? 'Lunas'
                                   : item.status === 'PARTIAL'
-                                  ? 'Cair Sebagian'
-                                  : 'Belum Cair'}
+                                  ? 'Lunas Sebagian'
+                                  : 'Belum Lunas'}
                               </span>
                             </td>
                             <td className="py-3 px-4 text-center">
@@ -2189,8 +2263,8 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                                     <span>Pencairan</span>
                                   </button>
                                 ) : (
-                                  <span className="text-[11px] font-semibold text-emerald-600 inline-flex items-center gap-1">
-                                    <Check className="w-3.5 h-3.5" /> Sudah Cair
+                                  <span className="text-[11px] font-semibold text-emerald-600 inline-flex items-center gap-1 whitespace-nowrap">
+                                    <Check className="w-3.5 h-3.5" /> Lunas
                                   </span>
                                 )}
                                 <button
@@ -2218,8 +2292,8 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                 </tbody>
                 <tfoot>
                   <tr className="bg-emerald-950/5 font-extrabold text-slate-900 border-t border-slate-200">
-                    <td colSpan={2} className="py-3 px-4">
-                      Total
+                    <td colSpan={piutangCategoryTab === 'GUEST' ? 3 : 4} className="py-3 px-4">
+                      Total ({filteredReceivables.length} transaksi)
                     </td>
                     <td className="py-3 px-4 text-right">
                       {formatIdr(filteredReceivables.reduce((s, i) => s + i.total_amount, 0))}
@@ -2229,7 +2303,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                       {formatIdr(filteredReceivables.reduce((s, i) => s + i.paid_amount, 0))}
                     </td>
                     <td className="py-3 px-4 text-right text-rose-600">
-                      {piutangCategoryTab === 'GUEST' ? 'Belum diterima: ' : 'Belum Cair: '}
+                      {piutangCategoryTab === 'GUEST' ? 'Belum Lunas: ' : 'Belum Lunas: '}
                       {formatIdr(filteredReceivables.reduce((s, i) => s + i.remaining_amount, 0))}
                     </td>
                     <td colSpan={4} />
@@ -2776,17 +2850,23 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {(subledger?.investor_transfers || []).map((tr) => (
-                      <tr key={tr.id}>
-                        <td className="py-2.5 px-4 text-slate-600">{formatMediumDateId(tr.transfer_date)}</td>
-                        <td className="py-2.5 px-4 font-bold text-slate-800">{tr.investor_name}</td>
-                        <td className="py-2.5 px-4 font-semibold text-emerald-800">{tr.source_account}</td>
-                        <td className="py-2.5 px-4 text-slate-500">{tr.notes || '-'}</td>
-                        <td className="py-2.5 px-4 text-right font-bold text-rose-600">
-                          {formatIdr(tr.amount)}
-                        </td>
-                      </tr>
-                    ))}
+                    {(subledger?.investor_transfers || [])
+                      .filter((tr) => {
+                        const tDate = String(tr.transfer_date || '').slice(0, 10);
+                        if (!startDate || !endDate || !tDate) return true;
+                        return tDate >= startDate && tDate <= endDate;
+                      })
+                      .map((tr) => (
+                        <tr key={tr.id}>
+                          <td className="py-2.5 px-4 text-slate-600">{formatMediumDateId(tr.transfer_date)}</td>
+                          <td className="py-2.5 px-4 font-bold text-slate-800">{tr.investor_name}</td>
+                          <td className="py-2.5 px-4 font-semibold text-emerald-800">{tr.source_account}</td>
+                          <td className="py-2.5 px-4 text-slate-500">{tr.notes || '-'}</td>
+                          <td className="py-2.5 px-4 text-right font-bold text-rose-600">
+                            {formatIdr(tr.amount)}
+                          </td>
+                        </tr>
+                      ))}
                   </tbody>
                 </table>
               </div>

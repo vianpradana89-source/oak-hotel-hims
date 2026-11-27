@@ -1080,6 +1080,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
          STRING_AGG(DISTINCT COALESCE(rm.room_number, '') || ' ' || COALESCE(rt.name, ''), ', ') AS room_summary,
          MIN(to_char(r.check_in::date, 'YYYY-MM-DD')) AS check_in,
          MAX(to_char(r.check_out::date, 'YYYY-MM-DD')) AS check_out,
+         MAX(NULLIF(BTRIM(COALESCE(r.referral, b.referral, '')), '')) AS ota_booking_number,
          GREATEST(
            SUM(COALESCE(t.net_amount, 0)),
            MAX(COALESCE(r.total_price, 0)),
@@ -1102,6 +1103,11 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
          AND t.deleted_at IS NULL
          AND r.status = 'CHECKED_OUT'
          AND UPPER(COALESCE(t.payment_status, '')) = 'PAID'
+         AND COALESCE(b.payment_responsibility, 'HOTEL_COLLECT') != 'OTA_COLLECT'
+         AND UPPER(COALESCE(b.booking_channel, '')) != 'OTA'
+         AND UPPER(COALESCE(r.booking_channel, '')) != 'OTA'
+         AND r.ota_source_id IS NULL
+         AND b.ota_source_id IS NULL
          AND EXISTS (
            SELECT 1 FROM payment_transactions pt
            WHERE (pt.transaction_id = t.id OR pt.reservation_id = r.id)
@@ -1113,25 +1119,26 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
          )
        GROUP BY COALESCE(b.bid, r.booking_number, t.transaction_no)
        ORDER BY MAX(r.check_out) DESC
-       LIMIT 100`,
+       LIMIT 200`,
       [ctx.propertyId]
     ),
     pool.query(
       `SELECT
-         b.bid,
-         r.booking_number,
+         COALESCE(b.bid, r.booking_number) AS bid,
+         MAX(r.booking_number) AS booking_number,
+         MAX(NULLIF(BTRIM(COALESCE(r.referral, b.referral, '')), '')) AS ota_booking_number,
          MAX(COALESCE(NULLIF(BTRIM(r.guest_name), ''), NULLIF(BTRIM(b.guest_name_snapshot), ''), 'Tamu OTA')) AS guest_name,
          STRING_AGG(DISTINCT COALESCE(rm.room_number, '') || ' ' || COALESCE(rt.name, ''), ', ') AS room_summary,
          MIN(to_char(r.check_in::date, 'YYYY-MM-DD')) AS check_in,
          MAX(to_char(r.check_out::date, 'YYYY-MM-DD')) AS check_out,
-         COALESCE(
+         MAX(COALESCE(
            NULLIF(BTRIM(os.name), ''),
            NULLIF(BTRIM(b.booking_source), ''),
            NULLIF(BTRIM(r.booking_channel), ''),
            NULLIF(BTRIM(b.booking_channel), ''),
            'OTA'
-         ) AS ota_platform,
-         COALESCE(b.payment_responsibility, 'OTA_COLLECT') AS payment_responsibility,
+         )) AS ota_platform,
+         MAX(COALESCE(b.payment_responsibility, 'OTA_COLLECT')) AS payment_responsibility,
          COALESCE(SUM(r.total_price), 0)::numeric(16,2) AS total_price,
          COALESCE(SUM(r.amount_paid), 0)::numeric(16,2) AS amount_paid,
          COALESCE(SUM(r.remaining_balance), 0)::numeric(16,2) AS remaining_balance,
@@ -1158,7 +1165,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
          AND b.booking_status != 'CANCELLED'
          AND COALESCE(r.discount_percent, 0) < 100
          AND COALESCE(r.payment_status, '') != 'COMPLIMENTARY'
-       GROUP BY b.bid, r.booking_number, os.name, b.booking_source, r.booking_channel, b.booking_channel, b.payment_responsibility
+       GROUP BY COALESCE(b.bid, r.booking_number)
        ORDER BY MAX(r.check_out) DESC
        LIMIT 500`,
       [ctx.propertyId]
@@ -1431,10 +1438,18 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     return { proof_url: null, payment_proof_attachment: null };
   };
 
+  const otaBidsSet = new Set<string>();
+  for (const ota of otaReceivablesRes.rows) {
+    const b = String(ota.bid || ota.booking_number || '').trim();
+    if (b) otaBidsSet.add(b);
+  }
+
   const receivablesItems: Array<{
     id: string;
     source: 'HIMS_RESERVATION' | 'MANUAL' | 'OTA';
     platform?: string;
+    ota_booking_number?: string | null;
+    check_in_date?: string | null;
     raw_id: number | string;
     customer_name: string;
     transaction_no: string;
@@ -1452,12 +1467,14 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
 
   const activePiutangBids = new Set<string>();
   for (const item of ctx.allTimePiutangItems || []) {
+    const bidStr = String(item.bid || '-').trim();
+    if (otaBidsSet.has(bidStr)) continue;
+    if (activePiutangBids.has(bidStr)) continue;
     const total = Math.max(0, Math.round(Number(item.net) || 0));
     const paid = Math.max(0, Math.round(Number(item.paid) || 0));
     const remaining = Math.max(0, Math.round(Number(item.remaining) || 0));
     const status: 'UNPAID' | 'PARTIAL' | 'PAID' =
       remaining <= 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID';
-    const bidStr = String(item.bid || '-');
     const recId = `HIMS-AR-${bidStr}`;
     const proofMeta = resolveReceivableProof(recId, bidStr);
     activePiutangBids.add(bidStr);
@@ -1468,6 +1485,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       customer_name: String(item.guest_name || '-'),
       transaction_no: bidStr,
       tx_date: String(item.tx_date || item.check_in || ''),
+      check_in_date: item.check_in ? String(item.check_in) : String(item.tx_date || ''),
       due_date: item.check_out || null,
       room_summary: String(item.room_summary || ''),
       total_amount: total,
@@ -1481,12 +1499,14 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
   }
 
   for (const sItem of settledHimsArRes.rows) {
-    const bidStr = String(sItem.bid || '-');
+    const bidStr = String(sItem.bid || '-').trim();
+    if (otaBidsSet.has(bidStr)) continue;
     if (activePiutangBids.has(bidStr)) continue;
     const total = Math.max(0, Math.round(Number(sItem.net_amount) || 0));
     if (total <= 0) continue;
     const recId = `HIMS-AR-${bidStr}`;
     const proofMeta = resolveReceivableProof(recId, bidStr);
+    activePiutangBids.add(bidStr);
     receivablesItems.push({
       id: recId,
       source: 'HIMS_RESERVATION',
@@ -1494,6 +1514,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       customer_name: String(sItem.guest_name || '-'),
       transaction_no: bidStr,
       tx_date: String(sItem.check_in || ''),
+      check_in_date: sItem.check_in ? String(sItem.check_in) : null,
       due_date: sItem.check_out || null,
       room_summary: String(sItem.room_summary || '').trim(),
       total_amount: total,
@@ -1525,6 +1546,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       customer_name: String(mr.customer_name || '-'),
       transaction_no: String(mr.transaction_no || `PTG-${mr.id}`),
       tx_date: String(mr.tx_date || ''),
+      check_in_date: String(mr.tx_date || ''),
       due_date: mr.due_date || null,
       total_amount: total,
       paid_amount: status === 'PAID' ? total : paid,
@@ -1536,9 +1558,11 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     });
   }
 
+  const seenOtaBids = new Set<string>();
   for (const ota of otaReceivablesRes.rows) {
-    const bidStr = String(ota.bid || ota.booking_number || '-');
-    if (activePiutangBids.has(bidStr)) continue;
+    const bidStr = String(ota.bid || ota.booking_number || '-').trim();
+    if (seenOtaBids.has(bidStr)) continue;
+    seenOtaBids.add(bidStr);
     const total = Math.max(0, Math.round(Number(ota.total_price) || 0));
     const paid = Math.max(0, Math.round(Number(ota.amount_paid) || 0));
     const remaining = Math.max(0, Math.round(Number(ota.remaining_balance) || (total - paid)));
@@ -1551,10 +1575,12 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       id: recId,
       source: 'OTA',
       platform,
+      ota_booking_number: ota.ota_booking_number ? String(ota.ota_booking_number).trim() : null,
+      check_in_date: ota.check_in ? String(ota.check_in) : String(ota.tx_date || ''),
       raw_id: bidStr,
       customer_name: String(ota.guest_name || '-'),
       transaction_no: bidStr,
-      tx_date: String(ota.tx_date || ota.check_in || ''),
+      tx_date: String(ota.check_in || ota.tx_date || ''),
       due_date: ota.check_out || null,
       room_summary: String(ota.room_summary || '').trim(),
       total_amount: total,

@@ -383,6 +383,8 @@ export interface AccountingReceivableItem {
   id: string;
   source: 'HIMS_RESERVATION' | 'MANUAL' | 'OTA';
   platform?: string;
+  ota_booking_number?: string | null;
+  check_in_date?: string | null;
   raw_id: number | string;
   customer_name: string;
   transaction_no: string;

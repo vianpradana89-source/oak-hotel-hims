@@ -177,30 +177,31 @@ Sub-Tampilan: **Akuntansi &rarr; Piutang**
 Sesuai standar operasional perhotelan bintang 5 (*Uniform System of Accounts for the Lodging Industry / USALI*), pengelolaan piutang di OAK HIMS dibagi menjadi 2 kategori utama melalui tab pemisah:
 
 ##### 1. Tab `Piutang Tamu & Korporat` (Guest Ledger & Piutang Manual)
-Digunakan untuk mengelola tagihan menginap yang belum diselesaikan saat tamu check-out atau ditagihkan ke pihak ketiga:
-- **Sheet Piutang HIMS (Otomatis)**: Otomatis menarik seluruh reservasi tamu umum yang telah berstatus *Check-Out* namun masih memiliki sisa tagihan belum lunas.
+Digunakan untuk mengelola tagihan menginap tamu umum/korporat (di luar OTA) yang belum diselesaikan saat tamu check-out atau ditagihkan ke pihak ketiga:
+- **Sheet Piutang HIMS (Otomatis)**: Otomatis menarik seluruh reservasi tamu non-OTA yang telah berstatus *Check-Out* namun masih memiliki sisa tagihan belum lunas, lengkap dengan kolom **Tanggal** (Check-In/Transaksi) dan **Jatuh Tempo**.
 - **Direct Bill Perusahaan / Instansi Pemerintah**: Kamar yang dibebankan ke Surat Perintah Kerja (SPK) / *Guarantee Letter* (GL) instansi yang jatuh tempo pembayarannya 14–30 hari setelah tamu selesai menginap.
 - **+ Tambah Piutang Manual**: Tombol untuk mencatat piutang non-kamar atau tagihan kerja sama eksternal secara manual.
+- **Filter Periode & 3 Tab Status (`Belum Lunas`, `Lunas Sebagian`, `Lunas`)**: Data piutang mengikuti filter periode tanggal di kanan atas (*Bulan Ini*, *Bulan Lalu*, *Semua Waktu*, dll.) dan dikelompokkan ke dalam 3 tab status: **Belum Lunas**, **Lunas Sebagian**, dan **Lunas**.
 
 **Langkah Penerimaan Pembayaran Piutang Tamu / Korporat:**
-1. Klik tab **Piutang Tamu & Korporat**.
-2. Filter status berdasarkan **Semua**, **Belum Terima**, **Sebagian**, atau **Lunas**, atau gunakan kolom pencarian.
+1. Klik tab **Piutang Tamu & Korporat** (secara bawaan membuka tab status **Belum Lunas**).
+2. Pilih tab status **Belum Lunas**, **Lunas Sebagian**, atau **Lunas**, atau gunakan kolom pencarian.
 3. Klik tombol centang hijau (**Terima Pembayaran Piutang**) pada kolom **Aksi**.
 4. Masukkan nominal yang diterima, metode pembayaran (*Transfer Bank* sebagai pilihan utama, *Cash / Tunai*, atau *QRIS*), serta unggah foto/PDF bukti transfer pada kolom **Upload Bukti Bayar**.
-5. Klik **Konfirmasi Pembayaran**. Status langsung terbarui secara instan menjadi **Lunas** (atau **Sebagian**), dan dokumen bukti transfer dapat dilihat kembali kapan saja melalui tombol **Bukti** pada kolom **Bukti Bayar** di tabel.
+5. Klik **Konfirmasi Pembayaran**. Transaksi secara otomatis dan instan berpindah ke tab **Lunas** (jika dibayar penuh) atau ke tab **Lunas Sebagian** (jika dibayar bertahap), dan dokumen bukti transfer dapat dilihat kembali melalui tombol **Bukti** pada kolom **Bukti Bayar**.
 6. Apabila terdapat data transaksi piutang yang perlu dihapus secara menyeluruh, klik tombol ikon tempat sampah merah (**Hapus Transaksi & Riwayat**) pada kolom **Aksi** lalu konfirmasi penghapusan. Seluruh riwayat transaksi yang bersangkutan akan terhapus dari daftar piutang, laporan transaksi, dan laporan penjualan.
 
 ##### 2. Tab `Piutang OTA (Online Travel Agent)` (City Ledger OTA)
 Khusus untuk menampung dan merekonsiliasi pembayaran reservasi dari platform agen perjalanan daring (Agoda, Trip.com, Traveloka, Booking.com, Tiket.com, dll.) dengan skema penagihan **Ditanggung OTA (OTA Collect)**:
-- **Penarikan Otomatis**: Menampilkan seluruh reservasi tamu OTA yang telah selesai menginap (*Check-Out*) namun dana hasil penjualan kamarnya belum dicairkan (*disbursement / payout*) oleh pihak OTA ke rekening hotel.
-- **Badge Indikator Belum Cair**: Menampilkan jumlah reservasi OTA yang belum dicairkan secara *real-time* pada label tab atas.
-- **Filter Platform OTA**: Dilengkapi tombol filter khusus platform (`Semua OTA`, `Agoda`, `Trip.com`, `Traveloka`, dll.) untuk mempermudah rekonsiliasi saat jadwal pencairan mingguan/bulanan dari masing-masing OTA masuk.
+- **Penarikan Otomatis & Pemisahan Murni**: Menampilkan khusus reservasi tamu OTA yang telah selesai menginap (*Check-Out*), lengkap dengan kolom **Platform OTA & BID**, **No. Booking OTA** (nomor voucher/referensi asli dari OTA), **Tanggal** (Check-In), dan **Tgl Check-Out**.
+- **3 Tab Status Otomatis (`Belum Lunas`, `Lunas Sebagian`, `Lunas`)**: Transaksi yang belum cair berada di tab **Belum Lunas**. Saat dicairkan sebagian, transaksi otomatis pindah ke tab **Lunas Sebagian**, dan saat dicairkan penuh otomatis pindah ke tab **Lunas**.
+- **Filter Periode & Platform OTA**: Mengikuti filter periode tanggal (*Bulan Ini*, *Bulan Lalu*, *Semua Waktu*, dll.) serta dilengkapi tombol filter khusus platform (`Semua OTA`, `Agoda`, `Trip.com`, `Traveloka`, dll.).
 - **Kolom Bukti Bayar & Aksi Hapus**: Menyediakan kolom **Bukti Bayar** untuk melihat atau mengunggah ulang file bukti transfer pencairan OTA, serta tombol ikon hapus (**Hapus Transaksi & Riwayat**) di kolom **Aksi** untuk menghapus transaksi beserta seluruh riwayat yang bersangkutan dari laporan transaksi, laporan penjualan, dan kalender kamar.
 
 **Langkah Mencatat Pencairan Dana OTA (Disbursement):**
 1. Klik tab **Piutang OTA (Online Travel Agent)**.
-2. Pilih filter platform OTA yang sedang mencairkan dana (misal: *Trip.com* atau *Agoda*) dan tentukan status (*Semua Status*, *Belum Cair*, *Cair Sebagian*, atau *Lunas*).
-3. Cari nama tamu atau nomor booking (BID) sesuai rincian *remittance statement* / rekening koran dari OTA.
+2. Pilih filter platform OTA yang sedang mencairkan dana (misal: *Trip.com* atau *Agoda*) pada tab status **Belum Lunas** (atau **Lunas Sebagian**).
+3. Cari nama tamu, nomor BID, atau **No. Booking OTA** sesuai rincian *remittance statement* / rekening koran dari OTA.
 4. Klik tombol **Pencairan** (ikon centang hijau) pada kolom **Aksi**.
 5. Pada jendela modal **Catat Pencairan Dana OTA**:
    - Sistem otomatis menampilkan nama platform OTA, nomor BID, nama tamu, dan sisa dana yang harus dicairkan.
@@ -208,7 +209,7 @@ Khusus untuk menampung dan merekonsiliasi pembayaran reservasi dari platform age
    - **Metode Pembayaran**: Otomatis terisi **Transfer Bank** secara bawaan (*default*), atau dapat disesuaikan ke *Cash / Tunai* / *QRIS*.
    - **Upload Bukti Bayar**: Unggah bukti transfer atau mutasi rekening koran pencairan OTA.
 6. Klik **Konfirmasi Pembayaran**.
-   - Status pencairan pada tabel langsung berubah secara instan menjadi **Lunas** (atau **Cair Sebagian** jika dibayarkan bertahap) tanpa jeda tunggu.
+   - Transaksi secara instan berpindah ke tab **Lunas** (atau tab **Lunas Sebagian** jika dibayarkan bertahap) tanpa jeda tunggu.
    - File bukti transfer yang diunggah langsung dapat dilihat melalui tombol **Bukti** pada kolom **Bukti Bayar** di tabel.
    - Transaksi reservasi otomatis terbarui menjadi lunas dan tercatat di audit log keuangan.
 
