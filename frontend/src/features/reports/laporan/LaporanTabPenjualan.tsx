@@ -51,6 +51,7 @@ export type SalesReportMode =
   | 'penjualan_kamar'
   | 'overnight_vs_dayuse'
   | 'penjualan_item'
+  | 'penjualan_minibar'
   | 'sumber_penjualan'
   | 'sumber_transaksi'
   | 'laba_rugi'
@@ -84,6 +85,11 @@ export const SALES_MODE_OPTIONS: {
   {
     value: 'penjualan_item',
     label: 'Laporan Penjualan Item',
+    icon: <IconPackage className="w-3.5 h-3.5" />,
+  },
+  {
+    value: 'penjualan_minibar',
+    label: 'Laporan Penjualan Minibar',
     icon: <IconPackage className="w-3.5 h-3.5" />,
   },
   {
@@ -145,7 +151,7 @@ export interface LaporanTabPenjualanProps {
 
 interface UnifiedSaleRow {
   key: string;
-  source: 'POS' | 'KAMAR';
+  source: 'POS' | 'KAMAR' | 'MINIBAR';
   bookingOrOrderNo: string;
   txDate: string;
   txDisplayDate: string;
@@ -177,6 +183,8 @@ function formatShortStatusBadge(source: 'POS' | 'KAMAR', rawStatus: string, isCo
     return 'BO';
   }
   if (u === 'PAID' || u === 'COMPLETED' || u === 'CLOSED' || u === 'SELESAI') return 'Selesai';
+  if (u === 'PARTIAL' || u === 'PARTIALLY_PAID') return 'Sebagian';
+  if (u === 'UNPAID') return 'Belum Bayar';
   return rawStatus || 'Selesai';
 }
 
@@ -229,18 +237,21 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
     const grossTotal = netTotal + disc;
     const hpp = Number(i.total_hpp) || 0;
     const isComp = Boolean(i.is_complimentary);
-    const amountPaid = isComp ? 0 : netTotal;
-    const profit = amountPaid - hpp;
+    const uStatus = String(i.payment_status || '').toUpperCase();
+    const isUnpaid = uStatus === 'UNPAID';
+    const amountPaid = isComp ? 0 : isUnpaid ? 0 : netTotal;
+    const profit = isComp ? 0 : amountPaid - hpp;
+    const isMinibar = String(i.sale_source || '').toUpperCase() === 'MINIBAR';
     const statusBadge = formatShortStatusBadge('POS', i.payment_status, isComp);
 
     return {
-      key: `pos-${i.order_item_id}`,
-      source: 'POS',
+      key: `${isMinibar ? 'mb' : 'pos'}-${i.order_item_id}`,
+      source: isMinibar ? 'MINIBAR' : 'POS',
       bookingOrOrderNo: i.booking_or_order_no,
       txDate: i.tx_date,
       txDisplayDate: i.tx_datetime || i.tx_date,
-      customerName: i.customer_name || 'Walk-In POS',
-      itemName: `${i.item_name} (x${qty})`,
+      customerName: i.customer_name || (isMinibar ? 'Tamu Kamar' : 'Walk-In POS'),
+      itemName: `${isMinibar ? '[Minibar] ' : ''}${i.item_name} (x${qty})`,
       roomLabel: i.room_or_table && i.room_or_table !== '-' ? i.room_or_table : '-',
       durationOrQty: `${qty} item`,
       grossTotal,
@@ -262,17 +273,17 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
   const unifiedRoomRows: UnifiedSaleRow[] = roomSales.map((r) => {
     const netTotal = Number(r.total_price) || 0;
     const disc = Number(r.discount_amount) || 0;
-    const grossTotal = netTotal;
+    const isComp = Boolean(r.is_complimentary);
+    const grossTotal = isComp ? netTotal : netTotal + disc;
     const paidRaw = Number(r.amount_paid) || 0;
     const remRaw = Number(r.remaining_balance) || 0;
-    const isComp = Boolean(r.is_complimentary);
     const isOtaCollect = String(r.payment_method || '').toUpperCase().includes('OTA COLLECT');
     const amountPaid = isComp
       ? 0
-      : paidRaw > 0
-      ? Math.min(grossTotal, paidRaw)
       : remRaw <= 0 || isOtaCollect
-      ? grossTotal
+      ? netTotal
+      : paidRaw > 0
+      ? Math.min(netTotal, paidRaw)
       : 0;
     const nights = Number(r.period_nights ?? r.nights) || 1;
     const totalStayNights = Number(r.total_stay_nights ?? r.nights) || nights;
@@ -316,7 +327,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       paymentEvidenceId: r.payment_evidence_id ?? null,
       hpp: 0,
       unitPrice: roomRate,
-      profit: isComp ? 0 : grossTotal,
+      profit: isComp ? 0 : netTotal,
       isComplimentary: isComp,
       estimatedCompValue: Number(r.estimated_comp_value) || 0,
     };
@@ -378,10 +389,12 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
     return <SubViewLaporanPpn data={data} />;
   }
 
-  // Table-based views: rincian_penjualan, penjualan_kamar, penjualan_item, complimentary_only, discounted_only
+  // Table-based views: rincian_penjualan, penjualan_kamar, penjualan_item, penjualan_minibar, complimentary_only, discounted_only
   let modeRows: UnifiedSaleRow[] = [];
   if (reportMode === 'penjualan_item') {
-    modeRows = unifiedPosRows;
+    modeRows = unifiedPosRows.filter((r) => r.source === 'POS');
+  } else if (reportMode === 'penjualan_minibar') {
+    modeRows = unifiedPosRows.filter((r) => r.source === 'MINIBAR');
   } else if (reportMode === 'penjualan_kamar') {
     modeRows = unifiedRoomRows;
   } else if (reportMode === 'complimentary_only') {
@@ -491,11 +504,24 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       return dir === 'asc' ? va.localeCompare(vb, 'id-ID') : vb.localeCompare(va, 'id-ID');
     });
 
+  const commercialRows = filteredRows.filter((r) => !r.isComplimentary);
   const totalTxCount = filteredRows.length;
-  const totalGrossAmount = filteredRows.reduce((s, r) => s + r.grossTotal, 0);
-  const totalPaidAmount = filteredRows.reduce((s, r) => s + r.amountPaid, 0);
+  const totalGrossAmount = commercialRows.reduce((s, r) => s + r.grossTotal, 0);
+  const totalPaidAmount = commercialRows.reduce((s, r) => s + r.amountPaid, 0);
   const totalHppAmount = filteredRows.reduce((s, r) => s + r.hpp, 0);
-  const totalProfitAmount = filteredRows.reduce((s, r) => s + r.profit, 0);
+  const totalProfitAmount = commercialRows.reduce((s, r) => s + r.profit, 0);
+  const isFiltered = Boolean(q) || Object.keys(columnFilters).length > 0 || reportMode !== 'rincian_penjualan';
+  const displayedDiscountTotal = isFiltered
+    ? commercialRows.reduce((s, r) => s + r.discountAmount, 0)
+    : totalDiscountAmount;
+  const totalNetAmount = Math.max(0, totalGrossAmount - displayedDiscountTotal);
+  const totalUnpaidAmount = Math.max(0, totalNetAmount - totalPaidAmount);
+  const displayedCompCount = isFiltered
+    ? filteredRows.filter((r) => r.isComplimentary).length
+    : allCompTotalCount;
+  const displayedCompEstValue = isFiltered
+    ? filteredRows.filter((r) => r.isComplimentary).reduce((s, r) => s + r.estimatedCompValue, 0)
+    : allCompEstValue;
 
   const handleCopyBid = (bid: string) => {
     if (navigator?.clipboard) {
@@ -505,7 +531,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
     setTimeout(() => setCopiedBid((prev) => (prev === bid ? null : prev)), 1500);
   };
 
-  const isPosItemOnlyView = reportMode === 'penjualan_item';
+  const isPosItemOnlyView = reportMode === 'penjualan_item' || reportMode === 'penjualan_minibar';
   const isRoomOnlyView = reportMode === 'penjualan_kamar';
 
   const colVals = (colKey: string) => modeRows.map((r) => getColumnDisplayValue(r, colKey));
@@ -550,8 +576,8 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
         )}
       </div>
 
-      {/* 7 KPI Cards (Total Transaksi, Total Biaya, Total Diskon, Jumlah Bayar, Total HPP, Total Laba, Complimentary) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-7 gap-3">
+      {/* 8 KPI Cards (Total Transaksi, Total Biaya, Total Diskon, Jumlah Bayar, Sisa Piutang, Total HPP, Total Laba, Complimentary) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-4 2xl:grid-cols-8 gap-3">
         <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs min-w-0">
           <div className="text-[11px] text-slate-500 font-medium truncate">Total Transaksi</div>
           <div className="text-lg font-extrabold text-slate-900 mt-1 tabular-nums truncate">
@@ -563,6 +589,9 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
           <div className="text-lg font-extrabold text-emerald-700 mt-1 tabular-nums truncate">
             {formatIdr(totalGrossAmount)}
           </div>
+          <div className="text-[10px] text-slate-500 mt-0.5 truncate">
+            Net: {formatIdr(totalNetAmount)} (setelah diskon)
+          </div>
         </div>
         <div className="bg-purple-50/60 border border-purple-200 rounded-xl p-3.5 shadow-xs min-w-0">
           <div className="flex items-center gap-1 text-[11px] text-purple-800 font-semibold">
@@ -570,16 +599,30 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
             <span className="truncate">Total Diskon</span>
           </div>
           <div className="text-base font-extrabold text-purple-900 mt-1 tabular-nums truncate">
-            {formatIdr(totalDiscountAmount)}
+            {formatIdr(displayedDiscountTotal)}
           </div>
           <div className="text-[10px] text-purple-700 mt-0.5 truncate">
-            Kmr: {formatIdr(roomDiscountTotal)} • POS: {formatIdr(posDiscountTotal)}
+            {isFiltered
+              ? 'Diskon data terpilih'
+              : `Kmr: ${formatIdr(roomDiscountTotal)} • POS: ${formatIdr(posDiscountTotal)}`}
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs min-w-0">
           <div className="text-[11px] text-slate-500 font-medium truncate">Jumlah Bayar</div>
           <div className="text-lg font-extrabold text-emerald-700 mt-1 tabular-nums truncate">
             {formatIdr(totalPaidAmount)}
+          </div>
+          <div className="text-[10px] text-emerald-600 mt-0.5 truncate">
+            Sudah Diterima / Lunas
+          </div>
+        </div>
+        <div className="bg-amber-50/60 border border-amber-300 rounded-xl p-3.5 shadow-xs min-w-0">
+          <div className="text-[11px] text-amber-800 font-semibold truncate">Sisa Piutang</div>
+          <div className="text-lg font-extrabold text-amber-900 mt-1 tabular-nums truncate">
+            {formatIdr(totalUnpaidAmount)}
+          </div>
+          <div className="text-[10px] text-amber-700 mt-0.5 truncate">
+            Belum Bayar / Piutang
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs min-w-0">
@@ -600,10 +643,12 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
             <span className="truncate">Complimentary</span>
           </div>
           <div className="text-base font-extrabold text-amber-900 mt-1 tabular-nums truncate">
-            {allCompTotalCount} transaksi
+            {displayedCompCount} transaksi
           </div>
           <div className="text-[10px] text-amber-700 mt-0.5 truncate">
-            Kmr: {allCompRoomCount} • POS: {allCompPosCount} (Est. {formatIdr(allCompEstValue)})
+            {isFiltered
+              ? `Terpilih: ${displayedCompCount} (Est. ${formatIdr(displayedCompEstValue)})`
+              : `Kmr: ${allCompRoomCount} • POS: ${allCompPosCount} (Est. ${formatIdr(allCompEstValue)})`}
           </div>
         </div>
       </div>
@@ -640,6 +685,14 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                     allValues={colVals('customerName')}
                     activeSelected={columnFilters.customerName?.selectedValues}
                     activeSort={activeSortCol?.col === 'customerName' ? activeSortCol.dir : null}
+                    onApply={handleApplyColFilter}
+                  />
+                  <ColumnFilterHeader
+                    columnKey="roomLabel"
+                    label="Kamar / Meja"
+                    allValues={colVals('roomLabel')}
+                    activeSelected={columnFilters.roomLabel?.selectedValues}
+                    activeSort={activeSortCol?.col === 'roomLabel' ? activeSortCol.dir : null}
                     onApply={handleApplyColFilter}
                   />
                   <ColumnFilterHeader
@@ -709,7 +762,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
               <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
                 {filteredRows.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="py-10 text-center text-slate-400">
+                    <td colSpan={11} className="py-10 text-center text-slate-400">
                       Tidak ada data penjualan item pada filter ini
                     </td>
                   </tr>
@@ -740,6 +793,9 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                       </td>
                       <td className="py-2.5 px-3 font-semibold text-blue-700">
                         {row.customerName}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                        {row.roomLabel}
                       </td>
                       <td className="py-2.5 px-3 text-slate-800">{row.itemName}</td>
                       <td className="py-2.5 px-3 text-right tabular-nums text-orange-600">
@@ -1022,7 +1078,9 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                               ? 'bg-emerald-100 text-emerald-800'
                               : row.statusBadge === 'CI'
                               ? 'bg-blue-100 text-blue-800'
-                              : 'bg-amber-100 text-amber-800'
+                              : row.statusBadge === 'Sebagian' || row.statusBadge === 'PARTIAL'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-rose-100 text-rose-800'
                           }`}
                         >
                           {row.statusBadge}

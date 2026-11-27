@@ -1099,11 +1099,12 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       `SELECT
          b.bid,
          r.booking_number,
-         MAX(COALESCE(NULLIF(BTRIM(r.guest_name), ''), NULLIF(BTRIM(t.party_name), ''), 'Tamu OTA')) AS guest_name,
+         MAX(COALESCE(NULLIF(BTRIM(r.guest_name), ''), NULLIF(BTRIM(b.guest_name_snapshot), ''), 'Tamu OTA')) AS guest_name,
          STRING_AGG(DISTINCT COALESCE(rm.room_number, '') || ' ' || COALESCE(rt.name, ''), ', ') AS room_summary,
          MIN(to_char(r.check_in::date, 'YYYY-MM-DD')) AS check_in,
          MAX(to_char(r.check_out::date, 'YYYY-MM-DD')) AS check_out,
          COALESCE(
+           NULLIF(BTRIM(os.name), ''),
            NULLIF(BTRIM(b.booking_source), ''),
            NULLIF(BTRIM(r.booking_channel), ''),
            NULLIF(BTRIM(b.booking_channel), ''),
@@ -1117,7 +1118,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
          MAX(to_char(r.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD')) AS tx_date
        FROM reservations r
        JOIN bookings b ON b.id = r.booking_id
-       LEFT JOIN transactions t ON t.reservation_id = r.id AND t.transaction_type = 'SALE' AND t.deleted_at IS NULL
+       LEFT JOIN ota_sources os ON os.id = COALESCE(r.ota_source_id, b.ota_source_id)
        LEFT JOIN rooms rm ON rm.id = r.room_id
        LEFT JOIN room_types rt ON rt.id = COALESCE(rm.room_type_id, r.booked_room_type_id_snapshot)
        WHERE b.property_id = $1
@@ -1136,7 +1137,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
          AND b.booking_status != 'CANCELLED'
          AND COALESCE(r.discount_percent, 0) < 100
          AND COALESCE(r.payment_status, '') != 'COMPLIMENTARY'
-       GROUP BY b.bid, r.booking_number, b.booking_source, r.booking_channel, b.booking_channel, b.payment_responsibility
+       GROUP BY b.bid, r.booking_number, os.name, b.booking_source, r.booking_channel, b.booking_channel, b.payment_responsibility
        ORDER BY MAX(r.check_out) DESC
        LIMIT 500`,
       [ctx.propertyId]

@@ -299,11 +299,11 @@ Tab Penjualan menyediakan dropdown sub-mode untuk membedah sumber pendapatan:
 
 ##### Ringkasan Kartu Metrik (KPI) Penjualan & Rekonsiliasi Kas/Piutang:
 Header Tab Penjualan dilengkapi 8 kartu indikator finansial:
-1. **Total Transaksi**: Akumulasi seluruh transaksi (kamar menginap, pesanan F&B POS, dan minibar).
-2. **Total Biaya**: Total tagihan kotor (*Gross Revenue*) sebelum potongan diskon.
-3. **Total Diskon**: Akumulasi potongan harga kamar dan promo POS.
-4. **Jumlah Bayar**: Uang riil yang **sudah diterima / disetor lunas** (*Realized Cash / Bank / QRIS*).
-5. **Sisa Piutang**: Tagihan yang **belum dibayarkan / piutang berjalan** (misal: reservasi OTA Collect yang menunggu pencairan dana Agoda/Trip.com atau tagihan kamar walk-in belum lunas).
+1. **Total Transaksi**: Akumulasi seluruh transaksi pada tampilan aktif (kamar menginap, pesanan F&B POS, dan minibar).
+2. **Total Biaya**: Total tagihan kotor (*Gross Revenue*) sebelum potongan diskon, dilengkapi rincian nilai bersih (*Net: Rp ... setelah diskon*).
+3. **Total Diskon**: Akumulasi potongan harga kamar dan promo POS. Kartu ini beradaptasi secara dinamis mengikuti filter aktif (misalnya saat memfilter *Laporan Penjualan Item* atau menyaring nama tamu tertentu).
+4. **Jumlah Bayar**: Uang riil yang **sudah diterima / disetor lunas** (*Realized Cash / Bank / QRIS*), termasuk kamar jaminan voucher OTA (*OTA Collect Settled*).
+5. **Sisa Piutang**: Tagihan tamu yang **belum dibayarkan / piutang kasir berjalan** (misal: tamu menginap belum melunasi selisih kamar/tambahan resto).
 6. **Total HPP**: Beban pokok penjualan dari master produk/menu makanan.
 7. **Total Laba**: Estimasi laba kotor operasional (*Net Sales - Total HPP*).
 8. **Complimentary**: Jumlah transaksi kamar atau produk gratis untuk promosi/relasi hotel.
@@ -312,7 +312,9 @@ Header Tab Penjualan dilengkapi 8 kartu indikator finansial:
 > **Rumus Rekonsiliasi Finansial Laporan Penjualan**:
 > $$\text{Total Biaya (Gross)} - \text{Total Diskon} = \text{Penjualan Bersih (Net)}$$
 > $$\text{Penjualan Bersih (Net)} = \text{Jumlah Bayar (Kas Diterima)} + \text{Sisa Piutang (Belum Lunas)}$$
-> Nilai *Jumlah Bayar* dan *Sisa Piutang* selalu berpasangan secara klop dengan *Net Tagihan*. Ketika pencairan OTA dicatat via **+ Catat Pelunasan**, angka otomatis berpindah dari *Sisa Piutang* ke *Jumlah Bayar*.
+> Nilai *Jumlah Bayar* dan *Sisa Piutang* selalu klop secara matematis dengan *Net Tagihan*.
+> - **Sinkronisasi Status Pesanan POS & Folio**: Pesanan F&B POS yang dibebankan ke kamar (*Billed to Room*) otomatis berstatus **Selesai (Hijau)** saat tamu melunasi pesanan via QRIS/Tunai/Transfer di kasir atau saat tamu menyelesaikan proses Check-Out di Front Office.
+> - **Warna Status Transaksi**: **Selesai / CO** (*Hijau*), **CI / Menginap** (*Biru*), **Sebagian / PARTIAL** (*Kuning*), dan **Belum Bayar** (*Merah*).
 
 ##### ATURAN EMAS: Perbedaan Laporan Penjualan Minibar vs POS Walk-In
 > [!IMPORTANT]

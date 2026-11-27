@@ -746,18 +746,34 @@ export function createReportsRouter(pool: Pool): Router {
               'Cash'
             ) AS payment_method,
             CASE
-              -- Jika order POS dibebankan ke kamar (BILLED_TO_ROOM), status pembayarannya mengikuti pelunasan reservasi kamar
+              -- 1. Jika transaksi t atau po sendiri sudah PAID / COMPLETED / CLOSED / SETTLED
+              WHEN UPPER(COALESCE(t.payment_status, '')) = 'PAID'
+                OR UPPER(COALESCE(po.status, '')) IN ('PAID', 'COMPLETED', 'CLOSED', 'SETTLED')
+              THEN 'PAID'
+              -- 2. Jika ada payment_transactions SUCCESS untuk transaksi t
+              WHEN EXISTS (
+                SELECT 1 FROM payment_transactions pt
+                WHERE pt.transaction_id = t.id
+                  AND pt.status = 'SUCCESS'
+              ) THEN 'PAID'
+              -- 3. Jika order POS dibebankan ke kamar (BILLED_TO_ROOM)
               WHEN UPPER(COALESCE(po.status, '')) = 'BILLED_TO_ROOM' AND r.id IS NOT NULL THEN
                 CASE
+                  -- Jika tamu kamar sudah check-out (tagihan folio diselesaikan di resepsionis)
+                  WHEN UPPER(COALESCE(r.status, r.stay_status, '')) IN ('CHECKED_OUT', 'CO') THEN 'PAID'
+                  -- Jika reservasi kamar sudah berstatus PAID dan sisa tagihan <= 0
                   WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
                     AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
                   THEN 'PAID'
-                  ELSE COALESCE(NULLIF(BTRIM(r.payment_status), ''), 'UNPAID')
+                  -- Jika reservasi adalah OTA_COLLECT, dan POS item ini memiliki metode bayar valid non-piutang
+                  WHEN (
+                    UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT'
+                    OR UPPER(COALESCE(b.booking_channel, r.booking_channel, b.channel, b.booking_source, '')) LIKE '%OTA%'
+                  ) AND UPPER(COALESCE(t.payment_status, '')) NOT IN ('UNPAID')
+                    AND UPPER(COALESCE(t.payment_method, '')) NOT IN ('BELUM BAYAR / PIUTANG', 'UNPAID', '')
+                  THEN 'PAID'
+                  ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), NULLIF(BTRIM(r.payment_status), ''), 'UNPAID')
                 END
-              -- Jika order POS sudah dibayar langsung (CASH, QRIS, TRANSFER, dll) atau SALE transaction PAID
-              WHEN UPPER(COALESCE(po.status, '')) IN ('PAID', 'COMPLETED', 'CLOSED')
-                OR UPPER(COALESCE(t.payment_status, '')) = 'PAID' THEN
-                'PAID'
               -- Fallback untuk status lainnya
               ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), NULLIF(BTRIM(po.status), ''), 'PAID')
             END AS payment_status,
@@ -984,10 +1000,21 @@ export function createReportsRouter(pool: Pool): Router {
               'Tagihan Kamar'
             ) AS payment_method,
             CASE
+              WHEN UPPER(COALESCE(t.payment_status, '')) = 'PAID' THEN 'PAID'
+              WHEN EXISTS (
+                SELECT 1 FROM payment_transactions pt
+                WHERE (pt.transaction_id = t.id OR (t.reservation_id IS NOT NULL AND pt.reservation_id = t.reservation_id AND pt.transaction_type IN ('PAYMENT', 'CORRECTION_REPLACEMENT')))
+                  AND pt.status = 'SUCCESS'
+              ) AND UPPER(COALESCE(t.payment_status, '')) NOT IN ('UNPAID') THEN 'PAID'
               WHEN t.reservation_id IS NOT NULL AND r.id IS NOT NULL THEN
                 CASE
-                  WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
-                    OR UPPER(COALESCE(t.payment_status, '')) = 'PAID'
+                  WHEN UPPER(COALESCE(r.status, r.stay_status, '')) IN ('CHECKED_OUT', 'CO') THEN 'PAID'
+                  WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN 'PAID'
+                  WHEN (
+                    UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT'
+                    OR UPPER(COALESCE(b.booking_channel, r.booking_channel, b.channel, b.booking_source, '')) LIKE '%OTA%'
+                  ) AND UPPER(COALESCE(t.payment_status, '')) NOT IN ('UNPAID')
+                    AND UPPER(COALESCE(t.payment_method, '')) NOT IN ('BELUM BAYAR / PIUTANG', 'UNPAID', '')
                   THEN 'PAID'
                   ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), NULLIF(BTRIM(r.payment_status), ''), 'PAID')
                 END
@@ -1310,9 +1337,21 @@ export function createReportsRouter(pool: Pool): Router {
             )::numeric(14,2) AS full_discount_amount,
             COALESCE(r.discount_percent, 0)::numeric(5,2) AS discount_percent,
             COALESCE(NULLIF(BTRIM(r.discount_reason), ''), NULLIF(BTRIM(b.global_discount_reason), ''), '') AS discount_reason,
-            COALESCE(r.amount_paid, 0)::numeric(14,2) AS full_amount_paid,
-            COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0)))::numeric(14,2) AS full_remaining_balance,
-            COALESCE(r.payment_status, 'UNPAID') AS payment_status,
+            CASE
+              WHEN UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT'
+              THEN GREATEST(0, COALESCE(NULLIF(r.total_price, 0), 0))
+              ELSE COALESCE(r.amount_paid, 0)
+            END::numeric(14,2) AS full_amount_paid,
+            CASE
+              WHEN UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT'
+              THEN 0
+              ELSE COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0)))
+            END::numeric(14,2) AS full_remaining_balance,
+            CASE
+              WHEN UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT'
+              THEN 'PAID'
+              ELSE COALESCE(r.payment_status, 'UNPAID')
+            END AS payment_status,
             CASE
               WHEN ${isCompReservationSql} THEN 'Complimentary'
               WHEN UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT' THEN 'OTA COLLECT'
@@ -3423,8 +3462,7 @@ export function createReportsRouter(pool: Pool): Router {
                 `UPDATE reservations
                  SET amount_paid = $1,
                      remaining_balance = $2,
-                     payment_status = $3,
-                     updated_at = NOW()
+                     payment_status = $3
                  WHERE id = $4`,
                 [postPaid, postRem, resPayStatus, resId]
               );
@@ -3499,8 +3537,8 @@ export function createReportsRouter(pool: Pool): Router {
           const pmtInsert = await pool.query(
             `INSERT INTO payment_transactions (
                property_id, reservation_id, booking_id, amount, payment_method,
-               status, transaction_type, reference_code, notes, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, 'SUCCESS', 'PAYMENT', $6, $7, NOW(), NOW())
+               status, transaction_type, reference_code, reason_text, created_at
+             ) VALUES ($1, $2, $3, $4, $5, 'SUCCESS', 'PAYMENT', $6, $7, NOW())
              RETURNING id`,
             [
               propertyId,
@@ -3518,14 +3556,13 @@ export function createReportsRouter(pool: Pool): Router {
             `UPDATE reservations
              SET amount_paid = $1,
                  remaining_balance = $2,
-                 payment_status = $3,
-                 updated_at = NOW()
+                 payment_status = $3
              WHERE id = $4`,
             [newPaid, newRem, newResStatus, resId]
           );
 
           // 3. Update transactions (if any)
-          await pool.query(
+          const txUpd = await pool.query(
             `UPDATE transactions
              SET payment_status = $1,
                  payment_method = $2,
@@ -3533,12 +3570,14 @@ export function createReportsRouter(pool: Pool): Router {
              WHERE reservation_id = $3
                AND property_id = $4
                AND transaction_type = 'SALE'
-               AND deleted_at IS NULL`,
+               AND deleted_at IS NULL
+             RETURNING id`,
             [newStatus, paymentMethod || 'TRANSFER', resId, propertyId]
           );
 
           // 4. Save proof attachment if file uploaded
-          if (req.file && pmtInsert.rows[0]?.id) {
+          const targetTxId = txUpd.rows[0]?.id ?? null;
+          if (req.file && pmtInsert.rows[0]?.id && targetTxId) {
             const storagePath = `/uploads/transactions/${req.file.filename}`;
             let fileData: Buffer | null = null;
             try {
@@ -3550,12 +3589,12 @@ export function createReportsRouter(pool: Pool): Router {
             }
             await pool.query(
               `INSERT INTO transaction_attachments (
-                 property_id, reservation_id, original_name, file_name, file_size,
-                 mime_type, storage_path, file_data, uploaded_by, attachment_purpose, created_at, updated_at
-               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Akuntansi', 'PAYMENT_PROOF', NOW(), NOW())`,
+                 property_id, transaction_id, original_name, file_name, file_size,
+                 mime_type, storage_path, file_data, uploaded_by, attachment_purpose, uploaded_at
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Akuntansi', 'PAYMENT_PROOF', NOW())`,
               [
                 propertyId,
-                resId,
+                targetTxId,
                 req.file.originalname,
                 req.file.filename,
                 req.file.size,

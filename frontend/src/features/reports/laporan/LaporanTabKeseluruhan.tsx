@@ -29,6 +29,7 @@ import {
 } from './LaporanIcons';
 import { formatIndonesianLongDate } from './laporanPeriods';
 import { downloadExportXml } from './exportLaporan';
+import { printArusKasPdf, printLabaRugiPdf, printNeracaPdf } from './printAccountingPdf';
 import type { DailyOperationsData } from './useDailyOperations';
 import type {
   AnalyticsHubData,
@@ -148,15 +149,25 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
     return <EmptyState title="Belum ada data" message="Pilih periode untuk memuat laporan." />;
   }
 
-  // 1. Financial metrics (non-cancelled active reservations & POS orders)
+  // 1. Financial metrics (non-cancelled active reservations, POS orders & Minibar)
   const sb = financials?.sales_breakdown;
   const activeRoomSalesRows = (analytics?.room_sales || []).filter((r) => !r.is_complimentary);
   const activePosSalesRows = (analytics?.pos_item_sales || []).filter((p) => !p.is_complimentary);
+  const activePosOnlySalesRows = activePosSalesRows.filter(
+    (p) => String(p.sale_source || '').toUpperCase() !== 'MINIBAR'
+  );
+  const activeMinibarSalesRows = activePosSalesRows.filter(
+    (p) => String(p.sale_source || '').toUpperCase() === 'MINIBAR'
+  );
   const roomSalesFromAnalytics =
     activeRoomSalesRows.length > 0
       ? activeRoomSalesRows.reduce((s, r) => s + (Number(r.total_price) || 0), 0)
       : (analytics?.room_ranking || []).reduce((s, r) => s + (Number(r.room_revenue) || 0), 0);
-  const posSalesFromAnalytics = activePosSalesRows.reduce(
+  const posSalesFromAnalytics = activePosOnlySalesRows.reduce(
+    (s, p) => s + (Number(p.line_total) || 0),
+    0
+  );
+  const minibarSalesFromAnalytics = activeMinibarSalesRows.reduce(
     (s, p) => s + (Number(p.line_total) || 0),
     0
   );
@@ -172,13 +183,18 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
     : sb && sb.pos_total > 0
     ? sb.pos_total
     : posSalesFromAnalytics;
-  const totalSales = roomSalesTotal + posSalesTotal;
+  const minibarSalesTotal = hasAnalyticsSales
+    ? minibarSalesFromAnalytics
+    : sb && (sb.minibar_total ?? 0) > 0
+    ? Number(sb.minibar_total)
+    : minibarSalesFromAnalytics;
+  const totalSales = roomSalesTotal + posSalesTotal + minibarSalesTotal;
   const roomPaidTotal = activeRoomSalesRows.reduce((s, r) => {
     const net = Number(r.total_price) || 0;
     const paidRaw = Number(r.amount_paid) || 0;
     const remRaw = Number(r.remaining_balance) || 0;
     const isOtaCollect = String(r.payment_method || '').toUpperCase().includes('OTA COLLECT');
-    const paid = paidRaw > 0 ? Math.min(net, paidRaw) : remRaw <= 0 || isOtaCollect ? net : 0;
+    const paid = remRaw <= 0 || isOtaCollect ? net : paidRaw > 0 ? Math.min(net, paidRaw) : 0;
     return s + paid;
   }, 0);
   const posPaidTotal = activePosSalesRows.reduce((s, p) => {
@@ -360,13 +376,15 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
     const pl = analytics?.accounting_statements?.profit_loss;
     const pendapatanKamar = pl?.revenue.room_sales ?? roomSalesTotal;
     const pendapatanPos = pl?.revenue.product_sales ?? posSalesTotal;
+    const pendapatanMinibar = pl?.revenue.minibar_sales ?? minibarSalesTotal;
     const pendapatanLain = pl?.revenue.other_income ?? otherIncomeTotal;
     const potonganDiskon = pl?.revenue.returns_and_discounts ?? totalDiscountAmount;
     const subTotalPendapatan =
-      pl?.revenue.total_revenue ?? pendapatanKamar + pendapatanPos + pendapatanLain;
+      pl?.revenue.total_revenue ?? pendapatanKamar + pendapatanPos + pendapatanMinibar + pendapatanLain;
 
     const hppProduk = pl?.cogs.sales_cogs ?? 0;
-    const subTotalHpp = pl?.cogs.total_cogs ?? hppProduk;
+    const hppMinibar = pl?.cogs.minibar_cogs ?? 0;
+    const subTotalHpp = pl?.cogs.total_cogs ?? hppProduk + hppMinibar;
     const labaKotor = pl?.gross_profit ?? subTotalPendapatan - subTotalHpp;
 
     const expCategories: ExpenseByCategory[] =
@@ -396,10 +414,13 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
               ['Bagian', 'Keterangan', 'Nilai (Rp)'],
               ['A. Pendapatan', 'Penjualan Kamar', pendapatanKamar],
               ['A. Pendapatan', 'Penjualan Produk & POS', pendapatanPos],
+              ['A. Pendapatan', 'Penjualan Minibar', pendapatanMinibar],
               ['A. Pendapatan', 'Pemasukan Lain', pendapatanLain],
               ['A. Pendapatan', 'Info Diskon Kamar & POS', potonganDiskon],
               ['A. Pendapatan', 'Sub Total Pendapatan', subTotalPendapatan],
-              ['B. Harga Pokok Penjualan', 'HPP Produk & F&B', subTotalHpp],
+              ['B. Harga Pokok Penjualan', 'HPP Produk & F&B', hppProduk],
+              ['B. Harga Pokok Penjualan', 'HPP Minibar', hppMinibar],
+              ['B. Harga Pokok Penjualan', 'Sub Total HPP', subTotalHpp],
               ['C. Laba Kotor', 'Pendapatan - HPP', labaKotor],
               ...expCategories.map((c: ExpenseByCategory) => [
                 'D. Pengeluaran',
@@ -435,7 +456,32 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() =>
+                void printLabaRugiPdf({
+                  startDate: String(analytics?.start_date || financials?.start_date || ''),
+                  endDate: String(analytics?.end_date || financials?.end_date || ''),
+                  pendapatanKamar,
+                  pendapatanPos,
+                  pendapatanMinibar,
+                  pendapatanLain,
+                  potonganDiskon,
+                  subTotalPendapatan,
+                  hppProduk,
+                  hppMinibar,
+                  subTotalHpp,
+                  labaKotor,
+                  expCategories,
+                  subTotalPengeluaran,
+                  stokKeluarVal,
+                  opnameStokVal,
+                  totalStokVal,
+                  poDiskon,
+                  poPengiriman,
+                  poPajak,
+                  totalPembelianAdj,
+                  labaBersih,
+                })
+              }
               className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50/60 hover:bg-rose-100/70 text-rose-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             >
               <IconFileText className="w-3.5 h-3.5" />
@@ -485,6 +531,12 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
                   </span>
                 </div>
                 <div className="flex items-center justify-between py-1.5">
+                  <span className="text-slate-600">Penjualan Minibar (Housekeeping)</span>
+                  <span className="font-semibold text-slate-900 tabular-nums">
+                    {formatIdr(pendapatanMinibar)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between py-1.5">
                   <span className="text-slate-600">Pemasukan Lain (Non-Kamar / Non-POS)</span>
                   <span className="font-semibold text-slate-900 tabular-nums">
                     {formatIdr(pendapatanLain)}
@@ -526,6 +578,10 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
                 <div className="flex items-center justify-between py-1.5">
                   <span className="text-slate-600">HPP Produk & F&B Terjual</span>
                   <span className="font-semibold text-slate-900 tabular-nums">{formatIdr(hppProduk)}</span>
+                </div>
+                <div className="flex items-center justify-between py-1.5">
+                  <span className="text-slate-600">HPP Minibar Terjual</span>
+                  <span className="font-semibold text-slate-900 tabular-nums">{formatIdr(hppMinibar)}</span>
                 </div>
                 <div className="flex items-center justify-between pt-2.5 font-bold text-slate-900">
                   <span>Sub Total HPP</span>
@@ -782,7 +838,19 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() =>
+                void printArusKasPdf({
+                  startDate: String(analytics?.start_date || financials?.start_date || ''),
+                  endDate: String(analytics?.end_date || financials?.end_date || ''),
+                  saldoAwal,
+                  op,
+                  invSubtotal,
+                  totalPendapatanCf,
+                  finSubtotal,
+                  kenaikanKas,
+                  saldoAkhir,
+                })
+              }
               className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50/60 hover:bg-rose-100/70 text-rose-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             >
               <IconFileText className="w-3.5 h-3.5" />
@@ -1034,7 +1102,18 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() =>
+                void printNeracaPdf({
+                  startDate: String(analytics?.start_date || financials?.start_date || ''),
+                  endDate: String(analytics?.end_date || financials?.end_date || ''),
+                  ca,
+                  nca,
+                  totalAset,
+                  kew,
+                  mod,
+                  totalKewajibanModal,
+                })
+              }
               className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50/60 hover:bg-rose-100/70 text-rose-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             >
               <IconFileText className="w-3.5 h-3.5" />
@@ -1251,6 +1330,10 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
               <div className="flex items-center justify-between text-slate-600">
                 <span>Produk / POS:</span>
                 <span className="font-semibold text-slate-900 tabular-nums">{formatIdr(posSalesTotal)}</span>
+              </div>
+              <div className="flex items-center justify-between text-slate-600">
+                <span>Minibar:</span>
+                <span className="font-semibold text-slate-900 tabular-nums">{formatIdr(minibarSalesTotal)}</span>
               </div>
             </div>
           </div>
