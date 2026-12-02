@@ -154,6 +154,7 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
   const previewRequestRef = useRef(0);
   const availabilityRequestRef = useRef(0);
   const saveRequestKeyRef = useRef<string | null>(null);
+  const initializedModalKeyRef = useRef<string | null>(null);
 
   const isOta = channel === 'OTA' || otaSourceId != null;
   const selectedAvailableType = availableRoomTypes?.find((type) => Number(type.id) === Number(roomTypeId));
@@ -190,9 +191,22 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
     reservation?.identity_number ||
     null;
 
-  // Initialize form from reservation
+  // Initialize form from reservation (only once per open session + reservation ID)
   useEffect(() => {
-    if (!reservation || !isOpen) return;
+    if (!reservation || !isOpen) {
+      initializedModalKeyRef.current = null;
+      return;
+    }
+
+    const modalKey = `${propertyId}:${reservation.id}`;
+    if (initializedModalKeyRef.current === modalKey) {
+      // Do NOT overwrite user's active edits if parent drawer updates `reservation` object reference in background
+      if (!ratePlanTouched && !ratePlanId && reservation.rate_plan_id) {
+        setRatePlanId(Number(reservation.rate_plan_id) || null);
+      }
+      return;
+    }
+    initializedModalKeyRef.current = modalKey;
 
     const initialOtaId = reservation.ota_source_id ? Number(reservation.ota_source_id) : null;
     const isInitialOta = initialOtaId != null || String(reservation.booking_source || '').toLowerCase() === 'ota';
@@ -548,7 +562,7 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
     } finally {
       if (requestId === previewRequestRef.current) setPreviewLoading(false);
     }
-  }, [reservation, roomTypeId, roomId, ratePlanId, checkIn, checkOut, stayType, adults, children, availabilityLoading, hasAssignableRoom, isOta, hasCompatibleRatePlan, authFetch]);
+  }, [reservation?.id, roomTypeId, roomId, ratePlanId, ratePlanTouched, checkIn, checkOut, stayType, adults, children, availabilityLoading, hasAssignableRoom, isOta, hasCompatibleRatePlan, authFetch]);
 
   useEffect(() => {
     if (isOpen && checkIn && roomTypeId && roomId && hasAssignableRoom && !availabilityLoading && (isOta || hasCompatibleRatePlan)) {
