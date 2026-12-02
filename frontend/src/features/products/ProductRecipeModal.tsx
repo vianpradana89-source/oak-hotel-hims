@@ -8,6 +8,8 @@ import {
   fetchProductRecipe,
   fetchPosProductUoms,
   fetchRawMaterialCandidates,
+  getCachedPosProductUoms,
+  getCachedRawMaterialCandidates,
   saveRecipeIngredient,
   deleteRecipeIngredient,
 } from './posProductRecipeApi';
@@ -31,8 +33,10 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
   canEdit = true,
 }) => {
   const [ingredients, setIngredients] = useState<PosRecipeIngredient[]>([]);
-  const [uoms, setUoms] = useState<PosProductUom[]>([]);
-  const [candidates, setCandidates] = useState<RawMaterialCandidate[]>([]);
+  const [uoms, setUoms] = useState<PosProductUom[]>(() => getCachedPosProductUoms());
+  const [candidates, setCandidates] = useState<RawMaterialCandidate[]>(() =>
+    getCachedRawMaterialCandidates(propertyId || 1)
+  );
   const [foodCost, setFoodCost] = useState<ProductFoodCostAnalysis | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -51,45 +55,43 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
     if (!product) return;
     setLoading(true);
     setErrorMsg(null);
+    const resolvedPropId =
+      (propertyId && propertyId > 0 ? propertyId : null) ||
+      (Number((product as any)?.property_id) > 0 ? Number((product as any).property_id) : null) ||
+      1;
+
+    // Seed dari cache jika sudah pernah dimuat
+    const cachedUom = getCachedPosProductUoms();
+    if (cachedUom.length > 0) setUoms(cachedUom);
+    const cachedRaw = getCachedRawMaterialCandidates(resolvedPropId);
+    if (cachedRaw.length > 0) setCandidates(cachedRaw);
+
+    // 1. Muat daftar bahan baku resep produk ini terlebih dahulu dan langsung tampilkan (tanpa menunggu kandidat/HPP)
     try {
-      const resolvedPropId =
-        (propertyId && propertyId > 0 ? propertyId : null) ||
-        (Number((product as any)?.property_id) > 0 ? Number((product as any).property_id) : null) ||
-        1;
-
-      const [recipeOutcome, uomOutcome, rawOutcome] = await Promise.allSettled([
-        fetchProductRecipe(product.id, resolvedPropId),
-        fetchPosProductUoms(),
-        fetchRawMaterialCandidates(resolvedPropId, product.id),
-      ]);
-
-      if (recipeOutcome.status === 'fulfilled') {
-        setIngredients(recipeOutcome.value.ingredients || []);
-      } else {
-        setErrorMsg(recipeOutcome.reason?.message || 'Gagal memuat formula resep');
-      }
-
-      if (uomOutcome.status === 'fulfilled') {
-        setUoms(uomOutcome.value);
-      }
-
-      if (rawOutcome.status === 'fulfilled') {
-        setCandidates(rawOutcome.value);
-      } else if (recipeOutcome.status === 'fulfilled') {
-        setErrorMsg(rawOutcome.reason?.message || 'Gagal memuat daftar kandidat bahan baku');
-      }
-
-      try {
-        const fcRes = await fetchProductFoodCostAnalysis(product.id, resolvedPropId);
-        setFoodCost(fcRes);
-      } catch {
-        setFoodCost(null);
-      }
+      const recipeRes = await fetchProductRecipe(product.id, resolvedPropId);
+      setIngredients(recipeRes.ingredients || []);
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal memuat formula resep');
     } finally {
       setLoading(false);
     }
+
+    // 2. Muat UOM, kandidat bahan baku, dan analisis HPP di latar belakang tanpa memblokir tabel resep
+    void fetchPosProductUoms()
+      .then((list) => setUoms(list))
+      .catch(() => {});
+
+    void fetchRawMaterialCandidates(resolvedPropId, product.id)
+      .then((list) => setCandidates(list))
+      .catch((err: any) => {
+        if (getCachedRawMaterialCandidates(resolvedPropId).length === 0) {
+          setErrorMsg((prev) => prev || err?.message || 'Gagal memuat daftar kandidat bahan baku');
+        }
+      });
+
+    void fetchProductFoodCostAnalysis(product.id, resolvedPropId)
+      .then((fcRes) => setFoodCost(fcRes))
+      .catch(() => setFoodCost(null));
   }, [product, propertyId]);
 
   useEffect(() => {

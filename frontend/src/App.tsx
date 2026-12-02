@@ -1750,6 +1750,23 @@ function AppContent() {
       if (employeesData?.status === 'OK') setEmployees(employeesData.data || []);
       if (payrollData?.status === 'OK') setPayroll(payrollData.data || []);
       void loadDailyKpisRef.current(targetPropertyId);
+      // Warm cache pengaturan pricing POS agar modal POS langsung siap tanpa jeda loading
+      void authFetch(`/api/pos/pricing-settings?property_id=${targetPropertyId}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => {
+          if (j?.data && typeof window !== 'undefined' && window.sessionStorage) {
+            window.sessionStorage.setItem(
+              `oak_pos_pricing_settings_v1_${targetPropertyId}`,
+              JSON.stringify({
+                service_charge_enabled: Boolean(j.data.service_charge_enabled),
+                service_charge_percent: Number(j.data.service_charge_percent) || 0,
+                tax_enabled: Boolean(j.data.tax_enabled),
+                tax_percent: Number(j.data.tax_percent) || 0,
+              })
+            );
+          }
+        })
+        .catch(() => {});
     } catch (error) {
       console.error('Error fetching operations tasks', error);
     }

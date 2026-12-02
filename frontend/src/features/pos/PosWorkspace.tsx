@@ -601,14 +601,60 @@ export default function PosWorkspace({
   // Default: mengikuti pengaturan properti (di-set setelah pricing settings
   // dimuat). Bila properti OFF, toggle terlihat abu-abu & disabled.
   // Terkunci saat draftLocked / pending / ambiguous.
-  const [svcToggleOn, setSvcToggleOn] = useState<boolean>(false);
-  const [taxToggleOn, setTaxToggleOn] = useState<boolean>(false);
+  const readCachedPricingSettings = (pid: number | null): PosPricingSettings | null => {
+    if (pid === null) return null;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        const raw = window.sessionStorage.getItem(`oak_pos_pricing_settings_v1_${pid}`);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.service_charge_enabled === 'boolean') {
+            return {
+              service_charge_enabled: Boolean(parsed.service_charge_enabled),
+              service_charge_percent: Number(parsed.service_charge_percent) || 0,
+              tax_enabled: Boolean(parsed.tax_enabled),
+              tax_percent: Number(parsed.tax_percent) || 0,
+            };
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  };
+
+  const writeCachedPricingSettings = (pid: number | null, settings: PosPricingSettings) => {
+    if (pid === null) return;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.setItem(`oak_pos_pricing_settings_v1_${pid}`, JSON.stringify(settings));
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const [svcToggleOn, setSvcToggleOn] = useState<boolean>(() => {
+    const cached = readCachedPricingSettings(propertyId);
+    return cached ? cached.service_charge_enabled : false;
+  });
+  const [taxToggleOn, setTaxToggleOn] = useState<boolean>(() => {
+    const cached = readCachedPricingSettings(propertyId);
+    return cached ? cached.tax_enabled : false;
+  });
 
   // ── Pricing settings (GET /api/pos/pricing-settings) ─────────────────────
   // Dimuat saat propertyId berubah / draft baru di-reset.
   // status 'error' → jangan asumsikan OFF permanen; cegah submit dengan
   // expected_total yang tidak dapat dipercaya.
-  const [pricingSettings, setPricingSettings] = useState<PricingSettingsState>({ status: 'loading' });
+  const [pricingSettings, setPricingSettings] = useState<PricingSettingsState>(() => {
+    const cached = readCachedPricingSettings(propertyId);
+    if (cached) {
+      return { status: 'ready', data: cached };
+    }
+    return { status: 'loading' };
+  });
 
   // ── Stock locations (GET /api/pos/stock-locations) ─────────────────────────
   // Default lokasi pemotongan stok POS non-resep (wajib memprioritaskan RCP).
@@ -2450,13 +2496,19 @@ export default function PosWorkspace({
       return;
     }
     const epoch = ++pricingFetchEpochRef.current;
-    setPricingSettings({ status: 'loading' });
+    const cached = !isRefetch ? readCachedPricingSettings(propertyId) : null;
+    if (cached) {
+      setPricingSettings({ status: 'ready', data: cached });
+    } else {
+      setPricingSettings({ status: 'loading' });
+    }
     try {
       const res = await authenticatedFetch(
         `/api/pos/pricing-settings?property_id=${propertyId}`,
       );
       if (epoch !== pricingFetchEpochRef.current) return;
       if (!res.ok) {
+        if (cached) return; // tetap gunakan cache jika background refresh gagal
         const errJson = await res.json().catch(() => ({}));
         setPricingSettings({
           status: 'error',
@@ -2473,6 +2525,7 @@ export default function PosWorkspace({
         tax_enabled: typeof data?.tax_enabled === 'boolean' ? data.tax_enabled : false,
         tax_percent: Number(data?.tax_percent) || 0,
       };
+      writeCachedPricingSettings(propertyId, settings);
       setPricingSettings({ status: 'ready', data: settings });
       // Sinkronkan toggle ke master flag properti:
       // - isRefetch=true (setelah 400 pricing / tombol Muat Ulang) →
@@ -2488,6 +2541,7 @@ export default function PosWorkspace({
       }
     } catch (err: unknown) {
       if (epoch !== pricingFetchEpochRef.current) return;
+      if (cached) return;
       setPricingSettings({
         status: 'error',
         message: err instanceof Error ? err.message : 'Gagal memuat pengaturan pricing.',

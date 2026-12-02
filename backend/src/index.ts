@@ -7078,15 +7078,33 @@ app.get('/api/pos/orders', async (req, res) => {
     const orderParams: any[] = reservationFilter ? [propertyId, reservationFilter] : [propertyId];
     const orders = await pool.query(orderQuery, orderParams);
 
-    for (const order of orders.rows) {
-      const items = await pool.query(
+    const orderIds = orders.rows
+      .map((o: any) => Number(o.id))
+      .filter((id: number) => Number.isInteger(id) && id > 0);
+
+    const itemsByOrderId = new Map<number, any[]>();
+    if (orderIds.length > 0) {
+      const allItemsRes = await pool.query(
         `SELECT poi.*, pmi.name, pmi.item_code
-         FROM pos_order_items poi
-         LEFT JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id
-         WHERE poi.order_id = $1`,
-        [order.id]
+           FROM pos_order_items poi
+           LEFT JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id
+          WHERE poi.order_id = ANY($1::int[])
+          ORDER BY poi.id ASC`,
+        [orderIds]
       );
-      order.items = items.rows;
+      for (const row of allItemsRes.rows) {
+        const oid = Number(row.order_id);
+        const list = itemsByOrderId.get(oid);
+        if (list) {
+          list.push(row);
+        } else {
+          itemsByOrderId.set(oid, [row]);
+        }
+      }
+    }
+
+    for (const order of orders.rows) {
+      order.items = itemsByOrderId.get(Number(order.id)) || [];
     }
 
     res.json({ status: 'OK', data: orders.rows });

@@ -52,17 +52,37 @@ export interface RawMaterialCandidate {
   track_stock: boolean;
 }
 
+let cachedUomsList: PosProductUom[] | null = null;
+const cachedCandidatesByProp: Record<number, { ts: number; data: RawMaterialCandidate[] }> = {};
+const CACHE_TTL_MS = 60_000;
+
+export function getCachedPosProductUoms(): PosProductUom[] {
+  return cachedUomsList || [];
+}
+
+export function getCachedRawMaterialCandidates(propertyId?: number): RawMaterialCandidate[] {
+  const pid = propertyId && propertyId > 0 ? propertyId : 1;
+  return cachedCandidatesByProp[pid]?.data || [];
+}
+
 /**
  * Mengambil daftar satuan ukur (UOM) kanonik
  */
-export async function fetchPosProductUoms(): Promise<PosProductUom[]> {
+export async function fetchPosProductUoms(forceRefresh = false): Promise<PosProductUom[]> {
+  if (!forceRefresh && cachedUomsList && cachedUomsList.length > 0) {
+    return cachedUomsList;
+  }
   const res = await authenticatedFetch('/api/pos/uoms');
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
     throw new Error(errorData.message || 'Gagal memuat daftar satuan ukur (UOM)');
   }
   const json = await res.json();
-  return json.data || [];
+  const list = json.data || [];
+  if (Array.isArray(list) && list.length > 0) {
+    cachedUomsList = list;
+  }
+  return list;
 }
 
 /**
@@ -70,19 +90,31 @@ export async function fetchPosProductUoms(): Promise<PosProductUom[]> {
  */
 export async function fetchRawMaterialCandidates(
   propertyId?: number,
-  excludeProductId?: number
+  excludeProductId?: number,
+  forceRefresh = false
 ): Promise<RawMaterialCandidate[]> {
+  const pid = propertyId && propertyId > 0 ? propertyId : 1;
+  const cached = cachedCandidatesByProp[pid];
+  if (!forceRefresh && cached && Date.now() - cached.ts < CACHE_TTL_MS && cached.data.length > 0) {
+    return excludeProductId ? cached.data.filter((c) => c.id !== excludeProductId) : cached.data;
+  }
   const params = new URLSearchParams();
   if (propertyId && propertyId > 0) params.set('property_id', String(propertyId));
-  if (excludeProductId && excludeProductId > 0) params.set('exclude_product_id', String(excludeProductId));
   const query = params.toString() ? `?${params.toString()}` : '';
   const res = await authenticatedFetch(`/api/pos/raw-materials${query}`);
   if (!res.ok) {
+    if (cached && cached.data.length > 0) {
+      return excludeProductId ? cached.data.filter((c) => c.id !== excludeProductId) : cached.data;
+    }
     const errorData = await res.json().catch(() => ({}));
     throw new Error(errorData.message || 'Gagal memuat daftar kandidat bahan baku');
   }
   const json = await res.json();
-  return json.data || [];
+  const list: RawMaterialCandidate[] = json.data || [];
+  if (Array.isArray(list)) {
+    cachedCandidatesByProp[pid] = { ts: Date.now(), data: list };
+  }
+  return excludeProductId ? list.filter((c) => c.id !== excludeProductId) : list;
 }
 
 /**
