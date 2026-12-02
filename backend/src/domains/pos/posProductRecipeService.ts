@@ -1,5 +1,9 @@
 import { Pool, PoolClient } from 'pg';
 import type { Request, Response } from 'express';
+import {
+  ensureRecipeUomAutoRepair,
+  syncMenuProductHppFromRecipe,
+} from './posFoodCostService';
 
 export interface PosProductRecipeDeps {
   pool: Pool;
@@ -111,6 +115,7 @@ export async function getProductRecipe(
   propertyId: number,
   productId: number
 ): Promise<PosProductRecipeDetail> {
+  await ensureRecipeUomAutoRepair(poolOrClient);
   const prodRes = await poolOrClient.query(
     `SELECT id, property_id, name, item_code, price, base_unit,
             canonical_base_unit_code, product_type, is_raw_material,
@@ -279,9 +284,14 @@ export async function addOrUpdateRecipeIngredient(
     }
   }
 
-  // Jika uomId tidak diisi, coba cocokkan dengan canonical_base_unit_code atau base_unit
+  // Jika uomId tidak diisi, coba cocokkan dengan satuan takaran resep (ML untuk LITER jika qty >= 5, GRAM untuk KG jika qty >= 5)
   if (!resolvedUomId) {
-    const unitCode = (ingCheck.rows[0].canonical_base_unit_code || ingCheck.rows[0].base_unit || '').trim().toUpperCase();
+    let unitCode = (ingCheck.rows[0].canonical_base_unit_code || ingCheck.rows[0].base_unit || '').trim().toUpperCase();
+    if (['LITER', 'LTR', 'L', 'LT'].includes(unitCode) && numQty >= 5) {
+      unitCode = 'ML';
+    } else if (['KG', 'KILOGRAM', 'KILO'].includes(unitCode) && numQty >= 5) {
+      unitCode = 'GRAM';
+    }
     if (unitCode) {
       const matchUom = await poolOrClient.query(
         `SELECT id FROM pos_product_uoms WHERE UPPER(code) = $1 AND (property_id IS NULL OR property_id = $2) LIMIT 1`,
@@ -319,6 +329,8 @@ export async function addOrUpdateRecipeIngredient(
   ]);
 
   const row = res.rows[0];
+
+  await syncMenuProductHppFromRecipe(poolOrClient, propertyId, productId);
 
   // Ambil UoM detail untuk respons
   let uomCode: string | null = null;
@@ -361,7 +373,7 @@ export async function deleteRecipeIngredient(
   recipeId: number
 ): Promise<{ deleted: boolean; recipe_id: number }> {
   const delRes = await poolOrClient.query(
-    `DELETE FROM pos_product_recipes WHERE id = $1 AND property_id = $2 RETURNING id`,
+    `DELETE FROM pos_product_recipes WHERE id = $1 AND property_id = $2 RETURNING id, product_id`,
     [recipeId, propertyId]
   );
 
@@ -370,6 +382,11 @@ export async function deleteRecipeIngredient(
       new Error(`Komponen resep #${recipeId} tidak ditemukan pada properti #${propertyId}`),
       { statusCode: 404, code: 'RECIPE_ITEM_NOT_FOUND' }
     );
+  }
+
+  const deletedProductId = Number(delRes.rows[0].product_id);
+  if (deletedProductId > 0) {
+    await syncMenuProductHppFromRecipe(poolOrClient, propertyId, deletedProductId);
   }
 
   return { deleted: true, recipe_id: recipeId };
@@ -409,24 +426,26 @@ export async function getRawMaterialCandidates(
   base_unit: string | null;
   canonical_base_unit_code: string | null;
   product_type: string | null;
+  category_name: string | null;
   is_raw_material: boolean;
   track_stock: boolean;
   track_inventory: boolean;
 }>> {
   const onlyStockTracked = Boolean(options?.onlyStockTracked);
   const querySql = `
-    SELECT id, name, item_code, base_unit, canonical_base_unit_code,
-           product_type, is_raw_material, track_stock, track_inventory
-      FROM pos_menu_items
-     WHERE property_id = $1
-       AND is_active = TRUE
-       AND COALESCE(product_type, '') != 'OPERATIONAL_ITEM'
-       AND ($2::int IS NULL OR id != $2::int)
-       AND ($3::boolean = FALSE OR (COALESCE(track_stock, FALSE) = TRUE AND COALESCE(track_inventory, FALSE) = TRUE))
+    SELECT pmi.id, pmi.name, pmi.item_code, pmi.base_unit, pmi.canonical_base_unit_code,
+           pmi.product_type, pmc.name AS category_name, pmi.is_raw_material, pmi.track_stock, pmi.track_inventory
+      FROM pos_menu_items pmi
+      LEFT JOIN pos_menu_categories pmc ON pmc.id = pmi.category_id
+     WHERE pmi.property_id = $1
+       AND pmi.is_active = TRUE
+       AND COALESCE(pmi.is_deleted, FALSE) = FALSE
+       AND ($2::int IS NULL OR pmi.id != $2::int)
+       AND ($3::boolean = FALSE OR (COALESCE(pmi.track_stock, FALSE) = TRUE AND COALESCE(pmi.track_inventory, FALSE) = TRUE))
      ORDER BY
-       CASE WHEN track_stock = TRUE AND track_inventory = TRUE THEN 1 ELSE 2 END,
-       CASE WHEN is_raw_material = TRUE OR product_type = 'RAW_MATERIAL' THEN 1 ELSE 2 END,
-       name ASC
+       CASE WHEN pmi.track_stock = TRUE AND pmi.track_inventory = TRUE THEN 1 ELSE 2 END,
+       CASE WHEN pmi.is_raw_material = TRUE OR pmi.product_type = 'RAW_MATERIAL' THEN 1 ELSE 2 END,
+       pmi.name ASC
   `;
 
   const res = await poolOrClient.query(querySql, [propertyId, excludeProductId || null, onlyStockTracked]);
@@ -437,6 +456,7 @@ export async function getRawMaterialCandidates(
     base_unit: r.base_unit || null,
     canonical_base_unit_code: r.canonical_base_unit_code || null,
     product_type: r.product_type || null,
+    category_name: r.category_name || null,
     is_raw_material: Boolean(r.is_raw_material),
     track_stock: Boolean(r.track_stock),
     track_inventory: Boolean(r.track_inventory),
@@ -627,7 +647,33 @@ export function createProductRecipeDeleteHandler(deps: PosProductRecipeDeps) {
 export function createRawMaterialsListHandler(deps: PosProductRecipeDeps) {
   return async function handleRawMaterialsList(req: Request, res: Response) {
     try {
-      const propertyId = Number(req.query?.property_id);
+      let propertyId = Number(req.query?.property_id);
+      const excludeProductId = req.query?.exclude_product_id ? Number(req.query.exclude_product_id) : undefined;
+
+      if (!Number.isInteger(propertyId) || propertyId <= 0) {
+        if (excludeProductId && Number.isInteger(excludeProductId) && excludeProductId > 0) {
+          const itemPropRes = await deps.pool.query(
+            `SELECT property_id FROM pos_menu_items WHERE id = $1 LIMIT 1`,
+            [excludeProductId]
+          );
+          if (itemPropRes.rows.length > 0) {
+            propertyId = Number(itemPropRes.rows[0].property_id);
+          }
+        }
+      }
+
+      if (!Number.isInteger(propertyId) || propertyId <= 0) {
+        const userPropId = Number((req as any).user?.property_id || (req as any).user?.propertyId || 0);
+        if (Number.isInteger(userPropId) && userPropId > 0) {
+          propertyId = userPropId;
+        } else {
+          const firstPropRes = await deps.pool.query(`SELECT id FROM properties ORDER BY id ASC LIMIT 1`);
+          if (firstPropRes.rows.length > 0) {
+            propertyId = Number(firstPropRes.rows[0].id);
+          }
+        }
+      }
+
       if (!Number.isInteger(propertyId) || propertyId <= 0) {
         return res.status(400).json({
           status: 'ERROR',
@@ -639,7 +685,6 @@ export function createRawMaterialsListHandler(deps: PosProductRecipeDeps) {
       await invokeAssertPropertyScope(deps.assertPropertyScope, req, res, propertyId);
       if (res.headersSent) return;
 
-      const excludeProductId = req.query?.exclude_product_id ? Number(req.query.exclude_product_id) : undefined;
       const eligibleForGrnRaw = String(
         req.query?.eligible_for_grn ?? req.query?.only_stock_tracked ?? ''
       )

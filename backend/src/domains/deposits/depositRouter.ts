@@ -3,7 +3,7 @@ import multer from 'multer';
 import type { Pool } from 'pg';
 import { requireAuth, normalizeRoleName, type AuthenticatedRequest } from '../auth/authMiddleware';
 import { isPlatformSuperAdmin } from '../auth/authService';
-import { applyDeposit, getDepositsByReservation, receiveDeposit, refundDeposit, reverseDeposit, unapplyDeposit } from './depositService';
+import { applyDeposit, applyGroupDeposit, getDepositsByReservation, receiveDeposit, refundDeposit, reverseDeposit, unapplyDeposit } from './depositService';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
@@ -84,6 +84,25 @@ export function createDepositRouter(pool: Pool): Router {
         propertyId: await propertyIdFor(req, pool),
         reservationId: positiveInt(req.body?.reservation_id, 'reservation_id'),
         amount: Number(req.body?.amount),
+        idempotencyKey: idempotencyKey(req),
+        actor: actorFor(req),
+        notes: req.body?.notes || null
+      });
+      return res.status(200).json({ status: 'SUCCESS', data: result });
+    } catch (error) {
+      return sendError(res, error);
+    }
+  });
+
+  router.post('/deposits/:id/apply-group', ...allowed, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await applyGroupDeposit(pool, {
+        depositId: positiveInt(req.params.id, 'deposit_id'),
+        propertyId: await propertyIdFor(req, pool),
+        reservationId: positiveInt(req.body?.reservation_id, 'reservation_id'),
+        amount: req.body?.amount !== undefined ? Number(req.body.amount) : undefined,
+        mode: req.body?.mode === 'SINGLE' ? 'SINGLE' : 'AUTO_GROUP',
+        allocations: Array.isArray(req.body?.allocations) ? req.body.allocations : undefined,
         idempotencyKey: idempotencyKey(req),
         actor: actorFor(req),
         notes: req.body?.notes || null

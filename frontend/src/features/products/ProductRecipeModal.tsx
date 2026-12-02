@@ -41,6 +41,8 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
 
   // Form input state
   const [selectedIngredientId, setSelectedIngredientId] = useState<string>('');
+  const [ingredientSearchQuery, setIngredientSearchQuery] = useState<string>('');
+  const [showIngredientSuggestions, setShowIngredientSuggestions] = useState<boolean>(false);
   const [quantityInput, setQuantityInput] = useState<string>('');
   const [selectedUomId, setSelectedUomId] = useState<string>('');
   const [notesInput, setNotesInput] = useState<string>('');
@@ -50,18 +52,35 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const propId = propertyId || undefined;
-      const [recipeRes, uomList, rawList] = await Promise.all([
-        fetchProductRecipe(product.id, propId),
+      const resolvedPropId =
+        (propertyId && propertyId > 0 ? propertyId : null) ||
+        (Number((product as any)?.property_id) > 0 ? Number((product as any).property_id) : null) ||
+        1;
+
+      const [recipeOutcome, uomOutcome, rawOutcome] = await Promise.allSettled([
+        fetchProductRecipe(product.id, resolvedPropId),
         fetchPosProductUoms(),
-        fetchRawMaterialCandidates(propId),
+        fetchRawMaterialCandidates(resolvedPropId, product.id),
       ]);
-      setIngredients(recipeRes.ingredients || []);
-      setUoms(uomList);
-      setCandidates(rawList);
+
+      if (recipeOutcome.status === 'fulfilled') {
+        setIngredients(recipeOutcome.value.ingredients || []);
+      } else {
+        setErrorMsg(recipeOutcome.reason?.message || 'Gagal memuat formula resep');
+      }
+
+      if (uomOutcome.status === 'fulfilled') {
+        setUoms(uomOutcome.value);
+      }
+
+      if (rawOutcome.status === 'fulfilled') {
+        setCandidates(rawOutcome.value);
+      } else if (recipeOutcome.status === 'fulfilled') {
+        setErrorMsg(rawOutcome.reason?.message || 'Gagal memuat daftar kandidat bahan baku');
+      }
 
       try {
-        const fcRes = await fetchProductFoodCostAnalysis(product.id, propertyId || 1);
+        const fcRes = await fetchProductFoodCostAnalysis(product.id, resolvedPropId);
         setFoodCost(fcRes);
       } catch {
         setFoodCost(null);
@@ -77,6 +96,8 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
     if (isOpen && product) {
       loadData();
       setSelectedIngredientId('');
+      setIngredientSearchQuery('');
+      setShowIngredientSuggestions(false);
       setQuantityInput('');
       setSelectedUomId('');
       setNotesInput('');
@@ -100,16 +121,78 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
   // Filter raw material candidates: exclude self
   const availableCandidates = candidates.filter((c) => c.id !== product.id);
 
-  // When ingredient selection changes, auto-match UOM if applicable
+  // Helper konversi lokal untuk preview di form
+  const getLocalConversionFactor = (fromCodeRaw?: string | null, toCodeRaw?: string | null): number | null => {
+    const norm = (s?: string | null) => {
+      const u = String(s || '').trim().toUpperCase();
+      if (['G', 'GR', 'GRAM', 'GRAMS'].includes(u)) return 'GRAM';
+      if (['KG', 'KILO', 'KILOGRAM'].includes(u)) return 'KG';
+      if (['ONS', 'ON'].includes(u)) return 'ONS';
+      if (['ML', 'MILILITER', 'CC', 'MILI'].includes(u)) return 'ML';
+      if (['L', 'LT', 'LTR', 'LITER', 'LITRE'].includes(u)) return 'LITER';
+      return u;
+    };
+    const from = norm(fromCodeRaw);
+    const to = norm(toCodeRaw);
+    if (!from || !to || from === to) return 1;
+    const w: Record<string, number> = { GRAM: 1, ONS: 100, KG: 1000 };
+    const v: Record<string, number> = { ML: 1, LITER: 1000 };
+    if (w[from] && w[to]) return w[from] / w[to];
+    if (v[from] && v[to]) return v[from] / v[to];
+    if (w[from] && v[to]) return w[from] / v[to];
+    if (v[from] && w[to]) return v[from] / w[to];
+    return null;
+  };
+
+  // When ingredient selection changes, auto-select practical recipe UOM (ML for LITER, GRAM for KG)
   const handleIngredientChange = (rawIdStr: string) => {
     setSelectedIngredientId(rawIdStr);
     const chosen = candidates.find((c) => c.id === Number(rawIdStr));
-    if (chosen && chosen.canonical_base_unit_code) {
-      const matchedUom = uoms.find((u) => u.code === chosen.canonical_base_unit_code);
+    if (chosen) {
+      const label = `${chosen.item_code ? `[${chosen.item_code}] ` : ''}${chosen.name} (${chosen.canonical_base_unit_code || chosen.base_unit || 'UNIT'})`;
+      setIngredientSearchQuery(label);
+      setShowIngredientSuggestions(false);
+      const baseCode = String(chosen.canonical_base_unit_code || chosen.base_unit || '').trim().toUpperCase();
+      // Default takaran resep: jika Master Barang adalah LITER -> pilih ML; jika KG -> pilih GRAM
+      const preferredRecipeCode =
+        baseCode === 'LITER' || baseCode === 'LTR' || baseCode === 'L'
+          ? 'ML'
+          : baseCode === 'KG' || baseCode === 'KILOGRAM'
+          ? 'GRAM'
+          : baseCode;
+      const matchedUom =
+        uoms.find((u) => u.code.toUpperCase() === preferredRecipeCode) ||
+        uoms.find((u) => u.code.toUpperCase() === baseCode);
       if (matchedUom) {
         setSelectedUomId(String(matchedUom.id));
       }
+    } else {
+      setIngredientSearchQuery('');
     }
+  };
+
+  const handleEditRow = (ing: PosRecipeIngredient) => {
+    setSelectedIngredientId(String(ing.ingredient_product_id));
+    const chosen = candidates.find((c) => c.id === Number(ing.ingredient_product_id));
+    if (chosen) {
+      setIngredientSearchQuery(
+        `${chosen.item_code ? `[${chosen.item_code}] ` : ''}${chosen.name} (${chosen.canonical_base_unit_code || chosen.base_unit || 'UNIT'})`
+      );
+    } else {
+      setIngredientSearchQuery(ing.ingredient_name);
+    }
+    setShowIngredientSuggestions(false);
+    setQuantityInput(String(parseFloat(ing.quantity)));
+    if (ing.uom_id) {
+      setSelectedUomId(String(ing.uom_id));
+    } else {
+      const baseCode = String(ing.uom_code || ing.ingredient_base_unit || '').trim().toUpperCase();
+      const matched = uoms.find((u) => u.code.toUpperCase() === baseCode);
+      setSelectedUomId(matched ? String(matched.id) : '');
+    }
+    setNotesInput(ing.notes || '');
+    setErrorMsg(null);
+    setSuccessMsg(null);
   };
 
   const handleAddIngredient = async (e: React.FormEvent) => {
@@ -130,6 +213,10 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
     setSuccessMsg(null);
 
     try {
+      const resolvedPropId =
+        (propertyId && propertyId > 0 ? propertyId : null) ||
+        (Number((product as any)?.property_id) > 0 ? Number((product as any).property_id) : null) ||
+        1;
       await saveRecipeIngredient(
         product.id,
         {
@@ -138,11 +225,13 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
           uom_id: selectedUomId ? Number(selectedUomId) : undefined,
           notes: notesInput.trim() || undefined,
         },
-        propertyId || undefined
+        resolvedPropId
       );
 
       setSuccessMsg('Komponen bahan baku berhasil disimpan ke dalam resep');
       setSelectedIngredientId('');
+      setIngredientSearchQuery('');
+      setShowIngredientSuggestions(false);
       setQuantityInput('');
       setSelectedUomId('');
       setNotesInput('');
@@ -162,7 +251,11 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
     setSuccessMsg(null);
 
     try {
-      await deleteRecipeIngredient(recipeId, propertyId || undefined);
+      const resolvedPropId =
+        (propertyId && propertyId > 0 ? propertyId : null) ||
+        (Number((product as any)?.property_id) > 0 ? Number((product as any).property_id) : null) ||
+        1;
+      await deleteRecipeIngredient(recipeId, resolvedPropId);
       setSuccessMsg(`Bahan baku "${ingredientName}" berhasil dihapus dari resep`);
       await loadData();
     } catch (err: any) {
@@ -310,25 +403,117 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
               </h4>
               <form onSubmit={handleAddIngredient} className="space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                  {/* Pilihan Bahan Baku */}
-                  <div className="sm:col-span-5">
+                  {/* Pilihan Bahan Baku (Autocomplete Search >= 3 huruf) */}
+                  <div className="sm:col-span-5 relative">
                     <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                      Bahan Baku *
+                      Bahan Baku * <span className="font-normal text-gray-400">(Ketik min. 3 huruf)</span>
                     </label>
-                    <select
-                      value={selectedIngredientId}
-                      onChange={(e) => handleIngredientChange(e.target.value)}
-                      required
-                      disabled={saving || loading}
-                      className="w-full text-xs bg-stone-50 border border-stone-300 rounded-lg px-3 py-2 text-gray-800 focus:ring-2 focus:ring-emerald-600 focus:bg-white"
-                    >
-                      <option value="">— Pilih Bahan Baku —</option>
-                      {availableCandidates.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.item_code ? `[${c.item_code}] ` : ''}{c.name} ({c.canonical_base_unit_code || c.base_unit || 'UNIT'})
-                        </option>
-                      ))}
-                    </select>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={ingredientSearchQuery}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setIngredientSearchQuery(val);
+                          if (selectedIngredientId) {
+                            setSelectedIngredientId('');
+                          }
+                          setShowIngredientSuggestions(val.trim().length >= 3);
+                        }}
+                        onFocus={() => {
+                          if (ingredientSearchQuery.trim().length >= 3 && !selectedIngredientId) {
+                            setShowIngredientSuggestions(true);
+                          }
+                        }}
+                        placeholder="Ketik min. 3 huruf bahan baku (cth: kopi, susu)..."
+                        disabled={saving || loading}
+                        className={`w-full text-xs border rounded-lg pl-3 pr-14 py-2 text-gray-800 focus:ring-2 focus:ring-emerald-600 focus:bg-white ${
+                          selectedIngredientId
+                            ? 'bg-emerald-50/50 border-emerald-400 font-semibold text-emerald-950'
+                            : 'bg-stone-50 border-stone-300'
+                        }`}
+                      />
+                      <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                        {ingredientSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedIngredientId('');
+                              setIngredientSearchQuery('');
+                              setShowIngredientSuggestions(false);
+                            }}
+                            title="Bersihkan pencarian"
+                            className="p-1 text-gray-400 hover:text-gray-700 rounded cursor-pointer text-xs"
+                          >
+                            ✕
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowIngredientSuggestions((prev) => !prev)}
+                          title="Tampilkan daftar bahan baku"
+                          className="p-1 text-gray-500 hover:text-emerald-800 rounded cursor-pointer text-[11px]"
+                        >
+                          ▼
+                        </button>
+                      </div>
+                    </div>
+
+                    {showIngredientSuggestions && (
+                      <div className="absolute z-40 left-0 right-0 mt-1 max-h-56 overflow-y-auto bg-white border border-stone-300 rounded-xl shadow-xl divide-y divide-stone-100">
+                        {(() => {
+                          const q = ingredientSearchQuery.trim().toLowerCase();
+                          const filtered =
+                            q.length >= 3
+                              ? availableCandidates.filter(
+                                  (c) =>
+                                    c.name.toLowerCase().includes(q) ||
+                                    (c.item_code && c.item_code.toLowerCase().includes(q))
+                                )
+                              : availableCandidates.slice(0, 40);
+
+                          if (q.length > 0 && q.length < 3) {
+                            return (
+                              <div className="px-3 py-2.5 text-[11px] text-gray-400 text-center">
+                                Ketik minimal 3 huruf untuk menampilkan rekomendasi bahan baku...
+                              </div>
+                            );
+                          }
+
+                          if (filtered.length === 0) {
+                            return (
+                              <div className="px-3 py-3 text-xs text-gray-400 text-center">
+                                Tidak ditemukan bahan baku untuk &ldquo;{ingredientSearchQuery}&rdquo;
+                              </div>
+                            );
+                          }
+
+                          return filtered.slice(0, 50).map((c) => {
+                            const unitBadge = c.canonical_base_unit_code || c.base_unit || 'UNIT';
+                            return (
+                              <button
+                                key={c.id}
+                                type="button"
+                                onClick={() => handleIngredientChange(String(c.id))}
+                                className="w-full text-left px-3 py-2 hover:bg-emerald-50 transition-colors flex items-center justify-between gap-2 cursor-pointer text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-gray-900 truncate">{c.name}</div>
+                                  {c.item_code && (
+                                    <div className="text-[10px] font-mono text-gray-500">
+                                      {c.item_code}
+                                    </div>
+                                  )}
+                                </div>
+                                <span className="shrink-0 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-mono font-bold text-[10px]">
+                                  {unitBadge}
+                                </span>
+                              </button>
+                            );
+                          });
+                        })()}
+                      </div>
+                    )}
                   </div>
 
                   {/* Kuantitas */}
@@ -369,6 +554,39 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
                     </select>
                   </div>
                 </div>
+
+                {/* Live Info Konversi Satuan Master (Liter -> ML, Kg -> Gram) */}
+                {(() => {
+                  const chosen = candidates.find((c) => c.id === Number(selectedIngredientId));
+                  if (!chosen) return null;
+                  const masterUnit = chosen.canonical_base_unit_code || chosen.base_unit || 'UNIT';
+                  const chosenUom = uoms.find((u) => u.id === Number(selectedUomId));
+                  const recipeUnit = chosenUom?.code || masterUnit;
+                  const qtyNum = parseFloat(quantityInput) || 0;
+                  const factor = getLocalConversionFactor(recipeUnit, masterUnit);
+                  if (factor !== null && Math.abs(factor - 1) > 0.000001) {
+                    const converted = qtyNum > 0 ? Number((qtyNum * factor).toFixed(4)) : factor;
+                    return (
+                      <div className="px-3 py-2 rounded-lg bg-emerald-50/80 border border-emerald-200 text-[11px] text-emerald-900 flex items-center justify-between">
+                        <span>
+                          🔄 <strong>Konversi Otomatis Aktif:</strong> Satuan Master{' '}
+                          <strong>{chosen.name}</strong> adalah <strong>{masterUnit}</strong>.{' '}
+                          {qtyNum > 0 ? (
+                            <>
+                              Takaran <strong>{qtyNum} {recipeUnit}</strong> otomatis memotong{' '}
+                              <strong>{converted.toLocaleString('id-ID')} {masterUnit}</strong> dari stok gudang &amp; HPP.
+                            </>
+                          ) : (
+                            <>
+                              1 {masterUnit} = {(1 / factor).toLocaleString('id-ID')} {recipeUnit}.
+                            </>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  }
+                  return null;
+                })()}
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                   {/* Catatan */}
@@ -450,52 +668,90 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
                       <th className="py-2.5 px-3">Kode / SKU</th>
                       <th className="py-2.5 px-3">Nama Bahan Baku</th>
                       <th className="py-2.5 px-3 text-right">Kebutuhan / Porsi</th>
-                      <th className="py-2.5 px-3">Satuan (UOM)</th>
+                      <th className="py-2.5 px-3">Satuan (UOM) &amp; Konversi</th>
+                      <th className="py-2.5 px-3 text-right">Est. HPP / Porsi</th>
                       <th className="py-2.5 px-3">Catatan Racikan</th>
                       {canEdit && <th className="py-2.5 px-3 text-right">Aksi</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100">
-                    {ingredients.map((ing, idx) => (
-                      <tr key={ing.id} className="hover:bg-emerald-50/30 transition-colors">
-                        <td className="py-2.5 px-3 text-gray-400 font-mono text-[11px]">
-                          {idx + 1}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono font-medium text-gray-600 text-[11px]">
-                          {ing.ingredient_item_code || `RAW-${ing.ingredient_product_id}`}
-                        </td>
-                        <td className="py-2.5 px-3 font-semibold text-gray-900">
-                          {ing.ingredient_name}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-800">
-                          {parseFloat(ing.quantity).toLocaleString('id-ID', {
-                            minimumFractionDigits: 0,
-                            maximumFractionDigits: 4,
-                          })}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                            {ing.uom_code || ing.ingredient_base_unit || 'UNIT'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-gray-500 italic text-[11px]">
-                          {ing.notes || '—'}
-                        </td>
-                        {canEdit && (
-                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => handleDelete(ing.id, ing.ingredient_name)}
-                              disabled={saving}
-                              className="text-xs text-rose-600 hover:text-rose-800 font-semibold px-2 py-1 rounded hover:bg-rose-50 transition-colors cursor-pointer"
-                              title="Hapus bahan baku dari resep"
-                            >
-                              🗑️ Hapus
-                            </button>
+                    {ingredients.map((ing, idx) => {
+                      const fcIng = foodCost?.ingredients?.find(
+                        (f) => f.recipe_id === ing.id || f.ingredient_id === ing.ingredient_product_id
+                      );
+                      const recipeUnitCode = ing.uom_code || ing.ingredient_base_unit || 'UNIT';
+                      const masterUnitCode =
+                        (ing as any).ingredient_canonical_unit ||
+                        ing.ingredient_base_unit ||
+                        recipeUnitCode;
+                      const qtyNum = parseFloat(ing.quantity) || 0;
+                      const factor = getLocalConversionFactor(recipeUnitCode, masterUnitCode);
+                      const isConverted = factor !== null && Math.abs(factor - 1) > 0.000001;
+                      const convertedQty = isConverted
+                        ? Number((qtyNum * factor!).toFixed(4))
+                        : qtyNum;
+
+                      return (
+                        <tr key={ing.id} className="hover:bg-emerald-50/30 transition-colors">
+                          <td className="py-2.5 px-3 text-gray-400 font-mono text-[11px]">
+                            {idx + 1}
                           </td>
-                        )}
-                      </tr>
-                    ))}
+                          <td className="py-2.5 px-3 font-mono font-medium text-gray-600 text-[11px]">
+                            {ing.ingredient_item_code || `RAW-${ing.ingredient_product_id}`}
+                          </td>
+                          <td className="py-2.5 px-3 font-semibold text-gray-900">
+                            <div>{ing.ingredient_name}</div>
+                            <div className="text-[10px] text-gray-400 font-normal">
+                              Satuan Master: {masterUnitCode}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-800">
+                            {qtyNum.toLocaleString('id-ID', {
+                              minimumFractionDigits: 0,
+                              maximumFractionDigits: 4,
+                            })}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                              {recipeUnitCode}
+                            </span>
+                            {isConverted && (
+                              <div className="text-[10px] text-emerald-700 font-medium mt-0.5">
+                                Potong stok: {convertedQty.toLocaleString('id-ID')} {masterUnitCode}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-stone-800">
+                            {fcIng ? `Rp ${Math.round(fcIng.subtotal_cost).toLocaleString('id-ID')}` : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-gray-500 italic text-[11px]">
+                            {ing.notes || '—'}
+                          </td>
+                          {canEdit && (
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1">
+                              <button
+                                type="button"
+                                onClick={() => handleEditRow(ing)}
+                                disabled={saving}
+                                className="text-xs text-emerald-700 hover:text-emerald-900 font-semibold px-2 py-1 rounded hover:bg-emerald-50 transition-colors cursor-pointer"
+                                title="Edit takaran atau satuan bahan baku ini"
+                              >
+                                ✏️ Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDelete(ing.id, ing.ingredient_name)}
+                                disabled={saving}
+                                className="text-xs text-rose-600 hover:text-rose-800 font-semibold px-2 py-1 rounded hover:bg-rose-50 transition-colors cursor-pointer"
+                                title="Hapus bahan baku dari resep"
+                              >
+                                🗑️ Hapus
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

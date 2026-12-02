@@ -61,7 +61,11 @@ Pembuatan reservasi baru dilakukan dari menu **Kalender & Kamar** dengan menekan
    * Pilih **Tipe Kamar** yang diinginkan tamu (misalnya: *Deluxe King*, *Standard Twin*).
    * Pilih **Nomor Kamar Fisik** (atau biarkan otomatis dipilihkan sistem jika kamar akan ditetapkan nanti).
    * Tentukan jumlah tamu (**Dewasa** dan **Anak**).
-   * Pilih **Paket Tarif (Rate Plan)** (misalnya: *Room Only*, *Room with Breakfast*). Harga kamar per malam akan terisi otomatis.
+   * Pilih **Paket Tarif (Rate Plan)** (misalnya: *Room Only*, *Room with Breakfast / - BF*). Harga kamar per malam akan terisi otomatis, dan nominal **Jumlah Dibayar** otomatis menyesuaikan mengikuti **Grand Total** selama belum diubah manual sehingga **Sisa Tagihan** tetap **Rp 0**.
+   * **Khusus Paket Kamar Dengan Sarapan (`With Breakfast / - BF`)**:
+     * Saat memilih Rate Plan yang menyertakan sarapan (`- BF` / `WB`), kotak **Pilihan Menu Paket Sarapan (With Breakfast)** otomatis muncul tepat di bawah pilihan Rate Plan.
+     * Pilih kombinasi menu sarapan sesuai pesanan masing-masing tamu (contoh: Tamu A memilih `BF NASI GORENG + BF OMELET + BF POTONGAN BUAH`, Tamu B memilih `BF BAKMI GORENG + BF OMELET + BF POTONGAN BUAH`) menggunakan tombol **Paket Cepat** atau tombol **`+` / `-`** per menu.
+     * Pilihan menu sarapan juga dapat dipilih atau diperbarui saat tamu Check-In melalui **Laci Detail Reservasi** (tombol **Simpan Menu Sarapan**) maupun melalui **Edit Reservasi**.
 5. **Tambahkan Layanan Tambahan (Stay Charge) jika diperlukan**:
    * Jika tamu meminta layanan ekstra, klik tombol tambah biaya tambahan, lalu pilih layanan yang diinginkan:
      * *Extra Bed* (Tempat tidur tambahan)
@@ -87,6 +91,20 @@ Pembuatan reservasi baru dilakukan dari menu **Kalender & Kamar** dengan menekan
    * **Deposit Jaminan**: Pastikan uang deposit jaminan telah diterima (misalnya Rp 100.000 atau Rp 200.000 untuk jaminan kunci & minibar). Jika menerima deposit baru, klik **+ Catat Deposit**, pilih metode bayar, dan simpan.
 4. Klik tombol **Check In Sekarang**.
 5. Status reservasi akan berubah menjadi **CHECKED_IN**, bar di kalender akan berganti warna menjadi aktif, dan tamu dapat dipersilakan menuju kamar.
+
+#### A.1 Pengelolaan Reservasi Grup / Booking Multi-Kamar, Perubahan Rate Plan Massal & Alokasi Deposit Grup
+Untuk pemesanan rombongan atau grup yang memiliki lebih dari satu kamar dalam satu nomor **BID**:
+1. **Kartu Booking Multi-Kamar & Penambahan Kamar**:
+   * Kartu **Booking Multi-Kamar** di tab **Data Tamu** menampilkan daftar kamar aktif beserta progres check-in grup.
+   * Jika ada kamar dalam grup yang dibatalkan, kamar tersebut otomatis dipisahkan dari daftar utama ke dalam lipatan **Riwayat Kamar Dibatalkan** (dilengkapi tombol **+ Pesan Ulang** jika kamar ingin direservasi kembali).
+   * Klik tombol **+ Tambah Kamar** langsung pada kartu **Booking Multi-Kamar** untuk menambahkan kamar fisik baru ke dalam grup yang sama.
+2. **Ubah Rate Plan Massal Seluruh Kamar Grup (Room Only ↔ With Breakfast)**:
+   * Buka salah satu kamar aktif dalam grup, lalu klik tombol **Edit Reservasi**.
+   * Pilih **Rate Plan / Paket Harga** baru (misalnya beralih ke paket *With Breakfast*).
+   * Centang kotak **Terapkan jenis Rate Plan ini ke seluruh kamar aktif dalam grup**, lalu simpan. Sistem akan otomatis memperbarui paket dan menyesuaikan harga seluruh kamar aktif di dalam grup sesuai tipe kamar masing-masing.
+3. **Gunakan Deposit Grup (Uang Muka / DP) ke Tagihan Kamar**:
+   * Apabila uang muka rombongan tercatat pada tab **Jaminan** sebagai **Deposit Grup** (*Jenis: Uang Muka / DP*), klik tombol biru **Gunakan Deposit Grup ke Tagihan**.
+   * Pilih metode alokasi **Seluruh Kamar Grup** (otomatis memotong sisa tagihan kamar-kamar aktif dalam grup secara berurutan) atau **Kamar Ini Saja**, lalu klik **Gunakan ke Tagihan**.
 
 #### B. Prosedur Pindah Kamar (Room Move)
 Jika selama menginap tamu meminta pindah kamar (karena ingin upgrade, downgrade, atau ada kendala fasilitas di kamar lama):
@@ -139,9 +157,10 @@ Modul **Point of Sale (POS)** digunakan untuk mencatat penjualan makanan, minuma
    * **Pelanggan Restoran / Walk-in**:
      * Isi kolom **Nomor Meja** (contoh: `Meja 1`, `Meja VIP`) atau biarkan kosong untuk pesanan bawa pulang (*Takeaway*).
      * Isi kolom **Nama Tamu**.
-3. **Pilih Item Menu**:
+3. **Pilih Item Menu & Pemberian Diskon**:
    * Klik item makanan/minuman dari katalog menu. Item akan masuk ke keranjang pesanan di sisi kanan.
    * Atur jumlah (*Qty*) pesanan, atau tambahkan catatan khusus jika ada permintaan rasa/penyajian dari pelanggan.
+   * **Diskon Per Item & Diskon Pesanan**: Bagi staf yang memiliki hak **Ubah** pada modul **Kasir POS & Resto** (termasuk staf Front Office dan Super Admin), sistem secara otomatis memunculkan kolom input **Diskon Per Item** (pada baris item menu) serta kolom **Diskon Pesanan** (dalam satuan persentase `%` atau nominal `Rp`) lengkap dengan input **Alasan Diskon**. Total kotor, potongan diskon, Service Charge, PBJT, dan total tagihan bersih akan terkalkulasi secara real-time.
 4. **Pilih Metode Penyelesaian Pesanan**:
    * **Opsi A: Bayar Langsung (Bayar CASH / Non-Tunai)**
      * Klik tombol **Bayar CASH**.
@@ -181,16 +200,50 @@ OAK HIMS menyediakan portal pemesanan makanan mandiri untuk tamu langsung dari d
    * Begitu pembayaran sukses, sistem DOKU secara otomatis menyinkronkan status pesanan menjadi **LUNAS**.
    * Petugas resto menerima notifikasi pesanan kamar dan dapat menandai pesanan telah dikonfirmasi dan selesai diantar ke kamar tamu.
 
+#### 6.2 Kurasi Menu, Geser Posisi Kategori & Edit Harga Terintegrasi (In-Room Dining):
+Pengelola hotel dapat mengatur kategori, urutan, hidangan, dan harga yang tampil pada web pemesanan kamar:
+1. **Urutan Posisi Kategori (Drag & Drop / Tombol Panah)**: Pada tab **Katalog Menu**, staf dapat dengan mudah mengklik dan menahan kartu kategori (**drag & drop**) ke posisi mana pun yang diinginkan, atau menggunakan tombol panah kiri/kanan. Urutan posisi langsung tersimpan otomatis secara real-time.
+2. **Status Tampil / Disembunyikan**: Klik tombol status (**✓ Tampil** atau **Disembunyikan**) pada kartu kategori untuk menentukan apakah kategori tersebut muncul di web pemesanan tamu.
+3. **Penyaringan Dropdown Otomatis (Hanya Kategori Tampil)**: Pada filter dropdown tabel produk di bawahnya, sistem secara otomatis hanya memunculkan kategori yang berstatus **✓ Tampil** dan menghitung jumlah produk aktif yang benar-benar tampil, sehingga daftar katalog tidak tercampur oleh kategori yang sedang disembunyikan.
+4. **Opsi Menampilkan Kategori Disembunyikan**: Jika staf/admin ingin mengedit foto atau deskripsi hidangan pada kategori yang sedang disembunyikan, cukup centang kotak **Tampilkan Kategori Disembunyikan** di samping filter dropdown kategori.
+5. **Ubah Harga Langsung (Inline Edit Harga)**: Pada tabel produk kolom **HARGA**, staf cukup mengklik nominal harga untuk langsung mengubah harganya tanpa harus berpindah halaman. Tekan **Enter** atau ikon centang hijau untuk menyimpan, atau tekan **Esc** / ikon silang untuk membatalkan. Perubahan harga ini terintegrasi 100% dan langsung tersinkronisasi ke **Master Produk**, **POS Kasir**, dan **Menu Pemesanan Kamar Tamu (In-Room Dining)**.
+6. **Unggah Foto & Deskripsi Khusus**: Staf dapat mengunggah foto hidangan dan memperbarui deskripsi kuliner per menu agar tampilan web pemesanan kamar menarik bagi tamu.
+
+#### 6.3 Notifikasi Suara Pesanan Masuk (Volume, Pengulangan & Uji Bunyi Dering):
+Sistem dilengkapi alarm audio canggih (*reception chime* Ding-Dong-Ding) untuk memastikan setiap pesanan tamu dari kamar langsung direspons cepat oleh staf resepsionis atau kasir restoran:
+1. **Dering Otomatis Saat Pesanan Masuk**: Setiap kali ada pesanan makanan/minuman kamar yang berstatus **LUNAS**, pop-up rincian pesanan seketika muncul di layar kasir/resepsionis diiringi dering suara bel hotel yang merdu dan jelas.
+2. **Pengaturan Kekuatan Volume**: Staf dapat mengatur kekerasan nada bel dari 0% hingga 100% menggunakan slider volume interaktif atau tombol pintas bisukan suara (*Mute / Unmute*).
+3. **Pilihan Frekuensi Pengulangan Dering**:
+   * **1x Bunyi**: 1 kali dering singkat (~2 detik), cocok untuk lingkungan kerja yang tenang.
+   * **3x Bunyi (Standar)**: 3 kali dering standar (~6 detik), pilihan baku optimal untuk resepsionis.
+   * **5x Bunyi**: 5 kali dering menengah (~10 detik).
+   * **10x Bunyi**: 10 kali dering panjang (~20 detik).
+   * **Berulang Sampai Direspons**: Dering terus berbunyi berulang kali hingga staf menekan tombol **Konfirmasi Pesanan Dapur**, **Sudah Diantar**, atau menutup pop-up.
+4. **Tombol Uji Bunyi Sekarang (Test)**:
+   * Staf dapat menguji kelantangan suara kapan pun tanpa perlu menunggu pesanan asli dengan menekan tombol **🔊 Uji Bunyi Sekarang (Test)**.
+   * Tombol dapat ditekan kembali (**Hentikan Uji Suara**) untuk menghentikan pengujian suara seketika.
+5. **Lokasi Pengaturan Cepat**:
+   * **Di Tab Pengaturan**: Buka menu **DOKU & QR Kamar** → klik tab **Pengaturan**, panel *Pengaturan Suara Notifikasi Pesanan Masuk (In-Room Dining)* tampil di bagian paling atas.
+   * **Di Pop-up Pesanan Kamar**: Staf dapat mengklik ikon speaker di pojok kanan atas pop-up notifikasi untuk membuka laci pengaturan volume dan frekuensi secara instan.
+6. **Penyimpanan Lokal Mandiri**: Pengaturan suara tersimpan otomatis di perangkat/browser staf (*local storage*) sehingga setiap komputer kerja dapat memiliki setelan volume yang disesuaikan dengan kondisi ruangannya masing-masing.
+
 ---
 
 ### 7. Alur Kerja 5: Proses Check-Out, Pemeriksaan Kamar Pre-Checkout & Pelunasan
 
 Saat tamu menyatakan hendak check-out di meja resepsionis, lakukan langkah-langkah berikut:
 
-#### Langkah 1: Permintaan Pemeriksaan Kamar ke Housekeeping
-1. Buka laci rincian reservasi tamu yang bersangkutan di menu **Kalender & Kamar**.
-2. Klik tombol **Minta Pemeriksaan Kamar Pre-Checkout**.
-3. Sistem akan mengirim notifikasi tugas pemeriksaan ke tim Housekeeping untuk mengecek kondisi fisik kamar, perlengkapan hotel (handuk/sprei), barang tamu yang tertinggal, serta pengecekan kulkas minibar kamar.
+#### Langkah 1: Permintaan Pemeriksaan Kamar & Make Up Room ke Housekeeping (Dengan Konfirmasi Pengaman)
+1. Buka laci rincian reservasi tamu yang bersangkutan di menu **Kalender**.
+2. **Untuk Tamu Menginap Harian (`Make Up Room`)**:
+   * Klik tombol **Make Up Room** jika tamu meminta kamarnya dirapikan dan *complimentary* (air mineral, kopi/teh, amenitas) diisi ulang.
+   * Sistem akan menampilkan **Pop-up Konfirmasi Make Up Room** beserta kolom **Catatan untuk Housekeeping (Opsional)** (contoh: *"Tamu minta ekstra handuk"*). Klik **Ya, Kirim Make Up Room**.
+   * Pantau progresnya secara *real-time* pada kartu **Kebersihan Kamar Harian / Make Up Room (FO → HK)** di dalam laci reservasi (`Menunggu Housekeeping`, `Sedang Dibersihkan`, hingga `Sudah Dibersihkan`), lengkap dengan nama Resepsionis yang meminta dan nama Petugas HK yang membersihkan.
+3. **Untuk Tamu Hendak Check-Out (`Minta Pemeriksaan Kamar`)**:
+   * Klik tombol **Minta Pemeriksaan Kamar**.
+   * Sistem menampilkan **Pop-up Konfirmasi Pemeriksaan Pre-Checkout** agar tidak terjadi salah tekan tombol. Klik **Ya, Minta Pemeriksaan**.
+   * Sistem mengirim notifikasi tugas pemeriksaan ke HP tim Housekeeping dan mencatat **nama akun Resepsionis yang meminta** beserta jam permintaannya.
+   * Setelah petugas Housekeeping selesai memeriksa kamar, kartu **Pemeriksaan Kamar Pre-Checkout (FO → HK)** menampilkan status (`Kamar Aman (Clear)` atau `Ada Temuan`) lengkap dengan **nama Petugas HK yang memeriksa** beserta jam selesainya.
 
 #### Langkah 2: Konfirmasi Konsumsi Minibar & Masalah Fasilitas
 1. Setelah tim Housekeeping selesai memeriksa, status pemeriksaan pada laci reservasi akan terbit.
@@ -224,9 +277,9 @@ Saat tamu menyatakan hendak check-out di meja resepsionis, lakukan langkah-langk
 
 ### 8. Alur Kerja 6: Dokumen & Cetak (Print Folio, Registration Card, Kwitansi, Invoice)
 
-Menu **Dokumen & Print** digunakan untuk menerbitkan dokumen resmi hotel dengan tata letak kop surat (*letterhead*) resmi OAK LAWANG:
+Menu **Dokumen** digunakan untuk menerbitkan dokumen resmi hotel dengan tata letak kop surat (*letterhead*) resmi OAK LAWANG:
 
-1. Buka menu **Dokumen & Print** dari bilah navigasi samping kiri.
+1. Buka menu **Dokumen** dari bilah navigasi samping kiri.
 2. Pilih reservasi tamu yang bersangkutan pada daftar reservasi aktif (atau klik tombol **Cetak Folio** langsung dari laci reservasi tamu).
 3. **Pilih Jenis Dokumen yang Akan Diterbitkan**:
    * **Registration Card (Formulir Registrasi Tamu)**:
@@ -272,12 +325,12 @@ Menu **Transaksi & Folio** adalah pusat pembukuan seluruh perputaran uang hotel.
 
 ---
 
-### 10. Alur Kerja 8: Buku Tamu & CRM (Tamu / CRM)
+### 10. Alur Kerja 8: Buku Tamu & CRM (CRM)
 
-Menu **Tamu / CRM** berfungsi mencatat profil seluruh pelanggan hotel agar Front Office dapat memberikan pelayanan yang personal dan akrab:
+Menu **CRM** berfungsi mencatat profil seluruh pelanggan hotel agar Front Office dapat memberikan pelayanan yang personal dan akrab:
 
 #### A. Mengelola Database Tamu
-1. Buka menu **Tamu / CRM**, lalu pilih tab **Ringkasan & Database**.
+1. Buka menu **CRM**, lalu pilih tab **CRM & Database Pelanggan**.
 2. Untuk mencari data tamu lama, ketik nama, nomor handphone, email, atau NIK KTP pada kolom pencarian: **"Cari nama, telepon, email, atau NIK..."**.
 3. Gunakan filter **Segmen** untuk melihat kelompok tamu tertentu (seperti tamu berstatus **VIP**).
 4. Tabel menampilkan informasi: Nama Pelanggan, Segmen, Jumlah Kunjungan Menginap, Total Uang yang Dibelanjakan (*Total Belanja*), Tanggal Kunjungan Terakhir, dan tombol Aksi.

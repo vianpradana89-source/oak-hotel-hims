@@ -220,9 +220,9 @@ export async function getMinibarCatalogAndRoomContext(
       roomStandardsMap.set(s.menu_item_id, s);
     }
   }
-  // Per-role fallback: if roomInfo's specific room_type_id has no standards for a given role
-  // (e.g. admin added PAID_MINIBAR to only one room type), fall back to property-wide standards for that role.
-  for (const role of ['COMPLIMENTARY', 'PAID_MINIBAR'] as const) {
+  // Per-role fallback: only COMPLIMENTARY falls back to property-wide standards if a room type has none.
+  // PAID_MINIBAR must strictly respect room_type_id exclusions (e.g. Standard rooms without minibar).
+  for (const role of ['COMPLIMENTARY'] as const) {
     const hasRoleForRoom = Array.from(roomStandardsMap.values()).some((s) => s.item_role === role);
     if (!hasRoleForRoom) {
       for (const s of allPropertyStandards) {
@@ -340,6 +340,11 @@ export async function getMinibarCatalogAndRoomContext(
     }));
 
   // Look up the most recent cleaning task on this room to see the exact minibar items & quantities stocked by the Room Attendant
+  // Only apply if this room type is actually eligible for PAID_MINIBAR (or no property-wide PAID_MINIBAR standards exist)
+  const propertyHasPaidMinibarStandards = allPropertyStandards.some((s) => s.item_role === 'PAID_MINIBAR');
+  const roomTypeAllowsPaidMinibar = !propertyHasPaidMinibarStandards || minibarDefaults.length > 0;
+  const allowedPaidMinibarIds = new Set<number>(minibarDefaults.map((m) => Number(m.menu_item_id)));
+
   let lastCleaningStockedMinibar: {
     task_id: number;
     completed_at: string | null;
@@ -347,7 +352,7 @@ export async function getMinibarCatalogAndRoomContext(
     items: MinibarConsumedItemSnapshot[];
   } | null = null;
 
-  if (roomId) {
+  if (roomId && roomTypeAllowsPaidMinibar) {
     const lastCleanRes = await client.query(
       `SELECT id, completed_at, complimentary_restock_meta
          FROM housekeeping_tasks
@@ -363,9 +368,12 @@ export async function getMinibarCatalogAndRoomContext(
     if ((lastCleanRes.rowCount ?? 0) > 0) {
       const cRow = lastCleanRes.rows[0];
       const meta = cRow.complimentary_restock_meta || {};
-      const stockedArr: MinibarConsumedItemSnapshot[] = Array.isArray(meta.stocked_minibar_items)
+      const rawStockedArr: MinibarConsumedItemSnapshot[] = Array.isArray(meta.stocked_minibar_items)
         ? meta.stocked_minibar_items
         : [];
+      const stockedArr = propertyHasPaidMinibarStandards
+        ? rawStockedArr.filter((st) => allowedPaidMinibarIds.has(Number(st.menu_item_id)))
+        : rawStockedArr;
       if (stockedArr.length > 0) {
         lastCleaningStockedMinibar = {
           task_id: Number(cRow.id),
@@ -584,7 +592,10 @@ export async function upsertRoomMinibarStandard(
   propertyId: number,
   input: {
     room_type_id?: number | null;
+    room_type_ids?: number[] | null;
     apply_all_room_types?: boolean;
+    exclude_standard_room_types?: boolean;
+    sync_exact_room_types?: boolean;
     menu_item_id: number;
     standard_qty: number;
     item_role: 'PAID_MINIBAR' | 'COMPLIMENTARY';
@@ -605,11 +616,51 @@ export async function upsertRoomMinibarStandard(
   }
 
   let targetRoomTypeIds: number[] = [];
-  if (input.apply_all_room_types || !input.room_type_id || Number(input.room_type_id) <= 0) {
+  if (Array.isArray(input.room_type_ids)) {
+    const validIds = input.room_type_ids
+      .map((id) => Number(id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    if (validIds.length > 0) {
+      const rtRes = await client.query(
+        `SELECT id FROM room_types WHERE property_id = $1 AND id = ANY($2::int[]) ORDER BY id ASC`,
+        [propertyId, validIds]
+      );
+      targetRoomTypeIds = rtRes.rows.map((r: any) => Number(r.id));
+    }
+  } else if (input.exclude_standard_room_types) {
+    const rtRes = await client.query(
+      `SELECT id FROM room_types
+        WHERE property_id = $1
+          AND UPPER(COALESCE(name, '')) NOT LIKE '%STANDARD%'
+          AND UPPER(COALESCE(code, '')) NOT LIKE 'STD%'
+        ORDER BY id ASC`,
+      [propertyId]
+    );
+    targetRoomTypeIds = rtRes.rows.map((r: any) => Number(r.id));
+  } else if (input.apply_all_room_types || !input.room_type_id || Number(input.room_type_id) <= 0) {
     const rtRes = await client.query(`SELECT id FROM room_types WHERE property_id = $1 ORDER BY id ASC`, [propertyId]);
     targetRoomTypeIds = rtRes.rows.map((r: any) => Number(r.id));
   } else {
     targetRoomTypeIds = [Number(input.room_type_id)];
+  }
+
+  if (input.sync_exact_room_types || input.exclude_standard_room_types) {
+    if (targetRoomTypeIds.length === 0) {
+      await client.query(
+        `DELETE FROM room_type_minibar_standard
+          WHERE property_id = $1 AND menu_item_id = $2 AND item_role = $3`,
+        [propertyId, menuItemId, itemRole]
+      );
+    } else {
+      await client.query(
+        `DELETE FROM room_type_minibar_standard
+          WHERE property_id = $1
+            AND menu_item_id = $2
+            AND item_role = $3
+            AND NOT (room_type_id = ANY($4::int[]))`,
+        [propertyId, menuItemId, itemRole, targetRoomTypeIds]
+      );
+    }
   }
 
   const upserted: any[] = [];
@@ -642,6 +693,57 @@ export async function upsertRoomMinibarStandard(
   );
 
   return upserted;
+}
+
+/**
+ * Bulk-excludes Standard room types (e.g. Standard King, Standard Twin) from all PAID_MINIBAR standards
+ * while keeping COMPLIMENTARY standards (e.g. Air Mineral) intact.
+ */
+export async function excludeStandardRoomTypesFromPaidMinibar(
+  client: PoolClient,
+  propertyId: number,
+  customStandardRoomTypeIds?: number[] | null
+) {
+  let stdRtRows: Array<{ id: number; name: string }> = [];
+  if (Array.isArray(customStandardRoomTypeIds) && customStandardRoomTypeIds.length > 0) {
+    const cleanIds = customStandardRoomTypeIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    const rtRes = await client.query(
+      `SELECT id, name FROM room_types WHERE property_id = $1 AND id = ANY($2::int[]) ORDER BY id ASC`,
+      [propertyId, cleanIds]
+    );
+    stdRtRows = rtRes.rows.map((r: any) => ({ id: Number(r.id), name: String(r.name || '') }));
+  } else {
+    const rtRes = await client.query(
+      `SELECT id, name FROM room_types
+        WHERE property_id = $1
+          AND (UPPER(COALESCE(name, '')) LIKE '%STANDARD%' OR UPPER(COALESCE(code, '')) LIKE 'STD%')
+        ORDER BY id ASC`,
+      [propertyId]
+    );
+    stdRtRows = rtRes.rows.map((r: any) => ({ id: Number(r.id), name: String(r.name || '') }));
+  }
+
+  if (stdRtRows.length === 0) {
+    throw Object.assign(
+      new Error('Tidak ditemukan tipe kamar Standard pada properti ini.'),
+      { statusCode: 404, code: 'NO_STANDARD_ROOM_TYPES' }
+    );
+  }
+
+  const stdRtIds = stdRtRows.map((r) => r.id);
+  const delRes = await client.query(
+    `DELETE FROM room_type_minibar_standard
+      WHERE property_id = $1
+        AND item_role = 'PAID_MINIBAR'
+        AND room_type_id = ANY($2::int[])`,
+    [propertyId, stdRtIds]
+  );
+
+  return {
+    excluded_room_type_ids: stdRtIds,
+    excluded_room_type_names: stdRtRows.map((r) => r.name),
+    deleted_count: delRes.rowCount ?? 0,
+  };
 }
 
 /**
@@ -1567,4 +1669,214 @@ export async function confirmCheckoutMinibarBilling(
         }
       : null,
   };
+}
+
+/**
+ * Restores minibar inventory stock (+qty to stock_balances & stock_movements) and
+ * reverses any minibar deposit deductions (deposit_events APPLY) when a minibar
+ * folio entry or reservation/booking transaction is voided/cancelled/deleted.
+ */
+export async function restoreMinibarStockAndDepositForReservation(params: {
+  client: PoolClient;
+  propertyId: number;
+  reservationId: number;
+  taskId?: number | null;
+  actorUserId?: string | number | null;
+  actorName?: string | null;
+}): Promise<{ restoredItemsCount: number; depositRestoredAmount: number }> {
+  const { client, propertyId, reservationId, taskId } = params;
+  let restoredItemsCount = 0;
+  let depositRestoredAmount = 0;
+
+  // 1. Find ROOM_MINIBAR_POSTING stock_operations for this reservation (and optional taskId)
+  const opsRes = await client.query(
+    `SELECT id, operation_key, metadata
+       FROM stock_operations
+      WHERE property_id = $1
+        AND operation_type = 'ROOM_MINIBAR_POSTING'
+        AND (
+          (metadata->>'reservation_id') = $2
+          OR ($3::int IS NOT NULL AND (
+            (metadata->>'task_id') = $3::text
+            OR operation_key = ('HK_MB_FO_CONFIRM_TASK_' || $3::text)
+          ))
+        )
+      ORDER BY id ASC`,
+    [propertyId, String(reservationId), taskId ?? null]
+  );
+
+  const createdByNum =
+    params.actorUserId && Number.isInteger(Number(params.actorUserId)) && Number(params.actorUserId) > 0
+      ? Number(params.actorUserId)
+      : null;
+
+  for (const op of opsRes.rows) {
+    const saleOpId = Number(op.id);
+    const voidOpKey = `HK_MB_VOID_OP_${saleOpId}`;
+
+    const existingVoid = await client.query(
+      `SELECT id FROM stock_operations WHERE property_id = $1 AND operation_key = $2 LIMIT 1`,
+      [propertyId, voidOpKey]
+    );
+    if ((existingVoid.rowCount ?? 0) > 0) continue;
+
+    const movsRes = await client.query(
+      `SELECT product_id, location_id, quantity_delta, base_unit_code, unit_cost
+         FROM stock_movements
+        WHERE operation_id = $1
+          AND property_id = $2
+          AND quantity_delta < 0
+        ORDER BY id ASC`,
+      [saleOpId, propertyId]
+    );
+    if ((movsRes.rowCount ?? 0) === 0) continue;
+
+    const voidOpIns = await client.query(
+      `INSERT INTO stock_operations (
+         property_id, operation_type, operation_key, payload_fingerprint,
+         notes, metadata, created_by, created_at
+       ) VALUES ($1, 'STOCK_ADJUSTMENT', $2, $3, $4, $5, $6, NOW())
+       RETURNING id`,
+      [
+        propertyId,
+        voidOpKey,
+        voidOpKey,
+        `Pengembalian stok pembatalan Minibar Reservasi #${reservationId}`,
+        JSON.stringify({
+          reservation_id: reservationId,
+          reversed_operation_id: saleOpId,
+          reason: 'MINIBAR_VOID_OR_DELETE',
+          actor_name: params.actorName || 'System',
+        }),
+        createdByNum,
+      ]
+    );
+    const voidOpId = Number(voidOpIns.rows[0].id);
+
+    for (const m of movsRes.rows) {
+      const productId = Number(m.product_id);
+      const locationId = Number(m.location_id);
+      const restoreQty = Math.abs(parseFloat(String(m.quantity_delta || '0')));
+      if (!Number.isFinite(restoreQty) || restoreQty <= 0) continue;
+
+      const balRes = await client.query(
+        `SELECT id, quantity FROM stock_balances
+          WHERE property_id = $1 AND product_id = $2 AND location_id = $3
+          FOR UPDATE`,
+        [propertyId, productId, locationId]
+      );
+      const prevBal = (balRes.rowCount ?? 0) > 0 ? parseFloat(String(balRes.rows[0].quantity || '0')) : 0;
+      const nextBal = prevBal + restoreQty;
+
+      await client.query(
+        `INSERT INTO stock_movements (
+           operation_id, property_id, product_id, location_id,
+           packaging_id, packaging_code, packaging_label,
+           quantity_delta, base_unit_code, unit_cost, created_at
+         ) VALUES ($1, $2, $3, $4, NULL, NULL, NULL, $5, $6, $7, NOW())`,
+        [
+          voidOpId,
+          propertyId,
+          productId,
+          locationId,
+          restoreQty.toFixed(3),
+          m.base_unit_code || 'PCS',
+          m.unit_cost !== null && m.unit_cost !== undefined ? parseFloat(String(m.unit_cost)) : 0,
+        ]
+      );
+
+      if ((balRes.rowCount ?? 0) > 0) {
+        await client.query(
+          `UPDATE stock_balances
+              SET quantity = $1, updated_at = NOW()
+            WHERE property_id = $2 AND product_id = $3 AND location_id = $4`,
+          [nextBal.toFixed(3), propertyId, productId, locationId]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO stock_balances (property_id, product_id, location_id, quantity, updated_at)
+           VALUES ($1, $2, $3, $4, NOW())`,
+          [propertyId, productId, locationId, nextBal.toFixed(3)]
+        );
+      }
+      restoredItemsCount += 1;
+    }
+  }
+
+  // 2. Restore any minibar DEPOSIT_APPLY entries & deposit_events for this reservation/task
+  const depFolioRes = await client.query(
+    `SELECT id, source_id, amount
+       FROM folio_entries
+      WHERE property_id = $1
+        AND reservation_id = $2
+        AND entry_type = 'DEPOSIT_APPLY'
+        AND COALESCE(is_voided, FALSE) = FALSE
+        AND (
+          $3::int IS NULL
+          OR notes ILIKE ('%Task #' || $3::text || '%')
+          OR description ILIKE '%Minibar%'
+        )`,
+    [propertyId, reservationId, taskId ?? null]
+  );
+
+  const affectedDepositIds = new Set<number>();
+  const depFolioIdsToDelete: number[] = [];
+
+  for (const df of depFolioRes.rows) {
+    const dfId = Number(df.id);
+    const depId = Number(df.source_id);
+    depFolioIdsToDelete.push(dfId);
+    if (Number.isInteger(depId) && depId > 0) {
+      affectedDepositIds.add(depId);
+    }
+    depositRestoredAmount += Number(df.amount || 0);
+
+    await client.query(
+      `DELETE FROM deposit_events
+        WHERE property_id = $1
+          AND folio_entry_id = $2
+          AND event_type = 'APPLY'`,
+      [propertyId, dfId]
+    );
+  }
+
+  if (depFolioIdsToDelete.length > 0) {
+    await client.query(
+      `DELETE FROM folio_entries WHERE id = ANY($1::int[])`,
+      [depFolioIdsToDelete]
+    );
+  }
+
+  for (const depId of affectedDepositIds) {
+    const nextEvRes = await client.query(
+      `SELECT * FROM deposit_events WHERE deposit_id = $1 ORDER BY id ASC`,
+      [depId]
+    );
+    const nextBal = deriveDepositBalance(nextEvRes.rows);
+    await client.query(
+      `UPDATE deposits SET status = $1, updated_at = NOW() WHERE id = $2`,
+      [nextBal.status, depId]
+    );
+  }
+
+  // 3. Reset housekeeping_tasks minibar_billing_status if applicable
+  if (taskId) {
+    await client.query(
+      `UPDATE housekeeping_tasks
+          SET minibar_billing_status = 'PENDING_CONFIRMATION',
+              updated_at = NOW()
+        WHERE id = $1 AND property_id = $2 AND minibar_billing_status = 'CONFIRMED_BILLED'`,
+      [taskId, propertyId]
+    );
+  } else {
+    await client.query(
+      `UPDATE housekeeping_tasks
+          SET minibar_billing_status = 'PENDING_CONFIRMATION',
+              updated_at = NOW()
+        WHERE reservation_id = $1 AND property_id = $2 AND minibar_billing_status = 'CONFIRMED_BILLED'`,
+      [reservationId, propertyId]
+    );
+  }
+
+  return { restoredItemsCount, depositRestoredAmount };
 }

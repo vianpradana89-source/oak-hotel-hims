@@ -1,6 +1,7 @@
 import { Pool, PoolClient } from 'pg';
 import { lockCanonicalAvailabilityRows, mutateCanonicalAvailabilityRow, canonicalAvailabilityKey as availKey } from '../inventory/canonicalAvailability';
 import { calculatePriceQuote, createReservationRateSnapshots } from '../pricing/pricingService';
+import { normalizeQuoteToCommercialRoomGross } from '../pricing/bookingPricingAuthority';
 import { normalizeHotelDate, addHotelDays, enumerateHotelDates, hotelDateKey } from '../../utils/hotelDate';
 import type { PriceQuoteResult } from '../../domains/pricing/pricingTypes';
 import { getEffectivePaymentStateForReservation } from '../payments/paymentAllocationService';
@@ -13,9 +14,26 @@ import { normalizeDigitsOnly, syncPrimaryGuestFromReservation } from '../guests/
 
 const hasRows = (result: any): boolean => Number(result?.rowCount ?? 0) > 0;
 
+function normalizeRoomPhysicalStatus(value: any): string | null {
+  const normalized = String(value || '').trim().toUpperCase();
+  if (!normalized) return null;
+  if (normalized === 'READY' || normalized === 'VACANT' || normalized === 'VACANT_CLEAN') return 'VACANT_CLEAN';
+  if (normalized === 'KOTOR' || normalized === 'DIRTY' || normalized === 'VACANT_DIRTY') return 'VACANT_DIRTY';
+  if (normalized === 'OCCUPIED' || normalized === 'BOOKED' || normalized === 'OCCUPIED_CLEAN') return 'OCCUPIED_CLEAN';
+  if (normalized === 'OCCUPIED_DIRTY') return 'OCCUPIED_DIRTY';
+  if (normalized === 'CLEANING') return 'CLEANING';
+  if (normalized === 'INSPECTED') return 'INSPECTED';
+  if (normalized === 'MAINT' || normalized === 'MAINTENANCE' || normalized === 'OUT_OF_ORDER') return 'OUT_OF_ORDER';
+  if (normalized === 'OUT_OF_SERVICE') return 'OUT_OF_SERVICE';
+  return null;
+}
+
 function isRoomStatusSellable(statusValue: any): boolean {
-  const s = String(statusValue || '').toUpperCase();
-  return s === 'VACANT_CLEAN' || s === 'READY' || s === 'VACANT';
+  const normalizedStatus = normalizeRoomPhysicalStatus(statusValue);
+  if (normalizedStatus === null) {
+    return true;
+  }
+  return normalizedStatus !== 'OUT_OF_ORDER' && normalizedStatus !== 'OUT_OF_SERVICE';
 }
 
 function generateBookingNumber(client: any, source: string = 'WALKIN'): string {
@@ -440,14 +458,14 @@ export async function addRoomToBooking(
     // ── 8. Price quote (with required rate_plan_id) ───────────────────────
     let quote: PriceQuoteResult | null = null;
     try {
-      quote = await calculatePriceQuote(client, {
+      quote = normalizeQuoteToCommercialRoomGross(await calculatePriceQuote(client, {
         property_id: propertyId,
         room_type_id: canonicalRoomTypeId,
         rate_plan_id: ratePlanId,
         check_in: checkIn,
         check_out: blockCheckOut,
         stay_type: stayType as 'DAY_USE' | 'OVERNIGHT' | undefined
-      });
+      }));
     } catch (quoteErr: any) {
       await client.query('ROLLBACK');
       throw Object.assign(

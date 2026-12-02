@@ -6,6 +6,7 @@ import { generateDepositNumber } from './depositNumberService';
 import { enrichGroupRowsWithReleaseMetadata, deriveGroupGuaranteeStateFromChildren } from '../guarantees/bookingGroupReleaseEligibility';
 import type {
   ApplyDepositInput,
+  ApplyGroupDepositInput,
   DepositBalanceSummary,
   DepositEventType,
   DepositPurpose,
@@ -684,6 +685,294 @@ export async function applyDeposit(pool: Pool, input: ApplyDepositInput): Promis
   }
 }
 
+export async function applyGroupDeposit(pool: Pool, input: ApplyGroupDepositInput): Promise<any> {
+  const propertyId = requirePositiveInteger(input.propertyId, 'property_id');
+  const callerReservationId = requirePositiveInteger(input.reservationId, 'reservation_id');
+  const depositId = requirePositiveInteger(input.depositId, 'deposit_id');
+  const idempotencyKey = validateIdempotencyKey(input.idempotencyKey);
+  const mode = input.mode === 'SINGLE' ? 'SINGLE' : 'AUTO_GROUP';
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+    await lockIdempotencyKey(client, propertyId, idempotencyKey);
+
+    const depositRes = await client.query(
+      `SELECT * FROM deposits WHERE id = $1 AND property_id = $2 FOR UPDATE`,
+      [depositId, propertyId]
+    );
+    if ((depositRes.rowCount ?? 0) === 0) {
+      throw domainError(404, 'DEPOSIT_NOT_FOUND', 'Deposit grup tidak ditemukan untuk properti ini');
+    }
+    const deposit = depositRes.rows[0];
+    const depositScope = String(deposit.scope || 'ROOM_RESERVATION').toUpperCase();
+    if (depositScope !== 'BOOKING_GROUP') {
+      throw domainError(409, 'DEPOSIT_SCOPE_MISMATCH', 'Deposit ini bukan Deposit Grup (BOOKING_GROUP)');
+    }
+
+    const depositPurpose =
+      deposit.purpose === undefined || deposit.purpose === null
+        ? null
+        : String(deposit.purpose).trim().toUpperCase();
+    if (depositPurpose !== null && depositPurpose !== 'ADVANCE_PAYMENT') {
+      throw domainError(
+        409,
+        'SECURITY_DEPOSIT_APPLY_FORBIDDEN',
+        depositPurpose === 'SECURITY_DEPOSIT'
+          ? 'Jaminan (SECURITY_DEPOSIT) tidak dapat digunakan ke tagihan.'
+          : `Deposit dengan purpose ${depositPurpose} tidak dapat diterapkan ke tagihan.`
+      );
+    }
+
+    const bookingId = Number(deposit.booking_id || 0);
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      throw domainError(400, 'BOOKING_GROUP_INTEGRITY_ERROR', 'Deposit grup tidak memiliki booking_id yang valid');
+    }
+
+    // Lock booking & active children in deterministic order
+    const bookingRes = await client.query(
+      `SELECT id, bid FROM bookings WHERE id = $1 AND property_id = $2 FOR UPDATE`,
+      [bookingId, propertyId]
+    );
+    if ((bookingRes.rowCount ?? 0) === 0) {
+      throw domainError(404, 'BOOKING_NOT_FOUND', 'Booking grup tidak ditemukan');
+    }
+
+    const childrenRes = await client.query(
+      `SELECT r.id, r.room_id, rm.room_number, r.guest_name, r.status, r.stay_status,
+              r.total_price, r.amount_paid, r.applied_deposit, r.remaining_balance
+         FROM reservations r
+         LEFT JOIN rooms rm ON rm.id = r.room_id
+        WHERE r.booking_id = $1
+        ORDER BY r.stay_sequence ASC, r.id ASC
+        FOR UPDATE OF r`,
+      [bookingId]
+    );
+    const allChildren = childrenRes.rows;
+    if (!allChildren.some((c: any) => Number(c.id) === callerReservationId)) {
+      throw domainError(403, 'BOOKING_MISMATCH', 'Reservasi ini bukan bagian dari booking grup pemilik deposit');
+    }
+
+    const replay = await findIdempotentEvent(client, propertyId, idempotencyKey, 'APPLY');
+    if (replay) {
+      const existing = await hydrateDeposit(client, depositId);
+      await client.query('COMMIT');
+      return { deposit: existing, event: replay, idempotent_replay: true };
+    }
+
+    const before = deriveDepositBalance(await getEvents(client, depositId));
+    if (before.status === 'CANCELLED' || before.status === 'CLOSED' || before.remaining <= 0) {
+      throw domainError(409, 'DEPOSIT_NOT_OPEN', 'Saldo deposit grup sudah tidak tersedia untuk digunakan');
+    }
+
+    const eligibleChildren = allChildren.filter((c: any) => {
+      const st = String(c.status || '').toUpperCase();
+      const staySt = String(c.stay_status || '').toUpperCase();
+      return (st === 'BOOKED' || st === 'CHECKED_IN') && staySt !== 'CANCELLED' && staySt !== 'NO_SHOW';
+    });
+    if (eligibleChildren.length === 0) {
+      throw domainError(409, 'NO_ELIGIBLE_GROUP_ROOMS', 'Tidak ada kamar aktif (BOOKED / CHECKED_IN) dalam grup ini');
+    }
+
+    // Compute authoritative financials for each eligible child
+    const childFinancialsMap = new Map<number, { row: any; fin: any }>();
+    for (const child of eligibleChildren) {
+      const fin = await recalculateReservationFinancials(client, Number(child.id), propertyId);
+      childFinancialsMap.set(Number(child.id), { row: child, fin });
+    }
+
+    // Build allocation plan
+    const plannedAllocations: Array<{ reservationId: number; roomNumber: string; amount: number }> = [];
+    if (Array.isArray(input.allocations) && input.allocations.length > 0) {
+      for (const item of input.allocations) {
+        const resId = requirePositiveInteger(item.reservationId, 'allocations.reservationId');
+        const allocAmt = requirePositiveInteger(item.amount, 'allocations.amount');
+        const entry = childFinancialsMap.get(resId);
+        if (!entry) {
+          throw domainError(409, 'RESERVATION_NOT_ELIGIBLE', `Reservasi #${resId} tidak aktif atau bukan anggota grup ini`);
+        }
+        const rem = Math.max(0, Math.round(Number(entry.fin.remaining_balance || 0)));
+        if (allocAmt > rem) {
+          throw domainError(409, 'DEPOSIT_APPLY_EXCEEDS_OUTSTANDING', `Nominal alokasi untuk Kamar ${entry.row.room_number || resId} melebihi sisa tagihan kamar (Rp ${rem.toLocaleString('id-ID')})`, {
+            reservation_id: resId,
+            apply_amount: allocAmt,
+            eligible_outstanding: rem
+          });
+        }
+        plannedAllocations.push({
+          reservationId: resId,
+          roomNumber: String(entry.row.room_number || resId),
+          amount: allocAmt
+        });
+      }
+    } else if (mode === 'SINGLE') {
+      const requestedAmount = requirePositiveInteger(input.amount, 'amount');
+      const entry = childFinancialsMap.get(callerReservationId);
+      if (!entry) {
+        throw domainError(409, 'RESERVATION_NOT_ELIGIBLE', 'Kamar ini tidak aktif untuk penggunaan deposit');
+      }
+      const rem = Math.max(0, Math.round(Number(entry.fin.remaining_balance || 0)));
+      if (requestedAmount > rem) {
+        throw domainError(409, 'DEPOSIT_APPLY_EXCEEDS_OUTSTANDING', `Nominal melebihi sisa tagihan kamar ini (Rp ${rem.toLocaleString('id-ID')})`);
+      }
+      plannedAllocations.push({
+        reservationId: callerReservationId,
+        roomNumber: String(entry.row.room_number || callerReservationId),
+        amount: requestedAmount
+      });
+    } else {
+      // AUTO_GROUP: distribute requested amount (or max available) across unpaid rooms in group
+      const totalGroupOutstanding = Array.from(childFinancialsMap.values()).reduce(
+        (sum, { fin }) => sum + Math.max(0, Math.round(Number(fin.remaining_balance || 0))),
+        0
+      );
+      if (totalGroupOutstanding <= 0) {
+        throw domainError(409, 'GROUP_ALREADY_PAID', 'Seluruh kamar aktif dalam grup ini sudah lunas (sisa tagihan Rp 0)');
+      }
+      const targetTotal =
+        input.amount !== undefined && input.amount !== null && Number(input.amount) > 0
+          ? requirePositiveInteger(input.amount, 'amount')
+          : Math.min(before.remaining, totalGroupOutstanding);
+
+      if (targetTotal > before.remaining) {
+        throw domainError(409, 'INSUFFICIENT_DEPOSIT_BALANCE', 'Nominal yang dimasukkan melebihi sisa saldo deposit grup');
+      }
+      if (targetTotal > totalGroupOutstanding) {
+        throw domainError(409, 'DEPOSIT_APPLY_EXCEEDS_OUTSTANDING', `Nominal melebihi total sisa tagihan seluruh kamar grup (Rp ${totalGroupOutstanding.toLocaleString('id-ID')})`);
+      }
+
+      // Put callerReservationId first if it has unpaid balance, then remaining rooms in stay_sequence order
+      const orderedEntries = Array.from(childFinancialsMap.entries()).sort(([idA], [idB]) => {
+        if (idA === callerReservationId) return -1;
+        if (idB === callerReservationId) return 1;
+        return 0;
+      });
+
+      let remainingToAllocate = targetTotal;
+      for (const [resId, { row, fin }] of orderedEntries) {
+        if (remainingToAllocate <= 0) break;
+        const roomRem = Math.max(0, Math.round(Number(fin.remaining_balance || 0)));
+        if (roomRem <= 0) continue;
+        const slice = Math.min(remainingToAllocate, roomRem);
+        if (slice > 0) {
+          plannedAllocations.push({
+            reservationId: resId,
+            roomNumber: String(row.room_number || resId),
+            amount: slice
+          });
+          remainingToAllocate -= slice;
+        }
+      }
+    }
+
+    const totalAllocated = plannedAllocations.reduce((s, a) => s + a.amount, 0);
+    if (totalAllocated <= 0) {
+      throw domainError(400, 'VALIDATION_ERROR', 'Tidak ada nominal alokasi deposit yang valid');
+    }
+    if (totalAllocated > before.remaining) {
+      throw domainError(409, 'INSUFFICIENT_DEPOSIT_BALANCE', 'Total alokasi melebihi sisa saldo deposit grup');
+    }
+
+    const anchorReservationId = Number(deposit.reservation_id);
+    const createdEvents: any[] = [];
+    const createdFolios: any[] = [];
+    const updatedFinancials: Record<number, any> = {};
+
+    for (let i = 0; i < plannedAllocations.length; i++) {
+      const alloc = plannedAllocations[i];
+      const entry = childFinancialsMap.get(alloc.reservationId)!;
+      const eventKey = i === 0 ? idempotencyKey : `${idempotencyKey}#${i + 1}`;
+      const noteText = input.notes
+        ? `${input.notes} (Kamar ${alloc.roomNumber})`
+        : `Alokasi Deposit Grup ${deposit.deposit_number} ke Kamar ${alloc.roomNumber}`;
+
+      const folioResult = await client.query(
+        `INSERT INTO folio_entries (
+           reservation_id, property_id, entry_type, description, amount, direction,
+           source_type, source_id, status, actor_user_id, actor_name_snapshot,
+           actor_role_snapshot, base_amount, unit_price, quantity, notes
+         ) VALUES ($1, $2, 'DEPOSIT_APPLY', $3, $4, 'CREDIT',
+           'DEPOSIT', $5, 'POSTED', $6, $7, $8, $4, $4, 1, $9)
+         RETURNING *`,
+        [
+          alloc.reservationId,
+          propertyId,
+          `Deposit Grup diterapkan: ${deposit.deposit_number} (Kamar ${alloc.roomNumber})`,
+          alloc.amount,
+          String(depositId),
+          input.actor.userId,
+          input.actor.name,
+          input.actor.role,
+          noteText
+        ]
+      );
+      const folio = folioResult.rows[0];
+      createdFolios.push(folio);
+
+      const eventResult = await client.query(
+        `INSERT INTO deposit_events (
+           deposit_id, property_id, reservation_id, event_type, amount,
+           folio_entry_id, idempotency_key, performed_by, notes
+         ) VALUES ($1, $2, $3, 'APPLY', $4, $5, $6, $7, $8)
+         RETURNING *`,
+        [
+          depositId,
+          propertyId,
+          anchorReservationId,
+          alloc.amount,
+          folio.id,
+          eventKey,
+          input.actor.name,
+          noteText
+        ]
+      );
+      createdEvents.push(eventResult.rows[0]);
+
+      const ordinaryFallback = Math.max(0, Number(entry.fin.amount_paid || 0));
+      const newFin = await recalculateReservationFinancials(client, alloc.reservationId, propertyId, ordinaryFallback);
+      updatedFinancials[alloc.reservationId] = newFin;
+
+      await logDepositAudit(
+        client,
+        'DEPOSIT_APPLIED',
+        propertyId,
+        alloc.reservationId,
+        {
+          deposit_id: depositId,
+          deposit_number: deposit.deposit_number,
+          deposit_scope: 'BOOKING_GROUP',
+          deposit_event_id: eventResult.rows[0].id,
+          folio_entry_id: folio.id,
+          amount: alloc.amount,
+          room_number: alloc.roomNumber,
+          deposit_purpose: depositPurpose,
+          actor_user_id: input.actor.userId,
+          actor_name: input.actor.name
+        },
+        eventKey
+      );
+    }
+
+    const balance = await updateStatusProjection(client, depositId);
+    const hydrated = await hydrateDeposit(client, depositId);
+    await client.query('COMMIT');
+    return {
+      deposit: hydrated,
+      events: createdEvents,
+      folio_entries: createdFolios,
+      allocations: plannedAllocations,
+      total_allocated: totalAllocated,
+      balance,
+      reservation_financials: updatedFinancials
+    };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export async function refundDeposit(pool: Pool, input: RefundDepositInput): Promise<any> {
   const propertyId = requirePositiveInteger(input.propertyId, 'property_id');
   const reservationId = requirePositiveInteger(input.reservationId, 'reservation_id');
@@ -1168,6 +1457,7 @@ export async function reconcileDeposit(client: PoolClient | Pool, depositId: num
        e.*,
        d.property_id AS deposit_property_id,
        d.reservation_id AS deposit_reservation_id,
+       d.scope AS deposit_scope,
        pt.amount AS payment_amount,
        pt.transaction_type AS payment_type,
        pt.status AS payment_status,
@@ -1243,7 +1533,7 @@ export async function reconcileDeposit(client: PoolClient | Pool, depositId: num
       }
       if (asInteger(event.folio_amount) !== amount) fail('FOLIO_AMOUNT_MISMATCH', 'Folio projection amount differs from deposit event');
       if (Number(event.folio_property_id) !== Number(event.property_id)) fail('FOLIO_PROPERTY_MISMATCH', 'Folio projection property differs from event');
-      if (Number(event.folio_reservation_id) !== Number(event.reservation_id)) fail('FOLIO_RESERVATION_MISMATCH', 'Folio projection reservation differs from event');
+      if (event.deposit_scope !== 'BOOKING_GROUP' && Number(event.folio_reservation_id) !== Number(event.reservation_id)) fail('FOLIO_RESERVATION_MISMATCH', 'Folio projection reservation differs from event');
       if (event.folio_source_type !== 'DEPOSIT' || String(event.folio_source_id) !== String(depositId)) fail('FOLIO_SOURCE_MISMATCH', 'Folio projection does not identify the deposit source');
     } else if (event.event_type === 'UNAPPLY') {
       // DEPOSIT-PURPOSE-PHASE-B: UNAPPLY reverses a prior DEPOSIT_APPLY CREDIT.

@@ -22,6 +22,7 @@ import StockOpnameModal from './StockOpnameModal';
 import StockTransferModal from './StockTransferModal';
 import StockOpeningBalanceModal from './StockOpeningBalanceModal';
 import StockMovementHistorySection from './StockMovementHistorySection';
+import PrintStockPositionModal from './PrintStockPositionModal';
 
 interface Props {
   propertyId: number | null;
@@ -62,8 +63,12 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
   const [selectedSublocation, setSelectedSublocation] = useState<string>('ALL');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [stockStatusFilter, setStockStatusFilter] = useState<StockStatusFilter>('ALL');
+  const [groupByStorage, setGroupByStorage] = useState<boolean>(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [cachedLocationCounts, setCachedLocationCounts] = useState<Record<number, number>>({});
 
   // Modal / Drawer States
+  const [showPrintModal, setShowPrintModal] = useState<boolean>(false);
   const [ledgerItem, setLedgerItem] = useState<InventoryValuationItem | null>(null);
   const [adjustmentItem, setAdjustmentItem] = useState<InventoryValuationItem | null>(null);
   const [opnameItem, setOpnameItem] = useState<InventoryValuationItem | null>(null);
@@ -171,7 +176,7 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [locsRes, valRes] = await Promise.all([
+      const [locsOutcome, valOutcome] = await Promise.allSettled([
         fetchStockLocations(activePropertyId),
         fetchInventoryValuation(activePropertyId, {
           location_id: selectedLocationId === 'ALL' ? null : selectedLocationId,
@@ -179,9 +184,19 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
         }),
       ]);
 
-      setLocations(locsRes.filter((l) => l.is_active));
-      setItems(valRes.items || []);
-      setSummary(valRes.summary || null);
+      if (locsOutcome.status === 'fulfilled') {
+        setLocations(locsOutcome.value.filter((l) => l.is_active));
+      }
+      if (valOutcome.status === 'fulfilled') {
+        setItems(valOutcome.value.items || []);
+        setSummary(valOutcome.value.summary || null);
+      }
+
+      if (locsOutcome.status === 'rejected' && valOutcome.status === 'rejected') {
+        setErrorMsg(locsOutcome.reason?.message || valOutcome.reason?.message || 'Gagal memuat data persediaan');
+      } else if (valOutcome.status === 'rejected') {
+        setErrorMsg(valOutcome.reason?.message || 'Gagal memuat saldo persediaan');
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Gagal memuat data persediaan');
     } finally {
@@ -253,10 +268,293 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
     return { safe, low, out, total: items.length };
   }, [items]);
 
+  // Cache item counts per location when viewing all locations without search
+  useEffect(() => {
+    if (selectedLocationId === 'ALL' && !searchQuery.trim() && items.length > 0) {
+      const counts: Record<number, number> = {};
+      items.forEach((it) => {
+        counts[it.location_id] = (counts[it.location_id] || 0) + 1;
+      });
+      setCachedLocationCounts(counts);
+    }
+  }, [selectedLocationId, searchQuery, items]);
+
+  const locationCounts = useMemo(() => {
+    if (selectedLocationId === 'ALL' && !searchQuery.trim()) {
+      const counts: Record<number, number> = {};
+      items.forEach((it) => {
+        counts[it.location_id] = (counts[it.location_id] || 0) + 1;
+      });
+      return counts;
+    }
+    return cachedLocationCounts;
+  }, [selectedLocationId, searchQuery, items, cachedLocationCounts]);
+
+  const totalKnownItems = useMemo(() => {
+    const vals = Object.values(locationCounts);
+    if (vals.length === 0) return items.length;
+    return vals.reduce((a, b) => a + b, 0);
+  }, [locationCounts, items.length]);
+
+  const selectedLocationName = useMemo(() => {
+    if (selectedLocationId === 'ALL') return 'Semua Lokasi Penyimpanan';
+    const found = locations.find((l) => l.id === selectedLocationId);
+    return found ? `${found.name} (${found.code})` : 'Lokasi Terpilih';
+  }, [selectedLocationId, locations]);
+
+  // Grouped by Location & Storage Sublocation
+  interface StorageGroup {
+    groupKey: string;
+    locationId: number;
+    locationName: string;
+    locationCode: string;
+    storageSublocation: string;
+    items: InventoryValuationItem[];
+    totalQty: number;
+    totalValuation: number;
+  }
+
+  const groupedStorageData = useMemo(() => {
+    if (!groupByStorage) return [];
+    const groupsMap = new Map<string, StorageGroup>();
+
+    for (const item of filteredItems) {
+      const sub = (item.storage_sublocation && item.storage_sublocation.trim()) || 'Belum Ditentukan';
+      const key = `${item.location_id}__${sub}`;
+      let grp = groupsMap.get(key);
+      if (!grp) {
+        grp = {
+          groupKey: key,
+          locationId: item.location_id,
+          locationName: item.location_name,
+          locationCode: item.location_code || '',
+          storageSublocation: sub,
+          items: [],
+          totalQty: 0,
+          totalValuation: 0,
+        };
+        groupsMap.set(key, grp);
+      }
+      grp.items.push(item);
+      grp.totalQty += parseFloat(item.quantity) || 0;
+      grp.totalValuation += item.total_value ? parseFloat(item.total_value as any) || 0 : 0;
+    }
+
+    return Array.from(groupsMap.values()).sort((a, b) => {
+      if (a.locationName !== b.locationName) return a.locationName.localeCompare(b.locationName);
+      if (a.storageSublocation === 'Belum Ditentukan') return 1;
+      if (b.storageSublocation === 'Belum Ditentukan') return -1;
+      return a.storageSublocation.localeCompare(b.storageSublocation);
+    });
+  }, [filteredItems, groupByStorage]);
+
+  const toggleGroupCollapse = (key: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   const handleActionSuccess = (message: string) => {
     setSuccessToast(message);
     void loadData();
     if (onRefreshParent) onRefreshParent();
+  };
+
+  const renderStockRow = (item: InventoryValuationItem, showLocation: boolean = true) => {
+    const qty = parseFloat(item.quantity);
+    const isSafe = qty >= 10;
+    const isLow = qty > 0 && qty < 10;
+    const rowKey = `${item.product_id}-${item.location_id}`;
+    const isMenuOpen = openRowMenuKey === rowKey;
+
+    return (
+      <tr key={rowKey} className="hover:bg-gray-50/80 transition-colors">
+        {/* Product Name & SKU */}
+        <td className="px-4 py-3">
+          <div className="font-extrabold text-gray-900">{item.product_name}</div>
+          <div className="text-[11px] text-gray-400">
+            {item.product_item_code ? `SKU: ${item.product_item_code}` : `ID: #${item.product_id}`}
+          </div>
+        </td>
+
+        {/* Category */}
+        <td className="px-4 py-3 text-gray-600 whitespace-nowrap">
+          {item.category_name || '-'}
+        </td>
+
+        {/* Location (optional) */}
+        {showLocation && (
+          <td className="px-4 py-3 whitespace-nowrap">
+            <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-gray-100 text-gray-700 border border-gray-200">
+              {item.location_name}
+            </span>
+          </td>
+        )}
+
+        {/* Storage Sublocation */}
+        <td className="px-4 py-3 whitespace-nowrap">
+          <button
+            type="button"
+            onClick={() => {
+              setEditSublocationError(null);
+              setEditSublocationValue(item.storage_sublocation || '');
+              setEditSublocationItem(item);
+            }}
+            title="Klik untuk mengatur atau mengubah Tempat Penyimpanan (Contoh: Showcase, Chiller, Rak)"
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border transition-colors cursor-pointer ${
+              item.storage_sublocation
+                ? 'bg-emerald-50 text-[#1b4332] border-emerald-200 hover:bg-emerald-100'
+                : 'bg-stone-50 text-stone-400 border-dashed border-stone-300 hover:border-emerald-500 hover:text-emerald-700'
+            }`}
+          >
+            {item.storage_sublocation ? (
+              <>
+                <span>📍 {item.storage_sublocation}</span>
+              </>
+            ) : (
+              <span>+ Atur Tempat</span>
+            )}
+          </button>
+        </td>
+
+        {/* Recorded Stock Balance */}
+        <td className="px-4 py-3 text-right whitespace-nowrap">
+          <div>
+            <span className="font-black text-sm text-gray-900">
+              {formatQty(qty)}
+            </span>{' '}
+            <span className="text-[11px] text-gray-500 font-medium">{item.base_unit_code}</span>
+          </div>
+          {item.default_packaging_factor &&
+            parseFloat(item.default_packaging_factor) > 1 && (
+              <div className="text-[10px] text-sky-700 font-semibold mt-0.5">
+                ≈{' '}
+                {(qty / parseFloat(item.default_packaging_factor)).toLocaleString('id-ID', {
+                  maximumFractionDigits: 2,
+                })}{' '}
+                {item.default_packaging_code || 'PAK'} (@{' '}
+                {parseFloat(item.default_packaging_factor).toLocaleString('id-ID')}{' '}
+                {item.base_unit_code})
+              </div>
+            )}
+        </td>
+
+        {/* Status Badge */}
+        <td className="px-4 py-3 text-center whitespace-nowrap">
+          {isSafe ? (
+            <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#e8f5e9] text-[#1b4332] border border-emerald-300">
+              Aman
+            </span>
+          ) : isLow ? (
+            <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#fef9e7] text-[#8f6d14] border border-amber-300">
+              Menipis
+            </span>
+          ) : (
+            <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#fbebee] text-[#842029] border border-rose-300">
+              Habis
+            </span>
+          )}
+        </td>
+
+        {/* Unit Cost */}
+        <td className="px-4 py-3 text-right text-gray-700 whitespace-nowrap">
+          {item.unit_cost !== null && item.unit_cost !== undefined && item.cost_status !== 'UNKNOWN' ? (
+            <div>
+              <div className="font-semibold text-gray-900">{formatIDR(item.unit_cost)}</div>
+              {item.last_unit_cost && (
+                <div className="text-[10px] text-gray-500 mt-0.5 flex items-center justify-end gap-1">
+                  <span>Terakhir: {formatIDR(item.last_unit_cost)}</span>
+                  {item.cost_delta !== null && item.cost_delta !== undefined && Math.abs(parseFloat(item.cost_delta)) >= 1 && (
+                    parseFloat(item.cost_delta) > 0 ? (
+                      <span
+                        className="inline-flex items-center px-1 py-0.2 rounded text-[9px] font-bold bg-rose-50 text-rose-700 border border-rose-200"
+                        title={`Naik ${formatIDR(item.cost_delta)} dibanding pembelian sebelumnya (${formatIDR(item.prev_unit_cost)})`}
+                      >
+                        ▲ +{formatIDR(item.cost_delta)}
+                      </span>
+                    ) : (
+                      <span
+                        className="inline-flex items-center px-1 py-0.2 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                        title={`Turun ${formatIDR(Math.abs(parseFloat(item.cost_delta)))} dibanding pembelian sebelumnya (${formatIDR(item.prev_unit_cost)})`}
+                      >
+                        ▼ -{formatIDR(Math.abs(parseFloat(item.cost_delta)))}
+                      </span>
+                    )
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <span className="text-[11px] italic text-amber-700" title="Belum ada biaya perolehan terverifikasi">
+              Belum diketahui
+            </span>
+          )}
+        </td>
+
+        {/* Total Value */}
+        <td className="px-4 py-3 text-right font-black text-gray-900 whitespace-nowrap">
+          {item.total_value !== null && item.total_value !== undefined && item.cost_status !== 'UNKNOWN' ? (
+            formatIDR(item.total_value)
+          ) : (
+            <span className="text-[11px] font-semibold italic text-amber-700" title="Valuasi menunggu biaya perolehan terverifikasi">
+              Belum diketahui
+            </span>
+          )}
+        </td>
+
+        {/* Actions: Kartu Stok + ⋮ */}
+        <td className="px-4 py-3 text-center whitespace-nowrap">
+          <div className="flex items-center justify-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setLedgerItem(item)}
+              className="px-2.5 py-1 rounded-lg border border-gray-200 hover:border-emerald-500 hover:text-emerald-800 text-gray-600 text-[11px] font-bold transition-colors cursor-pointer bg-white"
+              title="Buka Kartu Stok Kronologis"
+            >
+              Kartu Stok
+            </button>
+
+            <button
+              type="button"
+              data-testid={`stock-row-overflow-btn-${rowKey}`}
+              aria-haspopup="menu"
+              aria-expanded={isMenuOpen}
+              aria-label={`Aksi ${item.product_name} di ${item.location_name}`}
+              onClick={(e) => {
+                if (isMenuOpen) {
+                  setOpenRowMenuKey(null);
+                  setRowMenuCoords(null);
+                } else {
+                  rowMenuTriggerRef.current = e.currentTarget;
+                  setOpenRowMenuKey(rowKey);
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const menuWidth = 208;
+                  const menuHeight = 140;
+                  const viewportWidth = window.innerWidth;
+                  const viewportHeight = window.innerHeight;
+                  let left = rect.right - menuWidth;
+                  if (left < 8) left = 8;
+                  if (left + menuWidth > viewportWidth - 8) {
+                    left = Math.max(8, viewportWidth - menuWidth - 8);
+                  }
+                  let top = rect.bottom + 6;
+                  if (top + menuHeight > viewportHeight - 8 && rect.top - menuHeight - 6 >= 8) {
+                    top = rect.top - menuHeight - 6;
+                  }
+                  setRowMenuCoords({ top, left });
+                }
+              }}
+              className={`px-2 py-1 rounded-lg border text-xs font-extrabold transition-colors cursor-pointer ${
+                isMenuOpen
+                  ? 'bg-[#1b4332] text-white border-[#1b4332]'
+                  : 'bg-white border-gray-200 hover:border-emerald-500 hover:text-emerald-800 text-gray-600'
+              }`}
+              title={`Aksi ${item.product_name} di ${item.location_name}`}
+            >
+              ⋮
+            </button>
+          </div>
+        </td>
+      </tr>
+    );
   };
 
   return (
@@ -276,25 +574,25 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
       )}
 
       {/* Header Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-gray-200/80 shadow-2xs">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-gray-200/80 shadow-2xs">
         <div>
-          <div className="flex items-center gap-2 mb-1">
-            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-wider bg-emerald-50 text-[#1b4332] border border-emerald-200/60 uppercase">
-              Manajemen Persediaan • Stok &amp; Mutasi
-            </span>
-            <span className="text-xs text-gray-400">•</span>
-            <span className="text-xs text-gray-500">Property #{activePropertyId}</span>
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+              </svg>
+            </div>
+            <div>
+              <h1 className="text-xl font-extrabold text-slate-900 leading-tight">
+                Stok &amp; Mutasi
+              </h1>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {activeSubTab === 'VALUATION'
+                  ? 'Lacak inventaris produk, saldo stok per lokasi gudang/outlet, kartu stok, dan stock opname.'
+                  : 'Histori mutasi persediaan lintas gudang/item beserta pratinjau dan cetak Laporan Mutasi Barang.'}
+              </p>
+            </div>
           </div>
-          <h1 className="text-2xl font-black text-gray-900 tracking-tight">
-            {activeSubTab === 'VALUATION'
-              ? 'Stok & Mutasi — Saldo & Valuasi Persediaan'
-              : 'Stok & Mutasi — Riwayat Mutasi & Laporan Mutasi Barang'}
-          </h1>
-          <p className="text-xs sm:text-sm text-gray-500 mt-1">
-            {activeSubTab === 'VALUATION'
-              ? 'Pemantauan stok tercatat per lokasi gudang/outlet, kartu stok kronologis, penyesuaian barang rusak/hilang, serta stock opname fisik.'
-              : 'Histori mutasi persediaan lintas gudang/item beserta pratinjau dan cetak Laporan Mutasi Barang (8 kolom).'}
-          </p>
           {/* Sub-Tab Switcher: Saldo & Valuasi vs Riwayat Mutasi */}
           <div className="inline-flex items-center gap-1 p-1 mt-3 rounded-xl bg-stone-100 border border-stone-200">
             <button
@@ -326,6 +624,21 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
 
         {/* Action Buttons */}
         <div className="flex flex-wrap items-center gap-2">
+          {activeSubTab === 'VALUATION' && (
+            <button
+              type="button"
+              data-testid="open-print-stock-position-modal-btn"
+              onClick={() => setShowPrintModal(true)}
+              className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-gray-300 bg-white hover:bg-stone-50 text-gray-800 text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              title="Cetak atau ekspor posisi saldo stok & valuasi persediaan per hari ini"
+            >
+              <svg className="w-4 h-4 text-[#1b4332]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+              </svg>
+              Cetak Posisi Stok
+            </button>
+          )}
+
           <button
             type="button"
             data-testid="open-opening-balance-modal-btn"
@@ -379,6 +692,68 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
         />
       ) : (
         <>
+      {/* Quick Location Filter Pills */}
+      <div className="bg-white border border-gray-200/90 rounded-2xl p-3 shadow-2xs flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-bold text-gray-700 mr-1 shrink-0">
+          <svg className="w-4 h-4 text-[#1b4332]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
+          </svg>
+          <span>Pilih Gudang:</span>
+        </div>
+        <div className="flex items-center gap-1.5 overflow-x-auto flex-1 py-0.5">
+          <button
+            type="button"
+            data-testid="location-pill-all"
+            onClick={() => setSelectedLocationId('ALL')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer whitespace-nowrap ${
+              selectedLocationId === 'ALL'
+                ? 'bg-[#1b4332] text-white shadow-2xs border border-[#1b4332]'
+                : 'bg-stone-50 text-stone-700 hover:bg-stone-100 border border-stone-200'
+            }`}
+          >
+            <span>Semua Lokasi Gudang</span>
+            <span
+              className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                selectedLocationId === 'ALL'
+                  ? 'bg-[#d4af37] text-[#123524]'
+                  : 'bg-stone-200 text-stone-700'
+              }`}
+            >
+              {selectedLocationId === 'ALL' ? items.length : totalKnownItems}
+            </span>
+          </button>
+          {locations.map((loc) => {
+            const isSelected = selectedLocationId === loc.id;
+            const count = locationCounts[loc.id] ?? (isSelected ? items.length : 0);
+            return (
+              <button
+                key={loc.id}
+                type="button"
+                data-testid={`location-pill-${loc.id}`}
+                onClick={() => setSelectedLocationId(loc.id)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer whitespace-nowrap ${
+                  isSelected
+                    ? 'bg-[#1b4332] text-white shadow-2xs border border-[#1b4332]'
+                    : 'bg-stone-50 text-stone-700 hover:bg-stone-100 border border-stone-200'
+                }`}
+              >
+                <span>{loc.name}</span>
+                <span className="text-[10px] opacity-75 font-mono">({loc.code})</span>
+                <span
+                  className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                    isSelected
+                      ? 'bg-[#d4af37] text-[#123524]'
+                      : 'bg-stone-200 text-stone-700'
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* KPI Overview Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
         {/* Total Item SKU */}
@@ -528,6 +903,31 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
             <option value="LOW">Stok Menipis (&lt; 10)</option>
             <option value="OUT">Stok Habis (0)</option>
           </select>
+
+          {/* Toggle Group by Storage Sublocation */}
+          <button
+            type="button"
+            data-testid="toggle-group-by-storage-btn"
+            onClick={() => setGroupByStorage((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl border transition-all cursor-pointer ${
+              groupByStorage
+                ? 'bg-[#1b4332] text-white border-[#1b4332] shadow-2xs'
+                : 'bg-white text-gray-700 border-gray-300 hover:bg-stone-50'
+            }`}
+            title="Kelompokkan tampilan stok berdasarkan Tempat Penyimpanan / Rak di masing-masing gudang"
+          >
+            <svg className="w-3.5 h-3.5 text-[#d4af37]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+            </svg>
+            <span>Kelompokkan Penyimpanan</span>
+            <span
+              className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                groupByStorage ? 'bg-[#d4af37] text-[#123524]' : 'bg-stone-100 text-stone-600'
+              }`}
+            >
+              {groupByStorage ? 'AKTIF' : 'OFF'}
+            </span>
+          </button>
         </div>
       </div>
 
@@ -573,7 +973,83 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
               </button>
             </div>
           </div>
+        ) : groupByStorage ? (
+          /* Grouped by Location & Storage Sublocation */
+          <div className="p-4 space-y-4 bg-stone-50/50">
+            {groupedStorageData.map((group) => {
+              const isCollapsed = collapsedGroups[group.groupKey] || false;
+              return (
+                <div
+                  key={group.groupKey}
+                  data-testid={`storage-group-${group.groupKey}`}
+                  className="bg-white border border-gray-200 rounded-2xl shadow-2xs overflow-hidden"
+                >
+                  {/* Group Header */}
+                  <div
+                    onClick={() => toggleGroupCollapse(group.groupKey)}
+                    className="px-5 py-3.5 bg-[#faf9f5] border-b border-gray-200 flex flex-wrap items-center justify-between gap-3 cursor-pointer select-none hover:bg-stone-100 transition-colors"
+                  >
+                    <div className="flex items-center gap-3">
+                      <span className="text-gray-400 font-mono text-xs">
+                        {isCollapsed ? '▶' : '▼'}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-stone-200 text-stone-800 border border-stone-300">
+                          {group.locationName} ({group.locationCode})
+                        </span>
+                        <span className="text-sm font-extrabold text-stone-900 flex items-center gap-1">
+                          <span>📍</span>
+                          <span>{group.storageSublocation}</span>
+                          {group.storageSublocation === 'Belum Ditentukan' && (
+                            <span className="ml-1.5 px-2 py-0.2 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                              Perlu Diatur
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3 text-xs">
+                      <span className="px-2.5 py-1 rounded-lg bg-white border border-stone-200 font-bold text-stone-700">
+                        {group.items.length} Item
+                      </span>
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 font-bold text-[#1b4332]">
+                        Total Stok: {formatQty(group.totalQty)}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 font-extrabold text-amber-900">
+                        Valuasi: {formatIDR(group.totalValuation)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Group Items Table */}
+                  {!isCollapsed && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-[#faf9f5]/50 border-b border-gray-200 text-gray-600 font-bold uppercase text-[10px] tracking-wider">
+                          <tr>
+                            <th className="px-4 py-3">Produk &amp; SKU</th>
+                            <th className="px-4 py-3">Kategori</th>
+                            <th className="px-4 py-3">Tempat Penyimpanan</th>
+                            <th className="px-4 py-3 text-right">Stok Tercatat</th>
+                            <th className="px-4 py-3 text-center">Status</th>
+                            <th className="px-4 py-3 text-right">Biaya Satuan (Rata-Rata)</th>
+                            <th className="px-4 py-3 text-right">Total Valuasi</th>
+                            <th className="px-4 py-3 text-center">Aksi Cepat</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-100">
+                          {group.items.map((item) => renderStockRow(item, false))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         ) : (
+          /* Default Flat Table */
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="bg-[#faf9f5] border-b border-gray-200 text-gray-600 font-bold uppercase text-[10px] tracking-wider">
@@ -590,190 +1066,7 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {filteredItems.map((item) => {
-                  const qty = parseFloat(item.quantity);
-                  const isSafe = qty >= 10;
-                  const isLow = qty > 0 && qty < 10;
-                  const rowKey = `${item.product_id}-${item.location_id}`;
-                  const isMenuOpen = openRowMenuKey === rowKey;
-
-                  return (
-                    <tr key={rowKey} className="hover:bg-gray-50/80 transition-colors">
-                      {/* Product Name & SKU */}
-                      <td className="px-4 py-3">
-                        <div className="font-extrabold text-gray-900">{item.product_name}</div>
-                        <div className="text-[11px] text-gray-400">
-                          {item.product_item_code ? `SKU: ${item.product_item_code}` : `ID: #${item.product_id}`}
-                        </div>
-                      </td>
-
-                      {/* Category */}
-                      <td className="px-4 py-3 text-gray-600 whitespace-nowrap">
-                        {item.category_name || '-'}
-                      </td>
-
-                      {/* Location */}
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-gray-100 text-gray-700 border border-gray-200">
-                          {item.location_name}
-                        </span>
-                      </td>
-
-                      {/* Storage Sublocation */}
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditSublocationError(null);
-                            setEditSublocationValue(item.storage_sublocation || '');
-                            setEditSublocationItem(item);
-                          }}
-                          title="Klik untuk mengatur atau mengubah Tempat Penyimpanan (Contoh: Showcase, Chiller, Rak)"
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border transition-colors cursor-pointer ${
-                            item.storage_sublocation
-                              ? 'bg-emerald-50 text-[#1b4332] border-emerald-200 hover:bg-emerald-100'
-                              : 'bg-stone-50 text-stone-400 border-dashed border-stone-300 hover:border-emerald-500 hover:text-emerald-700'
-                          }`}
-                        >
-                          {item.storage_sublocation ? (
-                            <>
-                              <span>📍 {item.storage_sublocation}</span>
-                            </>
-                          ) : (
-                            <span>+ Atur Tempat</span>
-                          )}
-                        </button>
-                      </td>
-
-                      {/* Recorded Stock Balance */}
-                      <td className="px-4 py-3 text-right whitespace-nowrap">
-                        <span className="font-black text-sm text-gray-900">
-                          {formatQty(qty)}
-                        </span>{' '}
-                        <span className="text-[11px] text-gray-500 font-medium">{item.base_unit_code}</span>
-                      </td>
-
-                      {/* Status Badge */}
-                      <td className="px-4 py-3 text-center whitespace-nowrap">
-                        {isSafe ? (
-                          <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#e8f5e9] text-[#1b4332] border border-emerald-300">
-                            Aman
-                          </span>
-                        ) : isLow ? (
-                          <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#fef9e7] text-[#8f6d14] border border-amber-300">
-                            Menipis
-                          </span>
-                        ) : (
-                          <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#fbebee] text-[#842029] border border-rose-300">
-                            Habis
-                          </span>
-                        )}
-                      </td>
-
-                      {/* Unit Cost */}
-                      <td className="px-4 py-3 text-right text-gray-700 whitespace-nowrap">
-                        {item.unit_cost !== null && item.unit_cost !== undefined && item.cost_status !== 'UNKNOWN' ? (
-                          <div>
-                            <div className="font-semibold text-gray-900">{formatIDR(item.unit_cost)}</div>
-                            {item.last_unit_cost && (
-                              <div className="text-[10px] text-gray-500 mt-0.5 flex items-center justify-end gap-1">
-                                <span>Terakhir: {formatIDR(item.last_unit_cost)}</span>
-                                {item.cost_delta !== null && item.cost_delta !== undefined && Math.abs(parseFloat(item.cost_delta)) >= 1 && (
-                                  parseFloat(item.cost_delta) > 0 ? (
-                                    <span
-                                      className="inline-flex items-center px-1 py-0.2 rounded text-[9px] font-bold bg-rose-50 text-rose-700 border border-rose-200"
-                                      title={`Naik ${formatIDR(item.cost_delta)} dibanding pembelian sebelumnya (${formatIDR(item.prev_unit_cost)})`}
-                                    >
-                                      ▲ +{formatIDR(item.cost_delta)}
-                                    </span>
-                                  ) : (
-                                    <span
-                                      className="inline-flex items-center px-1 py-0.2 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
-                                      title={`Turun ${formatIDR(Math.abs(parseFloat(item.cost_delta)))} dibanding pembelian sebelumnya (${formatIDR(item.prev_unit_cost)})`}
-                                    >
-                                      ▼ -{formatIDR(Math.abs(parseFloat(item.cost_delta)))}
-                                    </span>
-                                  )
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-[11px] italic text-amber-700" title="Belum ada biaya perolehan terverifikasi">
-                            Belum diketahui
-                          </span>
-                        )}
-                      </td>
-
-                      {/* Total Value */}
-                      <td className="px-4 py-3 text-right font-black text-gray-900 whitespace-nowrap">
-                        {item.total_value !== null && item.total_value !== undefined && item.cost_status !== 'UNKNOWN' ? (
-                          formatIDR(item.total_value)
-                        ) : (
-                          <span className="text-[11px] font-semibold italic text-amber-700" title="Valuasi menunggu biaya perolehan terverifikasi">
-                            Belum diketahui
-                          </span>
-                        )}
-                      </td>
-
-                      {/* Actions: Kartu Stok + ⋮ */}
-                      <td className="px-4 py-3 text-center whitespace-nowrap">
-                        <div className="flex items-center justify-center gap-1.5">
-                          {/* Kartu Stok */}
-                          <button
-                            type="button"
-                            onClick={() => setLedgerItem(item)}
-                            className="px-2.5 py-1 rounded-lg border border-gray-200 hover:border-emerald-500 hover:text-emerald-800 text-gray-600 text-[11px] font-bold transition-colors cursor-pointer bg-white"
-                            title="Buka Kartu Stok Kronologis"
-                          >
-                            Kartu Stok
-                          </button>
-
-                          {/* Overflow Menu Trigger (⋮) */}
-                          <button
-                            type="button"
-                            data-testid={`stock-row-overflow-btn-${rowKey}`}
-                            aria-haspopup="menu"
-                            aria-expanded={isMenuOpen}
-                            aria-label={`Aksi ${item.product_name} di ${item.location_name}`}
-                            onClick={(e) => {
-                              if (isMenuOpen) {
-                                setOpenRowMenuKey(null);
-                                setRowMenuCoords(null);
-                              } else {
-                                rowMenuTriggerRef.current = e.currentTarget;
-                                setOpenRowMenuKey(rowKey);
-                                const rect = e.currentTarget.getBoundingClientRect();
-                                const menuWidth = 208;
-                                const menuHeight = 140;
-                                const viewportWidth = window.innerWidth;
-                                const viewportHeight = window.innerHeight;
-                                let left = rect.right - menuWidth;
-                                if (left < 8) left = 8;
-                                if (left + menuWidth > viewportWidth - 8) {
-                                  left = Math.max(8, viewportWidth - menuWidth - 8);
-                                }
-                                let top = rect.bottom + 6;
-                                if (top + menuHeight > viewportHeight - 8 && rect.top - menuHeight - 6 >= 8) {
-                                  top = rect.top - menuHeight - 6;
-                                }
-                                setRowMenuCoords({ top, left });
-                              }
-                            }}
-                            className={`px-2 py-1 rounded-lg border text-xs font-extrabold transition-colors cursor-pointer ${
-                              isMenuOpen
-                                ? 'bg-[#1b4332] text-white border-[#1b4332]'
-                                : 'bg-white border-gray-200 hover:border-emerald-500 hover:text-emerald-800 text-gray-600'
-                            }`}
-                            title={`Aksi ${item.product_name} di ${item.location_name}`}
-                          >
-                            ⋮
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {filteredItems.map((item) => renderStockRow(item, true))}
               </tbody>
             </table>
           </div>
@@ -889,6 +1182,18 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
         </>
       )}
 
+      {/* MP-04B Modal Cetak Posisi Stok per Hari Ini */}
+      <PrintStockPositionModal
+        isOpen={showPrintModal}
+        onClose={() => setShowPrintModal(false)}
+        items={filteredItems}
+        summary={summary}
+        selectedLocationName={selectedLocationName}
+        selectedSublocation={selectedSublocation}
+        selectedCategory={selectedCategory}
+        stockStatusFilter={stockStatusFilter}
+      />
+
       {/* Stock Ledger Drawer */}
       <StockLedgerDrawer
         isOpen={ledgerItem !== null}
@@ -972,7 +1277,9 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
               }
             : null
         }
-        onSuccess={() => handleActionSuccess('Transfer stok antar lokasi berhasil dikirim!')}
+        onSuccess={(summaryMsg) =>
+          handleActionSuccess(summaryMsg || 'Transfer stok antar lokasi berhasil dikirim!')
+        }
       />
 
       {/* Edit Storage Sublocation Modal */}

@@ -40,14 +40,18 @@ export default function StockOpnameModal({
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const initialProductId = initialItem?.product_id ?? null;
+  const initialLocationId = initialItem?.location_id ?? null;
+
   useEffect(() => {
-    if (isOpen && initialItem) {
+    if (isOpen && initialItem && initialProductId !== null && initialLocationId !== null) {
       const initNum = parseFloat(initialItem.current_quantity || '0') || 0;
       setPhysicalQtyStr(String(Math.round(initNum * 1000) / 1000));
       setNotes('');
       setErrorMsg(null);
     }
-  }, [isOpen, initialItem]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, initialProductId, initialLocationId]);
 
   if (!isOpen || !initialItem) return null;
 

@@ -166,6 +166,9 @@ $$\text{HPP Rata-Rata Baru} = \frac{(\text{Total Nilai Stok Lama} + \text{Total 
 
 - Setiap kali ada **Penerimaan Barang (GRN)** yang disetujui, harga beli bersih dari nota/faktur supplier langsung melebur ke dalam HPP rata-rata berjalan produk tersebut.
 - Nilai HPP ini langsung menjadi dasar pemotongan laba kotor di **Laporan Penjualan POS Resto** dan **Laporan Penjualan Minibar Kamar**.
+- **Perbedaan Produk Stok Fisik vs Menu Racikan Dapur (Formula Resep / BOM)**:
+  - Untuk barang kemasan jadi (seperti minuman kaleng/botol), opsi **Lacak Stok & GRN** dicentang (**Stok Fisik**) sehingga pembelian masuk lewat PO/GRN dan penjualan memotong stok barang jadi tersebut.
+  - Untuk menu olahan/racikan dapur (seperti *Juice Alpukat*, *Nasi Goreng*, atau *Kopi*), opsi **Lacak Stok & GRN** pada menu jadi tidak dicentang (**Non-Stok**), namun menu tersebut dilengkapi **Formula Resep & Bill of Materials (BOM)**. Saat menu terjual di kasir POS, sistem secara otomatis memotong stok **bahan baku mentahnya** (misalnya buah *Alpukat* 150 gram di gudang *KCH — KITCHEN*). Jika stok bahan baku di gudang dapur kurang dari takaran resep, kasir POS akan menampilkan peringatan saldo bahan baku tidak mencukupi.
 
 ---
 
@@ -242,11 +245,11 @@ Menu: **Sidebar &rarr; MANAJEMEN &rarr; Daftar Purchase Order &rarr; Purchase Or
    - **Gudang Tujuan Masuk**: Tentukan lokasi bongkar muat utama (misal: *Gudang Utama / General Storage* atau *Dapur Restoran*).
    - **Catatan Pemesanan**: Tuliskan instruksi khusus ke vendor (contoh: *Mohon kirim sebelum pukul 10.00 pagi, sayuran wajib segar*).
 4. Masukkan Daftar Barang yang Dipesan (*Line Items*):
-   - Klik **+ Tambah Baris Barang**.
-   - **Pilih Produk**: Ketik nama barang dari katalog master.
-   - **Satuan Beli & Kemasan**: Pilih satuan kemasan (misal: `DUS`, `KG`, `PAIL`).
-   - **Jumlah Dipesan (Qty)**: Masukkan jumlah kemasan yang dipesan.
-   - **Harga Beli Satuan (Estimasi)**: Masukkan harga per kemasan sesuai penawaran supplier. Sistem otomatis menghitung total harga per baris.
+   - Klik **+ Tambah Baris Item**.
+   - **Produk Stok (Cari Nama / SKU)**: Ketik nama barang, kategori, atau SKU dari seluruh katalog master produk hotel (**Produk Jadi, Setengah Jadi, Bahan Baku, Item Operasional, Minizoo, dan Garden**). Daftar pencarian menampilkan label kategori berwarna (`PRODUK JADI`, `SETENGAH JADI`, `BAHAN BAKU`, `OPERASIONAL`, `MINIZOO`, `GARDEN`) beserta satuan dasar dan SKU.
+   - **Kemasan / Satuan Beli**: Pilih satuan kemasan (misal: `DUS`, `KG`, `PAIL`, atau `Satuan Dasar`).
+   - **Qty Pesan**: Masukkan jumlah kemasan yang dipesan.
+   - **Harga / Satuan Beli**: Masukkan harga per kemasan sesuai penawaran supplier. Sistem otomatis menghitung subtotal harga per baris.
 5. Periksa **Ringkasan Total Biaya PO**:
    - Sistem menampilkan Subtotal, Estimasi Pajak (PPN jika ada), dan Total Anggaran Pembelian.
 6. Simpan dokumen:
@@ -338,10 +341,18 @@ Di bagian atas layar terdapat 4 Kartu Metrik Utama (*KPI Cards*):
 - **Item Menipis**: Jumlah barang yang jumlah fisiknya sudah menyentuh atau berada di bawah batas minimum (*Reorder Point*).
 - **Item Habis**: Jumlah barang yang stoknya bernilai `0`.
 
-##### Filter Navigasi Cepat:
-- **Lokasi Gudang**: Memilih apakah ingin melihat persediaan di *Gudang Utama*, *Dapur*, *Bar Resto*, atau *HK Pantry*.
-- **Status Stok**: Memfilter cepat tampilan menjadi `Aman`, `Menipis`, atau `Habis`.
-- **Kolom Pencarian**: Mengetik nama barang atau SKU produk.
+##### Filter Cepat Lokasi & Tampilan Tempat Penyimpanan:
+1. **Tombol Cepat Lokasi Gudang (*Pills*)**:
+   - Di bagian atas ringkasan terdapat tombol pill per lokasi (`Semua Gudang`, `Gudang Utama`, `Kitchen`, `Pantry HK`, dll.) lengkap dengan badge jumlah item tersimpan. Klik salah satu pill untuk langsung memfilter posisi stok per gudang dengan satu sentuhan.
+2. **Kelompokkan Tempat / Rak Penyimpanan (`📁 Kelompokkan Tempat Simpan`)**:
+   - Aktifkan tombol toggle ini untuk mengelompokkan tampilan inventori menjadi kartu per lokasi dan sub-lokasi penyimpanan (misal: *Rak A-1 Bahan Kering*, *Chiller 1 Sayuran*, *Freezer Daging*, dll.).
+   - Setiap kartu menampilkan ringkasan jumlah item dan total estimasi nilai barang di rak tersebut serta tombol buka-tutup (*collapse/expand*).
+   - Barang yang belum memiliki catatan rak akan dikelompokkan pada kategori khusus `Belum Ditentukan (Perlu Diatur)` dan dapat langsung diatur tempat penyimpanannya.
+3. **Cetak Posisi Stok Hari Ini (`🖨️ Cetak Posisi Stok`)**:
+   - Tombol di sebelah kanan atas workspace untuk membuka lembar pratinjau dan cetak laporan stok resmi format A4 Landscape.
+   - Dokumen mencantumkan tanggal & jam cetak *real-time* (WIB), filter lokasi/rak yang aktif, tabel rincian stok lengkap dengan kode/SKU, nama produk, kategori, tempat penyimpanan, saldo stok saat ini, HPP rata-rata, dan total valuasi.
+   - Di bagian bawah dokumen tersedia **Rekap Kuantitas per Satuan** (misal total PCS, KG, LTR, PACK) serta kolom tanda tangan penanggung jawab gudang (*Dibuat Oleh* dan *Diketahui / Disetujui Oleh*).
+4. **Status Stok & Pencarian**: Memfilter cepat tampilan menjadi `Aman`, `Menipis`, atau `Habis`, serta kolom pencarian instan nama produk/SKU.
 
 ##### Memeriksa Kartu Stok (Stock Ledger):
 1. Cari barang yang ingin ditelusuri riwayatnya pada tabel.

@@ -20,7 +20,7 @@ interface Props {
     current_quantity: string;
     base_unit_code: string;
   } | null;
-  onSuccess: () => void;
+  onSuccess: (summaryMessage?: string) => void;
 }
 
 function formatQty(value: number | string): string {
@@ -42,16 +42,27 @@ export default function StockTransferModal({
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const initialProductId = initialItem?.product_id ?? null;
+  const initialLocationId = initialItem?.location_id ?? null;
+
   useEffect(() => {
-    if (isOpen && initialItem) {
-      // Cari lokasi tujuan default yang bukan lokasi asal
-      const otherLoc = locations.find((l) => l.id !== initialItem.location_id);
+    if (isOpen && initialProductId !== null && initialLocationId !== null) {
+      const otherLoc = locations.find((l) => l.id !== initialLocationId);
       setToLocationId(otherLoc ? otherLoc.id : '');
       setQuantityStr('');
       setNotes('');
       setErrorMsg(null);
     }
-  }, [isOpen, initialItem, locations]);
+    // Hanya reset input ketika modal baru dibuka atau item/lokasi asal berubah
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, initialProductId, initialLocationId]);
+
+  useEffect(() => {
+    if (isOpen && initialLocationId !== null && toLocationId === '' && locations.length > 0) {
+      const otherLoc = locations.find((l) => l.id !== initialLocationId);
+      if (otherLoc) setToLocationId(otherLoc.id);
+    }
+  }, [isOpen, initialLocationId, toLocationId, locations]);
 
   if (!isOpen || !initialItem) return null;
 
@@ -103,7 +114,11 @@ export default function StockTransferModal({
         notes: notes.trim() || `Transfer ${initialItem.product_name}`,
       });
 
-      onSuccess();
+      const destLoc = locations.find((l) => l.id === Number(toLocationId));
+      const destName = destLoc ? `${destLoc.name} (${destLoc.code})` : `Lokasi #${toLocationId}`;
+      const summaryMsg = `Transfer stok ${formatQty(transferQty)} ${initialItem.base_unit_code} ${initialItem.product_name} dari ${initialItem.location_name} ke ${destName} berhasil disimpan!`;
+
+      onSuccess(summaryMsg);
       onClose();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Gagal menyimpan transfer stok');

@@ -36,6 +36,12 @@ import RegistrationFormModal from '../print/registration/RegistrationFormModal';
 import type { PropertyBrandingConfig } from '../propertySettings/propertyBrandingTypes';
 import { useWhatsAppQuickAction } from './useWhatsAppQuickAction';
 import WhatsAppQuickActionModal from './WhatsAppQuickActionModal';
+import {
+  BreakfastPackageSelector,
+  type BreakfastSelectionItem,
+  type BreakfastPackageMeta,
+  isBreakfastRatePlan,
+} from '../booking/BreakfastPackageSelector';
 
 interface Props {
   reservation: any;
@@ -378,6 +384,12 @@ export default function ReservationDetailDrawer({
   const [isRoomMoveModalOpen, setIsRoomMoveModalOpen] = useState<boolean>(false);
   const [isAddChargeModalOpen, setIsAddChargeModalOpen] = useState<boolean>(false);
   const [isAddRoomModalOpen, setIsAddRoomModalOpen] = useState<boolean>(false);
+  const [addRoomDefaults, setAddRoomDefaults] = useState<{
+    roomTypeId?: number | null;
+    roomId?: number | null;
+    ratePlanId?: number | null;
+  }>({});
+  const [showCancelledSiblings, setShowCancelledSiblings] = useState<boolean>(false);
   const [activeRoomFindings, setActiveRoomFindings] = useState<any[]>([]);
   const [isResolveModalOpen, setIsResolveModalOpen] = useState<boolean>(false);
   const [paymentDraft, setPaymentDraft] = useState<string>('');
@@ -399,6 +411,15 @@ export default function ReservationDetailDrawer({
    const [notesDraft, setNotesDraft] = useState<string>('');
    const [savingNotes, setSavingNotes] = useState<boolean>(false);
    const [notesFeedback, setNotesFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+   const [breakfastItemsDraft, setBreakfastItemsDraft] = useState<BreakfastSelectionItem[]>(
+     Array.isArray(reservation?.breakfast_items_json) ? reservation.breakfast_items_json : []
+   );
+   const [breakfastMetaDraft, setBreakfastMetaDraft] = useState<BreakfastPackageMeta | null>(
+     reservation?.breakfast_package_meta && typeof reservation.breakfast_package_meta === 'object'
+       ? reservation.breakfast_package_meta
+       : null
+   );
+   const [savingBreakfast, setSavingBreakfast] = useState<boolean>(false);
    const [isKtpPreviewOpen, setIsKtpPreviewOpen] = useState<boolean>(false);
    const [isPaymentEvidencePreviewOpen, setIsPaymentEvidencePreviewOpen] = useState<boolean>(false);
    // KTP-MATCH-1: Mismatch detection state — stores full scanned identity data
@@ -439,7 +460,7 @@ export default function ReservationDetailDrawer({
     // ---- Activity Log (Riwayat) state — delegated to useAuditLog hook ----
     // The hook owns entries, hasMore, cursor, loading, error, loadMoreError,
     // in-flight guard, generation-based stale-context discard, and auto-load.
-    const { authFetch, hasGranularPermission, effectiveAccess } = useAuth();
+    const { authFetch, user, hasGranularPermission, effectiveAccess } = useAuth();
     const posAccess = useMemo(
       () => getPosAccess(effectiveAccess, hasGranularPermission),
       [effectiveAccess, hasGranularPermission],
@@ -593,11 +614,16 @@ export default function ReservationDetailDrawer({
     void loadFullReservation(Number(targetId));
     void loadFolio(Number(targetId));
   }, [posOrdersRefreshVersion, posOrdersRefreshReservationId]);
-  const loadFullReservation = async (customId?: number): Promise<any | null> => {
+  const [roomReadinessPingMsg, setRoomReadinessPingMsg] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
+  const [roomReadinessPinging, setRoomReadinessPinging] = useState(false);
+
+  const loadFullReservation = async (customId?: number, opts?: { silent?: boolean }): Promise<any | null> => {
     const targetId = customId || detailData?.id || reservation?.id;
     if (!targetId || !activePropId) return null;
     try {
-      setLoading(true);
+      if (!opts?.silent) {
+        setLoading(true);
+      }
       const result = await safeFetchJson<{ data?: any }>(
         `/api/reservations/${targetId}?property_id=${activePropId}`,
         undefined,
@@ -616,11 +642,14 @@ export default function ReservationDetailDrawer({
       console.warn('Failed to load full reservation data', err);
       return null;
     } finally {
-      setLoading(false);
+      if (!opts?.silent) {
+        setLoading(false);
+      }
     }
   };
 
   // Load folio entries & balance
+  const [depositRefreshCounter, setDepositRefreshCounter] = useState(0);
   const loadFolio = async (customId?: number): Promise<any | null> => {
     const targetId = customId || detailData?.id || reservation?.id;
     if (!targetId || !activePropId) return null;
@@ -633,6 +662,7 @@ export default function ReservationDetailDrawer({
       );
       if (result.ok && result.data?.data) {
         setFolioData(result.data.data);
+        setDepositRefreshCounter((c) => c + 1);
         return result.data.data;
       }
       return null;
@@ -668,6 +698,7 @@ export default function ReservationDetailDrawer({
       }
       await loadFolio(targetReservationId);
       await loadFullReservation(targetReservationId);
+      setGuestCrmRetryCount((c) => c + 1);
       auditLog.retry();
       onRefresh();
     } catch (err: any) {
@@ -706,11 +737,73 @@ export default function ReservationDetailDrawer({
     shouldAutoLoad: activeTab === 'riwayat',
   });
 
+  const [requestingMakeUpRoom, setRequestingMakeUpRoom] = useState(false);
+  const [confirmHkModal, setConfirmHkModal] = useState<'MAKEUP' | 'CHECKOUT_CHECK' | null>(null);
+  const [makeUpCustomNote, setMakeUpCustomNote] = useState('');
+
+  const formatHkTimestamp = (iso?: string | null) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
+  const handleRequestMakeUpRoom = async (customNote?: string) => {
+    if (!detailData?.id || !activePropId) return;
+    try {
+      setRequestingMakeUpRoom(true);
+      setInspectionMsg(null);
+      const actorName = user?.full_name || user?.username || 'Front Office';
+      const actorRole = user?.role || 'Receptionist';
+      const result = await safeFetchJson<{ message?: string }>(
+        '/api/housekeeping/request-makeup-room',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            property_id: activePropId,
+            reservation_id: detailData.id,
+            room_id: detailData.room_id,
+            guest_name: primaryGuestName || detailData.guest_name || null,
+            notes: customNote ? customNote.trim() : undefined,
+            requested_by_name: actorName,
+            requested_by_role: actorRole,
+          }),
+        },
+        'Gagal mengirim permintaan Make Up Room. Coba lagi.',
+        authFetch
+      );
+      if (!result.ok) {
+        throw new Error(result.errorMessage || 'Gagal mengirim permintaan Make Up Room');
+      }
+      setInspectionMsg(
+        result.data?.message ||
+          'Permintaan Make Up Room & isi ulang complimentary berhasil dikirim ke HP Housekeeping.'
+      );
+      setConfirmHkModal(null);
+      setMakeUpCustomNote('');
+      await loadFullReservation(detailData.id);
+      onRefresh();
+    } catch (err: any) {
+      setInspectionMsg(`Status Make Up Room: ${err.message || 'Gagal meminta Make Up Room'}`);
+    } finally {
+      setRequestingMakeUpRoom(false);
+    }
+  };
+
   const handleRequestCheckoutInspection = async () => {
     if (!detailData?.id || !activePropId) return;
     try {
       setRequestingInspection(true);
       setInspectionMsg(null);
+      const actorName = user?.full_name || user?.username || 'Front Office';
+      const actorRole = user?.role || 'Receptionist';
       const result = await safeFetchJson(
         '/api/housekeeping/checkout-room-check',
         {
@@ -720,9 +813,9 @@ export default function ReservationDetailDrawer({
             property_id: activePropId,
             reservation_id: detailData.id,
             room_id: detailData.room_id,
-            requested_by_name: 'Front Office',
-            requested_by_role: 'Receptionist'
-          })
+            requested_by_name: actorName,
+            requested_by_role: actorRole,
+          }),
         },
         'Gagal meminta pemeriksaan kamar. Coba lagi.',
         authFetch
@@ -731,6 +824,7 @@ export default function ReservationDetailDrawer({
         throw new Error(result.errorMessage || 'Gagal meminta pemeriksaan kamar');
       }
       setInspectionMsg('Permintaan pemeriksaan kamar berhasil dikirim ke Housekeeping.');
+      setConfirmHkModal(null);
       await loadFullReservation(detailData.id);
       onRefresh();
     } catch (err: any) {
@@ -884,6 +978,54 @@ export default function ReservationDetailDrawer({
       setNotesFeedback({ type: 'error', text: err?.message || 'Gagal memperbarui catatan reservasi' });
     } finally {
       setSavingNotes(false);
+    }
+  };
+
+  useEffect(() => {
+    setBreakfastItemsDraft(
+      Array.isArray(detailData?.breakfast_items_json) ? detailData.breakfast_items_json : []
+    );
+    setBreakfastMetaDraft(
+      detailData?.breakfast_package_meta && typeof detailData.breakfast_package_meta === 'object'
+        ? detailData.breakfast_package_meta
+        : null
+    );
+  }, [detailData?.id]);
+
+  const handleSaveBreakfastSelection = async (
+    itemsToSave: BreakfastSelectionItem[],
+    metaToSave?: BreakfastPackageMeta | null
+  ) => {
+    if (!detailData?.id || !activePropId || savingBreakfast) return;
+    try {
+      setSavingBreakfast(true);
+      const res = await safeFetchJson<{ status?: string; message?: string }>(
+        `/api/reservations/${detailData.id}/breakfast-selection`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            property_id: activePropId,
+            breakfast_items: itemsToSave,
+            breakfast_package_meta: metaToSave !== undefined ? metaToSave : breakfastMetaDraft,
+          }),
+        },
+        'Gagal menyimpan pilihan menu sarapan',
+        authFetch
+      );
+      if (res.ok) {
+        await Promise.all([
+          loadFullReservation(detailData.id),
+          loadFolio(detailData.id),
+        ]);
+        onRefresh();
+      } else {
+        alert(res.errorMessage || 'Gagal menyimpan pilihan menu sarapan');
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Gagal menyimpan pilihan menu sarapan');
+    } finally {
+      setSavingBreakfast(false);
     }
   };
 
@@ -1142,6 +1284,7 @@ export default function ReservationDetailDrawer({
   const {
     totalPrice,
     amountPaid,
+    appliedDeposit,
     remainingBalance,
     isOtaCollect,
     paymentCollectionBalance,
@@ -1338,7 +1481,95 @@ export default function ReservationDetailDrawer({
   const pendingNavRef = useRef<{ tab: string; anchor: string } | null>(null);
   const navFrameRef = useRef<number | null>(null);
 
+  const handleRequestUrgentRoomReadiness = useCallback(async () => {
+    const targetId = Number(detailData?.id || reservation?.id);
+    const targetRoomId = Number(detailData?.room_id || reservation?.room_id);
+    if (!activePropId || (!targetId && !targetRoomId) || roomReadinessPinging) return;
+    try {
+      setRoomReadinessPinging(true);
+      setRoomReadinessPingMsg({ type: 'info', text: 'Memeriksa status kamar & mengirim sinyal ke Housekeeping...' });
+      const result = await safeFetchJson<{
+        status?: string;
+        already_ready?: boolean;
+        message?: string;
+      }>(
+        '/api/housekeeping/urgent-room-readiness-request',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            property_id: activePropId,
+            reservation_id: targetId || null,
+            room_id: targetRoomId || null,
+            guest_name: primaryGuestName || null,
+            requested_by_name: 'Front Office',
+            requested_by_role: 'Receptionist'
+          })
+        },
+        'Gagal mengirim permintaan periksa kamar.',
+        authFetch
+      );
+      await loadFullReservation(targetId, { silent: true });
+      onRefresh();
+      if (result.ok && result.data) {
+        setRoomReadinessPingMsg({
+          type: 'success',
+          text:
+            result.data.message ||
+            (result.data.already_ready
+              ? 'Kamar sudah siap huni (Ready) dan siap untuk Check-in!'
+              : 'Notifikasi & alarm pemeriksaan kamar telah dikirim ke HP Room Attendant!')
+        });
+      } else {
+        setRoomReadinessPingMsg({
+          type: 'error',
+          text: result.errorMessage || 'Gagal mengirim permintaan periksa kamar.'
+        });
+      }
+    } catch (err: any) {
+      setRoomReadinessPingMsg({
+        type: 'error',
+        text: err?.message || 'Gagal mengirim permintaan periksa kamar.'
+      });
+    } finally {
+      setRoomReadinessPinging(false);
+    }
+  }, [activePropId, detailData?.id, detailData?.room_id, reservation?.id, reservation?.room_id, primaryGuestName, roomReadinessPinging, authFetch, onRefresh]);
+
+  // Realtime listener + 4s silent polling while drawer is open on a BOOKED reservation so room readiness updates without manual page refresh
+  useEffect(() => {
+    const targetId = Number(detailData?.id || reservation?.id);
+    const targetRoomId = Number(detailData?.room_id || reservation?.room_id);
+    if (!targetId || !activePropId) return;
+
+    const handleRoomStatusEvent = (ev: Event) => {
+      const customEv = ev as CustomEvent;
+      const evRoomId = Number(customEv.detail?.room_id);
+      if (!evRoomId || !targetRoomId || evRoomId === targetRoomId) {
+        void loadFullReservation(targetId, { silent: true });
+      }
+    };
+    window.addEventListener('oak:room-status-updated', handleRoomStatusEvent);
+
+    const statusStr = String((detailData || reservation)?.status || '').toUpperCase();
+    const isBookedState = statusStr === 'BOOKED' || statusStr === 'CONFIRMED' || statusStr === 'RESERVED';
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    if (isBookedState) {
+      intervalId = setInterval(() => {
+        void loadFullReservation(targetId, { silent: true });
+      }, 4000);
+    }
+
+    return () => {
+      window.removeEventListener('oak:room-status-updated', handleRoomStatusEvent);
+      if (intervalId) clearInterval(intervalId);
+    };
+  }, [detailData?.id, detailData?.room_id, detailData?.status, reservation?.id, reservation?.room_id, reservation?.status, activePropId]);
+
   const navigateToRequirementTarget = useCallback((tab: string, anchor: string) => {
+    if (anchor === 'room-findings-block') {
+      void handleRequestUrgentRoomReadiness();
+    }
     // Cancel any pending frame to prevent stale scroll
     if (navFrameRef.current !== null) {
       cancelAnimationFrame(navFrameRef.current);
@@ -1355,7 +1586,7 @@ export default function ReservationDetailDrawer({
       pendingNavRef.current = { tab, anchor };
       setActiveTab(tab as typeof activeTab);
     }
-  }, [activeTab, scrollToSection, setActiveTab]);
+  }, [activeTab, scrollToSection, setActiveTab, handleRequestUrgentRoomReadiness]);
 
   // After activeTab changes, check for pending navigation and scroll
   useEffect(() => {
@@ -1585,6 +1816,26 @@ export default function ReservationDetailDrawer({
                       Kesiapan check-in belum dapat diverifikasi. Pastikan layanan sedang aktif.
                     </p>
                   )}
+                  {roomReadinessPingMsg && (
+                    <div
+                      className={`mt-2 px-3 py-2 rounded-lg text-xs font-semibold border flex items-center justify-between gap-2 ${
+                        roomReadinessPingMsg.type === 'success'
+                          ? 'bg-emerald-100/90 text-emerald-950 border-emerald-300'
+                          : roomReadinessPingMsg.type === 'info'
+                          ? 'bg-amber-100/90 text-amber-950 border-amber-300'
+                          : 'bg-rose-100/90 text-rose-950 border-rose-300'
+                      }`}
+                    >
+                      <span>{roomReadinessPingMsg.text}</span>
+                      <button
+                        type="button"
+                        onClick={() => setRoomReadinessPingMsg(null)}
+                        className="text-xs font-bold opacity-70 hover:opacity-100 cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -1733,7 +1984,14 @@ export default function ReservationDetailDrawer({
             <div className="flex justify-end pt-1">
               <button
                 type="button"
-                onClick={() => setIsAddRoomModalOpen(true)}
+                onClick={() => {
+                  setAddRoomDefaults({
+                    roomTypeId: null,
+                    roomId: null,
+                    ratePlanId: data.rate_plan_id ? Number(data.rate_plan_id) : null,
+                  });
+                  setIsAddRoomModalOpen(true);
+                }}
                 className="px-3 py-2 bg-emerald-800 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
               >
                 + Tambah Kamar
@@ -1760,6 +2018,38 @@ export default function ReservationDetailDrawer({
                   {ratePlanLabel}
                 </span>
               </div>
+            )}
+
+            {!isCancelled && String(data.stay_type || 'OVERNIGHT').toUpperCase() !== 'DAY_USE' && (
+              <BreakfastPackageSelector
+                propertyId={Number(activePropId) || 1}
+                value={breakfastItemsDraft}
+                meta={breakfastMetaDraft}
+                isIncludedBreakfastPlan={isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)}
+                includedPaxCount={
+                  isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)
+                    ? /TRIPLE/i.test(String(data.room_type_name || data.room_type || ''))
+                      ? 3
+                      : 2
+                    : 0
+                }
+                onChange={(items, nextMeta) => {
+                  setBreakfastItemsDraft(items);
+                  if (nextMeta !== undefined) setBreakfastMetaDraft(nextMeta);
+                }}
+                nights={Math.max(1, Number(data.nights) || 1)}
+                compact
+                onSaveDirect={handleSaveBreakfastSelection}
+                savingDirect={savingBreakfast}
+                printContext={{
+                  roomNumber: data.room_number,
+                  roomTypeName: data.room_type_name || data.room_type,
+                  guestName: primaryGuestName || data.guest_name,
+                  bid: bid,
+                  checkIn: data.check_in,
+                  checkOut: data.check_out,
+                }}
+              />
             )}
 
             {data.is_manual_override && (
@@ -1855,183 +2145,206 @@ export default function ReservationDetailDrawer({
           )}
 
           {/* Multi-Room Booking Sibling Overview */}
-          {data.sibling_reservations && data.sibling_reservations.length > 1 && (
-            <div className="p-4 bg-emerald-950 text-white rounded-xl border border-emerald-800/80 shadow-xs space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm">🏨</span>
-                  <span className="font-bold text-xs text-emerald-200">
-                    Booking Multi-Kamar ({data.sibling_reservations.length} Kamar)
-                  </span>
-                </div>
-                {data.checkin_progress && data.checkin_progress.totalChildren > 0 && (
-                  <span className="text-xs text-emerald-400 font-mono">
-                    {data.checkin_progress.checkedInCount}/{data.checkin_progress.totalChildren} kamar check-in
-                  </span>
-                )}
-                <span className="text-xs text-emerald-400 font-mono">
-                  BID: {bid}
-                </span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {data.sibling_reservations.map((sib: any) => {
-                  const isCurrent = Number(sib.id) === Number(data.id);
-                  return (
-                    <button
-                      key={sib.id}
-                      type="button"
-                      onClick={() => handleSelectSiblingReservation(sib.id)}
-                      className={`p-2.5 rounded-lg text-left transition flex items-center justify-between cursor-pointer ${
-                        isCurrent
-                          ? 'bg-emerald-800 text-white border border-emerald-400 ring-1 ring-emerald-400 shadow-xs'
-                          : 'bg-emerald-900/60 hover:bg-emerald-800/80 text-emerald-100 border border-emerald-700/50'
-                      }`}
-                    >
-                      <div>
-                        <div className="text-xs font-bold flex items-center gap-1.5">
-                          <span>{sib.room_number ? `Kamar ${sib.room_number}` : 'Kamar Belum Ditentukan'}</span>
-                          {isCurrent && (
-                            <span className="text-xs bg-emerald-600 text-white px-1.5 py-0.5 rounded font-semibold">Aktif</span>
-                          )}
-                        </div>
-                        <div className="text-xs text-emerald-300">
-                          {sib.room_type_name || 'Standar'}
-                        </div>
-                      </div>
-                      <span
-                        className={`text-xs font-bold px-1.5 py-0.5 rounded uppercase tracking-wider ${
-                          sib.status === 'CHECKED_IN'
-                            ? 'bg-blue-600 text-white'
-                            : sib.status === 'BOOKED'
-                            ? 'bg-emerald-700 text-white'
-                            : sib.status === 'CHECKED_OUT'
-                            ? 'bg-stone-600 text-white'
-                            : 'bg-rose-700 text-white'
-                        }`}
-                      >
-                        {sib.status}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          {data.sibling_reservations && data.sibling_reservations.length > 1 && (() => {
+            const allSiblings: any[] = data.sibling_reservations || [];
+            const activeSiblings = allSiblings.filter(
+              (sib: any) => String(sib.status || '').toUpperCase() !== 'CANCELLED'
+            );
+            const cancelledSiblings = allSiblings.filter(
+              (sib: any) => String(sib.status || '').toUpperCase() === 'CANCELLED'
+            );
+            const checkedInSiblingsCount = activeSiblings.filter(
+              (sib: any) => String(sib.status || '').toUpperCase() === 'CHECKED_IN'
+            ).length;
+            const canAddRoomToGroup =
+              !isCancelled &&
+              activePropId &&
+              Boolean(data.bid) &&
+              activeSiblings.length > 0 &&
+              activeSiblings.every((sib: any) => String(sib.status || '').toUpperCase() === 'BOOKED');
 
-          {/* Pre-Checkout Housekeeping Inspection Section */}
-          {isCheckedIn && (
-            <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-stone-500">
-                  Pemeriksaan Kamar Pre-Checkout (FO → HK)
-                </span>
-                {data.require_checkout_inspection && (
-                  <span className="text-xs bg-amber-100 text-amber-800 font-semibold px-2 py-0.5 rounded-full border border-amber-300">
-                    Wajib Diperiksa
-                  </span>
-                )}
-              </div>
-
-              {inspectionMsg && (
-                <div className="p-2.5 bg-blue-50 text-blue-800 text-xs rounded-lg border border-blue-200">
-                  {inspectionMsg}
-                </div>
-              )}
-
-              {data.checkout_inspection ? (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between p-3 rounded-lg border text-xs bg-stone-50 border-stone-200">
-                    <div className="space-y-0.5">
-                      <span className="text-xs text-stone-500 font-medium block">Status Pemeriksaan:</span>
-                      <div className="font-bold flex items-center gap-1.5 text-xs">
-                        {data.checkout_inspection.clearance_state === 'CLEAR' ? (
-                          <span className="text-emerald-700 flex items-center gap-1">
-                            ✓ Kamar Aman (Clear)
-                          </span>
-                        ) : data.checkout_inspection.clearance_state === 'ISSUE_FOUND' ? (
-                          <span className="text-rose-700 flex items-center gap-1">
-                            ⚠️ Ada Temuan ({data.checkout_inspection.issue_type || 'Kendala'})
-                          </span>
-                        ) : data.checkout_inspection.clearance_state === 'INSPECTING' ? (
-                          <span className="text-amber-700 flex items-center gap-1">
-                            🔍 Sedang Diperiksa Housekeeping
-                          </span>
-                        ) : (
-                          <span className="text-blue-700 flex items-center gap-1">
-                            ⏳ Menunggu Housekeeping
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="text-right text-xs text-stone-500 font-mono">
-                      Task #{data.checkout_inspection.task_id}
-                    </div>
+            return (
+              <div className="p-4 bg-emerald-950 text-white rounded-xl border border-emerald-800/80 shadow-xs space-y-2.5">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm">🏨</span>
+                    <span className="font-bold text-xs text-emerald-200">
+                      Booking Multi-Kamar ({activeSiblings.length} Kamar)
+                    </span>
                   </div>
-
-                  {data.checkout_inspection.clearance_state === 'ISSUE_FOUND' && (
-                    <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs space-y-1 text-rose-900">
-                      <div className="font-bold flex items-center gap-1">
-                        <span>⚠️ Catatan Temuan:</span>
-                      </div>
-                      <p className="text-stone-700 text-xs">
-                        {data.checkout_inspection.issue_note || 'Tidak ada catatan tambahan dari Housekeeping.'}
-                      </p>
-                      {data.checkout_inspection.estimated_charge && data.checkout_inspection.estimated_charge > 0 && (
-                        <p className="font-semibold text-rose-800 font-mono mt-1 text-xs">
-                          Estimasi Biaya / Denda: Rp {Number(data.checkout_inspection.estimated_charge).toLocaleString('id-ID')}
-                        </p>
-                      )}
-                    </div>
-                  )}
-
-                  {data.checkout_inspection.clearance_state === 'ISSUE_FOUND' &&
-                    (data.checkout_inspection.issue_type === 'MINIBAR' ||
-                      (Array.isArray(data.checkout_inspection.minibar_items_json) &&
-                        data.checkout_inspection.minibar_items_json.length > 0)) && (
-                      <MinibarCheckoutConfirmationCard
-                        propertyId={Number(data.property_id || propertyId || 1)}
-                        taskId={Number(data.checkout_inspection.task_id)}
-                        reservationId={Number(data.id)}
-                        roomNumber={data.room_number}
-                        initialItems={data.checkout_inspection.minibar_items_json}
-                        billingStatus={data.checkout_inspection.minibar_billing_status}
-                        billingMeta={data.checkout_inspection.minibar_billing_meta}
-                        estimatedCharge={data.checkout_inspection.estimated_charge}
-                        issueNote={data.checkout_inspection.issue_note}
-                        onConfirmed={() => {
-                          void loadFullReservation(data.id);
-                          void loadFolio(data.id);
-                          onRefresh();
-                        }}
-                      />
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    {activeSiblings.length > 0 && (
+                      <span className="text-xs text-emerald-400 font-mono">
+                        {checkedInSiblingsCount}/{activeSiblings.length} kamar check-in
+                      </span>
                     )}
+                    <span className="text-xs text-emerald-400 font-mono">
+                      BID: {bid}
+                    </span>
+                    {canAddRoomToGroup && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAddRoomDefaults({
+                            roomTypeId: null,
+                            roomId: null,
+                            ratePlanId: data.rate_plan_id ? Number(data.rate_plan_id) : null,
+                          });
+                          setIsAddRoomModalOpen(true);
+                        }}
+                        className="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-[11px] rounded-lg border border-emerald-500/60 shadow-2xs transition cursor-pointer"
+                      >
+                        + Tambah Kamar
+                      </button>
+                    )}
+                  </div>
+                </div>
 
-                  {data.checkout_inspection.clearance_state === 'CLEAR' && (
-                    <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 font-semibold flex items-center gap-1.5">
-                      <span>✓ Kamar telah diperiksa dan dinyatakan aman. Checkout dapat dilanjutkan.</span>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="p-3 bg-stone-50 rounded-lg border border-stone-200 flex items-center justify-between flex-wrap gap-2">
-                  <span className="text-xs text-stone-600">
-                    Belum ada permintaan pemeriksaan untuk kamar ini.
-                  </span>
-                  <button
-                    type="button"
-                    disabled={requestingInspection}
-                    onClick={handleRequestCheckoutInspection}
-                    className="px-3 py-1.5 bg-emerald-800 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-lg shadow-2xs transition flex items-center gap-1 cursor-pointer"
-                  >
-                    {requestingInspection ? 'Mengirim...' : 'Minta Pemeriksaan Kamar'}
-                  </button>
-                </div>
-              )}
-            </div>
+                {activeSiblings.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {activeSiblings.map((sib: any) => {
+                      const isCurrent = Number(sib.id) === Number(data.id);
+                      return (
+                        <button
+                          key={sib.id}
+                          type="button"
+                          onClick={() => handleSelectSiblingReservation(sib.id)}
+                          className={`p-2.5 rounded-lg text-left transition flex items-center justify-between cursor-pointer ${
+                            isCurrent
+                              ? 'bg-emerald-800 text-white border border-emerald-400 ring-1 ring-emerald-400 shadow-xs'
+                              : 'bg-emerald-900/60 hover:bg-emerald-800/80 text-emerald-100 border border-emerald-700/50'
+                          }`}
+                        >
+                          <div>
+                            <div className="text-xs font-bold flex items-center gap-1.5">
+                              <span>{sib.room_number ? `Kamar ${sib.room_number}` : 'Kamar Belum Ditentukan'}</span>
+                              {isCurrent && (
+                                <span className="text-xs bg-emerald-600 text-white px-1.5 py-0.5 rounded font-semibold">Aktif</span>
+                              )}
+                            </div>
+                            <div className="text-xs text-emerald-300">
+                              {sib.room_type_name || 'Standar'}
+                            </div>
+                          </div>
+                          <span
+                            className={`text-xs font-bold px-1.5 py-0.5 rounded uppercase tracking-wider ${
+                              sib.status === 'CHECKED_IN'
+                                ? 'bg-blue-600 text-white'
+                                : sib.status === 'BOOKED'
+                                ? 'bg-emerald-700 text-white'
+                                : sib.status === 'CHECKED_OUT'
+                                ? 'bg-stone-600 text-white'
+                                : 'bg-rose-700 text-white'
+                            }`}
+                          >
+                            {sib.status}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {cancelledSiblings.length > 0 && (
+                  <div className="pt-1.5 border-t border-emerald-800/70">
+                    <button
+                      type="button"
+                      onClick={() => setShowCancelledSiblings((prev) => !prev)}
+                      className="text-[11px] text-emerald-300/80 hover:text-emerald-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <span>{showCancelledSiblings || isCancelled ? '▾' : '▸'}</span>
+                      <span>Riwayat Kamar Dibatalkan ({cancelledSiblings.length})</span>
+                    </button>
+                    {(showCancelledSiblings || isCancelled) && (
+                      <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {cancelledSiblings.map((sib: any) => {
+                          const isCurrent = Number(sib.id) === Number(data.id);
+                          return (
+                            <div
+                              key={sib.id}
+                              className={`p-2 rounded-lg flex items-center justify-between gap-2 ${
+                                isCurrent
+                                  ? 'bg-rose-950/80 border border-rose-500/70'
+                                  : 'bg-emerald-950/80 border border-emerald-800/70 opacity-80'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleSelectSiblingReservation(sib.id)}
+                                className="text-left flex-1 cursor-pointer"
+                              >
+                                <div className="text-xs font-bold text-emerald-200 line-through">
+                                  {sib.room_number ? `Kamar ${sib.room_number}` : 'Kamar Belum Ditentukan'}
+                                </div>
+                                <div className="text-[11px] text-emerald-400">
+                                  {sib.room_type_name || 'Standar'}
+                                </div>
+                              </button>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {canAddRoomToGroup && sib.room_id && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setAddRoomDefaults({
+                                        roomTypeId: sib.room_type_id ? Number(sib.room_type_id) : null,
+                                        roomId: Number(sib.room_id),
+                                        ratePlanId: sib.rate_plan_id ? Number(sib.rate_plan_id) : (data.rate_plan_id ? Number(data.rate_plan_id) : null),
+                                      });
+                                      setIsAddRoomModalOpen(true);
+                                    }}
+                                    className="px-2 py-0.5 bg-emerald-700 hover:bg-emerald-600 text-white text-[10px] font-bold rounded border border-emerald-500/60 cursor-pointer"
+                                    title={`Reservasi ulang Kamar ${sib.room_number || sib.room_id} ke grup ini`}
+                                  >
+                                    + Pesan Ulang
+                                  </button>
+                                )}
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded uppercase bg-rose-800/80 text-rose-100">
+                                  Batal
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* ── Card 1: Tamu Menginap (full width, posisi paling atas) ── */}
+          {!isCancelled && String(data.stay_type || 'OVERNIGHT').toUpperCase() !== 'DAY_USE' && (
+            <BreakfastPackageSelector
+              propertyId={Number(activePropId) || 1}
+              value={breakfastItemsDraft}
+              meta={breakfastMetaDraft}
+              isIncludedBreakfastPlan={isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)}
+              includedPaxCount={
+                isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)
+                  ? /TRIPLE/i.test(String(data.room_type_name || data.room_type || ''))
+                    ? 3
+                    : 2
+                  : 0
+              }
+              onChange={(items, nextMeta) => {
+                setBreakfastItemsDraft(items);
+                if (nextMeta !== undefined) setBreakfastMetaDraft(nextMeta);
+              }}
+              nights={Math.max(1, Number(data.nights) || 1)}
+              compact
+              onSaveDirect={handleSaveBreakfastSelection}
+              savingDirect={savingBreakfast}
+              printContext={{
+                roomNumber: data.room_number,
+                roomTypeName: data.room_type_name || data.room_type,
+                guestName: primaryGuestName || data.guest_name,
+                bid: bid,
+                checkIn: data.check_in,
+                checkOut: data.check_out,
+              }}
+            />
           )}
-
-          {/* ── Card 1: Tamu Menginap (full width) ── */}
           <div id="guest-card" className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs space-y-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-bold uppercase tracking-wider text-stone-400">
@@ -2240,88 +2553,123 @@ export default function ReservationDetailDrawer({
                   </div>
 
                   {/* Loyalty Point Redemption Box inside Reservation Detail */}
-                  {Number(guestCrmData.loyalty_points || 0) > 0 && !isCancelled && !isCheckedOut && (
-                    <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-bold text-[#1E392A]">
-                          Gunakan Poin (Potong Tagihan)
-                        </span>
-                        <span className="text-[10px] font-semibold text-emerald-800">
-                          Nilai Tukar: Rp {Math.round(Number(guestCrmData.point_value_idr || 0)).toLocaleString('id-ID')}
-                        </span>
+                  {Number(guestCrmData.loyalty_points || 0) > 0 && !isCancelled && !isCheckedOut && (() => {
+                    const totalPts = Math.max(0, Number(guestCrmData.loyalty_points || 0));
+                    const totalValIdr = Math.max(0, Number(guestCrmData.point_value_idr || 0));
+                    const perPointIdr = totalPts > 0 && totalValIdr > 0 ? totalValIdr / totalPts : 250;
+                    const isAlreadyPaid = remainingBalance <= 0;
+                    const maxRedeemablePts = isAlreadyPaid
+                      ? 0
+                      : Math.min(totalPts, Math.max(1, Math.ceil(remainingBalance / perPointIdr)));
+                    const effectivePts = isAlreadyPaid
+                      ? 0
+                      : redeemPointsDraft !== ''
+                      ? Math.min(maxRedeemablePts, Math.max(0, Math.round(Number(redeemPointsDraft) || 0)))
+                      : maxRedeemablePts;
+                    const estimatedCutIdr = isAlreadyPaid
+                      ? 0
+                      : Math.min(remainingBalance, Math.round(effectivePts * perPointIdr));
+
+                    return (
+                      <div className={`p-2.5 rounded-xl border space-y-2 ${isAlreadyPaid ? 'bg-stone-100 border-stone-200' : 'bg-emerald-50/70 border-emerald-200'}`}>
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="text-[11px] font-bold text-[#1E392A]">
+                            Gunakan Poin (Potong Tagihan)
+                          </span>
+                          <span className="text-[10px] font-semibold text-emerald-800">
+                            {isAlreadyPaid
+                              ? `Nilai Tukar Saldo: Rp ${Math.round(totalValIdr).toLocaleString('id-ID')}`
+                              : `Potongan: Rp ${estimatedCutIdr.toLocaleString('id-ID')} (Maks Sisa: Rp ${remainingBalance.toLocaleString('id-ID')})`}
+                          </span>
+                        </div>
+                        {isAlreadyPaid ? (
+                          <div className="text-[11px] font-semibold text-stone-500 bg-white/80 px-2.5 py-1.5 rounded-lg border border-stone-200">
+                            🔒 Tagihan sudah lunas (Sisa Tagihan Rp 0). Poin hanya dapat digunakan jika masih ada sisa tagihan.
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              min={1}
+                              max={maxRedeemablePts}
+                              value={redeemPointsDraft !== '' ? redeemPointsDraft : String(maxRedeemablePts)}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                if (raw === '') {
+                                  setRedeemPointsDraft('');
+                                  return;
+                                }
+                                const capped = Math.min(maxRedeemablePts, Math.max(1, Math.round(Number(raw) || 1)));
+                                setRedeemPointsDraft(String(capped));
+                              }}
+                              placeholder="Jml poin"
+                              className="w-24 px-2.5 py-1 text-xs font-semibold bg-white border border-emerald-300 rounded-lg focus:outline-hidden"
+                            />
+                            <button
+                              type="button"
+                              disabled={redeemingPoints || effectivePts <= 0}
+                              onClick={async () => {
+                                const targetReservationId = Number(detailData?.id || reservation?.id);
+                                const pts = effectivePts;
+                                if (!targetReservationId || !primaryGuestId || !activePropId || pts <= 0) return;
+                                setRedeemingPoints(true);
+                                setRedeemFeedback(null);
+                                try {
+                                  const res = await safeFetchJson<{ status?: string; data?: any; message?: string }>(
+                                    '/api/guests/redeem-reservation-points',
+                                    {
+                                      method: 'POST',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({
+                                        property_id: activePropId,
+                                        reservation_id: targetReservationId,
+                                        guest_id: primaryGuestId,
+                                        points_to_redeem: pts,
+                                      }),
+                                    },
+                                    'Gagal menukarkan poin loyalitas',
+                                    authFetch
+                                  );
+                                  if (!res.ok) {
+                                    setRedeemFeedback({
+                                      type: 'error',
+                                      text: res.errorMessage || 'Gagal menukarkan poin.',
+                                    });
+                                    return;
+                                  }
+                                  const cutIdr = Number(res.data?.data?.discount_amount_idr || 0);
+                                  const usedPts = Number(res.data?.data?.redeemed_points || pts);
+                                  setRedeemFeedback({
+                                    type: 'success',
+                                    text: `Berhasil menukar ${usedPts} poin (-Rp ${cutIdr.toLocaleString('id-ID')}).`,
+                                  });
+                                  setRedeemPointsDraft('');
+                                  setGuestCrmRetryCount((c) => c + 1);
+                                  await loadFullReservation(targetReservationId);
+                                  await loadFolio(targetReservationId);
+                                  onRefresh();
+                                } finally {
+                                  setRedeemingPoints(false);
+                                }
+                              }}
+                              className="flex-1 px-3 py-1 bg-[#1E392A] hover:bg-[#162a1f] text-white text-[11px] font-bold rounded-lg transition-colors disabled:opacity-50 cursor-pointer"
+                            >
+                              {redeemingPoints ? 'Memproses...' : `Potong Tagihan (-Rp ${estimatedCutIdr.toLocaleString('id-ID')})`}
+                            </button>
+                          </div>
+                        )}
+                        {redeemFeedback && (
+                          <p
+                            className={`text-[11px] font-medium ${
+                              redeemFeedback.type === 'success' ? 'text-emerald-800' : 'text-rose-700'
+                            }`}
+                          >
+                            {redeemFeedback.text}
+                          </p>
+                        )}
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="number"
-                          min={1}
-                          max={Number(guestCrmData.loyalty_points || 0)}
-                          value={redeemPointsDraft || String(guestCrmData.loyalty_points || '')}
-                          onChange={(e) => setRedeemPointsDraft(e.target.value)}
-                          placeholder="Jml poin"
-                          className="w-24 px-2.5 py-1 text-xs font-semibold bg-white border border-emerald-300 rounded-lg focus:outline-hidden"
-                        />
-                        <button
-                          type="button"
-                          disabled={redeemingPoints}
-                          onClick={async () => {
-                            const targetReservationId = Number(detailData?.id || reservation?.id);
-                            const pts = Math.round(Number(redeemPointsDraft || guestCrmData.loyalty_points || 0));
-                            if (!targetReservationId || !primaryGuestId || !activePropId || pts <= 0) return;
-                            setRedeemingPoints(true);
-                            setRedeemFeedback(null);
-                            try {
-                              const res = await safeFetchJson<{ status?: string; data?: any; message?: string }>(
-                                '/api/guests/redeem-reservation-points',
-                                {
-                                  method: 'POST',
-                                  headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({
-                                    property_id: activePropId,
-                                    reservation_id: targetReservationId,
-                                    guest_id: primaryGuestId,
-                                    points_to_redeem: pts,
-                                  }),
-                                },
-                                'Gagal menukarkan poin loyalitas',
-                                authFetch
-                              );
-                              if (!res.ok) {
-                                setRedeemFeedback({
-                                  type: 'error',
-                                  text: res.errorMessage || 'Gagal menukarkan poin.',
-                                });
-                                return;
-                              }
-                              const cutIdr = Number(res.data?.data?.discount_amount_idr || 0);
-                              setRedeemFeedback({
-                                type: 'success',
-                                text: `Berhasil menukar ${pts} poin (-Rp ${cutIdr.toLocaleString('id-ID')}).`,
-                              });
-                              setRedeemPointsDraft('');
-                              setGuestCrmRetryCount((c) => c + 1);
-                              await loadFullReservation(targetReservationId);
-                              await loadFolio(targetReservationId);
-                              onRefresh();
-                            } finally {
-                              setRedeemingPoints(false);
-                            }
-                          }}
-                          className="flex-1 px-3 py-1 bg-[#1E392A] hover:bg-[#162a1f] text-white text-[11px] font-bold rounded-lg transition-colors disabled:opacity-50 cursor-pointer"
-                        >
-                          {redeemingPoints ? 'Memproses...' : 'Potong Tagihan'}
-                        </button>
-                      </div>
-                      {redeemFeedback && (
-                        <p
-                          className={`text-[11px] font-medium ${
-                            redeemFeedback.type === 'success' ? 'text-emerald-800' : 'text-rose-700'
-                          }`}
-                        >
-                          {redeemFeedback.text}
-                        </p>
-                      )}
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               ) : guestCrmStatus === 'empty' ? (
                 <p className="text-stone-400 italic">
@@ -2338,6 +2686,239 @@ export default function ReservationDetailDrawer({
               )}
             </div>
           </div>
+
+          {/* ── Card 1B: Operasional Housekeeping Kamar Terpadu (Make Up Room & Pemeriksaan Pre-Checkout) ── */}
+          {isCheckedIn && (
+            <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-stone-500">
+                  Operasional Housekeeping Kamar (FO → HK)
+                </span>
+                {data.require_checkout_inspection && (
+                  <span className="text-[11px] bg-amber-100 text-amber-800 font-semibold px-2 py-0.5 rounded-full border border-amber-300">
+                    Pre-Checkout Wajib Diperiksa
+                  </span>
+                )}
+              </div>
+
+              {inspectionMsg && (
+                <div className="p-2.5 bg-blue-50 text-blue-800 text-xs rounded-lg border border-blue-200">
+                  {inspectionMsg}
+                </div>
+              )}
+
+              {/* 1. Make Up Room (Pembersihan Harian Tamu Menginap) */}
+              <div className="p-3 rounded-xl bg-sky-50/50 border border-sky-200/80 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <div className="text-[11px] font-extrabold text-sky-950 uppercase tracking-wide">
+                      1. Make Up Room &amp; Complimentary Harian
+                    </div>
+                    <div className="text-xs font-bold mt-0.5">
+                      {!(data as any).stayover_cleaning ? (
+                        <span className="text-stone-600 font-medium">
+                          Belum ada permintaan Make Up Room hari ini.
+                        </span>
+                      ) : (data as any).stayover_cleaning.status === 'DONE' ||
+                        (data as any).stayover_cleaning.status === 'VERIFIED' ? (
+                        <span className="text-emerald-700">
+                          ✓ Sudah Dibersihkan ({(data as any).stayover_cleaning.task_number || `Task #${(data as any).stayover_cleaning.task_id}`})
+                        </span>
+                      ) : (data as any).stayover_cleaning.status === 'IN_PROGRESS' ? (
+                        <span className="text-amber-700">
+                          🧹 Sedang Dibersihkan Housekeeping ({(data as any).stayover_cleaning.task_number || `Task #${(data as any).stayover_cleaning.task_id}`})
+                        </span>
+                      ) : (
+                        <span className="text-sky-800">
+                          ⏳ Menunggu Housekeeping ({(data as any).stayover_cleaning.task_number || `Task #${(data as any).stayover_cleaning.task_id}`})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={requestingMakeUpRoom}
+                    onClick={() => setConfirmHkModal('MAKEUP')}
+                    className="px-3 py-1.5 bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white font-bold text-xs rounded-lg shadow-2xs transition cursor-pointer shrink-0"
+                  >
+                    {requestingMakeUpRoom
+                      ? 'Mengirim...'
+                      : (data as any).stayover_cleaning
+                      ? 'Minta Make Up Lagi'
+                      : 'Minta Make Up Room'}
+                  </button>
+                </div>
+
+                {(data as any).stayover_cleaning && (
+                  <div className="pt-2 border-t border-sky-200/60 text-[11px] text-stone-700 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <div>
+                      <span className="text-stone-500">Diminta FO: </span>
+                      <strong className="font-bold text-stone-900">
+                        {(data as any).stayover_cleaning.requested_by_name || 'Front Office'}
+                      </strong>
+                      {(data as any).stayover_cleaning.created_at && (
+                        <span className="text-[10px] text-stone-400 ml-1">
+                          ({formatHkTimestamp((data as any).stayover_cleaning.created_at)})
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <span className="text-stone-500">Petugas HK: </span>
+                      <strong className="font-bold text-stone-900">
+                        {(data as any).stayover_cleaning.cleaned_by_name ||
+                          ((data as any).stayover_cleaning.status === 'DONE' ||
+                          (data as any).stayover_cleaning.status === 'VERIFIED'
+                            ? 'Petugas Housekeeping'
+                            : 'Menunggu Petugas HK')}
+                      </strong>
+                      {((data as any).stayover_cleaning.completed_at ||
+                        (data as any).stayover_cleaning.started_at) && (
+                        <span className="text-[10px] text-stone-400 ml-1">
+                          (
+                          {formatHkTimestamp(
+                            (data as any).stayover_cleaning.completed_at ||
+                              (data as any).stayover_cleaning.started_at
+                          )}
+                          )
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Pemeriksaan Kamar Pre-Checkout */}
+              <div className="p-3 rounded-xl bg-stone-50 border border-stone-200 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <div className="text-[11px] font-extrabold text-stone-700 uppercase tracking-wide">
+                      2. Pemeriksaan Kamar Pre-Checkout (Minibar &amp; Kelengkapan)
+                    </div>
+                    <div className="text-xs font-bold mt-0.5">
+                      {!data.checkout_inspection ? (
+                        <span className="text-stone-600 font-medium">
+                          Belum ada permintaan pemeriksaan pre-checkout.
+                        </span>
+                      ) : data.checkout_inspection.clearance_state === 'CLEAR' ? (
+                        <span className="text-emerald-700">
+                          ✓ Kamar Aman / Clear (Task #{data.checkout_inspection.task_id})
+                        </span>
+                      ) : data.checkout_inspection.clearance_state === 'ISSUE_FOUND' ? (
+                        <span className="text-rose-700">
+                          ⚠️ Ada Temuan: {data.checkout_inspection.issue_type || 'Kendala'} (Task #{data.checkout_inspection.task_id})
+                        </span>
+                      ) : data.checkout_inspection.clearance_state === 'INSPECTING' ? (
+                        <span className="text-amber-700">
+                          🔍 Sedang Diperiksa Housekeeping (Task #{data.checkout_inspection.task_id})
+                        </span>
+                      ) : (
+                        <span className="text-blue-700">
+                          ⏳ Menunggu Pemeriksaan Housekeeping (Task #{data.checkout_inspection.task_id})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {!data.checkout_inspection && (
+                    <button
+                      type="button"
+                      disabled={requestingInspection}
+                      onClick={() => setConfirmHkModal('CHECKOUT_CHECK')}
+                      className="px-3 py-1.5 bg-emerald-800 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-lg shadow-2xs transition cursor-pointer shrink-0"
+                    >
+                      {requestingInspection ? 'Mengirim...' : 'Minta Pemeriksaan Kamar'}
+                    </button>
+                  )}
+                </div>
+
+                {data.checkout_inspection && (
+                  <div className="space-y-2 pt-2 border-t border-stone-200/80">
+                    <div className="text-[11px] text-stone-700 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      <div>
+                        <span className="text-stone-500">Diminta FO: </span>
+                        <strong className="font-bold text-stone-900">
+                          {data.checkout_inspection.requested_by_name || 'Front Office'}
+                        </strong>
+                        {data.checkout_inspection.created_at && (
+                          <span className="text-[10px] text-stone-400 ml-1">
+                            ({formatHkTimestamp(data.checkout_inspection.created_at)})
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-stone-500">Diperiksa HK: </span>
+                        <strong className="font-bold text-stone-900">
+                          {data.checkout_inspection.inspected_by_name ||
+                            (data.checkout_inspection.clearance_state === 'CLEAR' ||
+                            data.checkout_inspection.clearance_state === 'ISSUE_FOUND'
+                              ? 'Petugas Housekeeping'
+                              : 'Menunggu Petugas HK')}
+                        </strong>
+                        {(data.checkout_inspection.completed_at ||
+                          data.checkout_inspection.started_at) && (
+                          <span className="text-[10px] text-stone-400 ml-1">
+                            (
+                            {formatHkTimestamp(
+                              data.checkout_inspection.completed_at ||
+                                data.checkout_inspection.started_at
+                            )}
+                            )
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {data.checkout_inspection.clearance_state === 'ISSUE_FOUND' && (
+                      <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs space-y-1 text-rose-900">
+                        <div className="font-bold">⚠️ Catatan Temuan:</div>
+                        <p className="text-stone-700 text-xs">
+                          {data.checkout_inspection.issue_note || 'Tidak ada catatan tambahan dari Housekeeping.'}
+                        </p>
+                        {data.checkout_inspection.estimated_charge &&
+                          data.checkout_inspection.estimated_charge > 0 && (
+                            <p className="font-semibold text-rose-800 font-mono mt-1 text-xs">
+                              Estimasi Biaya / Denda: Rp{' '}
+                              {Number(data.checkout_inspection.estimated_charge).toLocaleString('id-ID')}
+                            </p>
+                          )}
+                      </div>
+                    )}
+
+                    {data.checkout_inspection.clearance_state === 'ISSUE_FOUND' &&
+                      (data.checkout_inspection.issue_type === 'MINIBAR' ||
+                        (Array.isArray(data.checkout_inspection.minibar_items_json) &&
+                          data.checkout_inspection.minibar_items_json.length > 0)) && (
+                        <MinibarCheckoutConfirmationCard
+                          propertyId={Number(data.property_id || propertyId || 1)}
+                          taskId={Number(data.checkout_inspection.task_id)}
+                          reservationId={Number(data.id)}
+                          roomNumber={data.room_number}
+                          initialItems={data.checkout_inspection.minibar_items_json}
+                          billingStatus={data.checkout_inspection.minibar_billing_status}
+                          billingMeta={data.checkout_inspection.minibar_billing_meta}
+                          estimatedCharge={data.checkout_inspection.estimated_charge}
+                          issueNote={data.checkout_inspection.issue_note}
+                          onConfirmed={() => {
+                            void loadFullReservation(data.id);
+                            void loadFolio(data.id);
+                            onRefresh();
+                          }}
+                        />
+                      )}
+
+                    {data.checkout_inspection.clearance_state === 'CLEAR' && (
+                      <div className="p-2 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 font-semibold">
+                        ✓ Kamar telah diperiksa oleh{' '}
+                        <strong className="font-extrabold">
+                          {data.checkout_inspection.inspected_by_name || 'Petugas Housekeeping'}
+                        </strong>{' '}
+                        dan dinyatakan aman. Checkout dapat dilanjutkan.
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* ── Card 2: Data Pemesan (separate, full width) ── */}
           <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs space-y-1.5">
@@ -2472,8 +3053,13 @@ export default function ReservationDetailDrawer({
               <div className="p-3 bg-stone-50 rounded-lg">
                 <span className="text-stone-500 text-xs block mb-1">Sudah Dibayar</span>
                 <strong className="text-emerald-800 font-bold font-mono text-sm">
-                  Rp {amountPaid.toLocaleString('id-ID')}
+                  Rp {(amountPaid + appliedDeposit).toLocaleString('id-ID')}
                 </strong>
+                {appliedDeposit > 0 && (
+                  <span className="text-[10px] text-emerald-700 block mt-0.5 font-mono">
+                    Deposit: Rp {appliedDeposit.toLocaleString('id-ID')}
+                  </span>
+                )}
               </div>
               <div className="p-3 bg-stone-50 rounded-lg">
                 <span className="text-stone-500 text-xs block mb-1">Sisa Tagihan</span>
@@ -2817,6 +3403,8 @@ export default function ReservationDetailDrawer({
                 reservationStatus={data.status}
                 remainingBalance={remainingBalance}
                 isMultiRoomBooking={(data.sibling_reservations?.length ?? 0) > 1}
+                siblingReservations={data.sibling_reservations}
+                refreshTrigger={`${depositRefreshCounter}:${appliedDeposit}:${activeTab === 'deposit-jaminan' ? 1 : 0}`}
                 onRefresh={() => { loadFullReservation(data.id); loadFolio(data.id); auditLog.retry(); onRefresh(); }}
                 onGuaranteeStateChange={setGuaranteeState}
               />
@@ -2957,7 +3545,16 @@ export default function ReservationDetailDrawer({
           </div>
 
           {/* Right: Operational Actions per Lifecycle State */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Room Number Badge next to Edit Reservasi */}
+            <span
+              className="px-2.5 py-1.5 bg-emerald-50 text-emerald-900 border border-emerald-200 font-bold text-xs rounded-xl whitespace-nowrap flex items-center gap-1"
+              title={data.room_type_name ? `${data.room_number || '-'} — ${data.room_type_name}` : undefined}
+            >
+              <span>🛏️</span>
+              <span>{data.room_number ? `Kamar ${data.room_number}` : 'Belum Ada Kamar'}</span>
+            </span>
+
             {/* BOOKED State Actions */}
             {isBooked && (
               <>
@@ -3000,7 +3597,7 @@ export default function ReservationDetailDrawer({
               </>
             )}
 
-            {/* CHECKED_IN State Actions */}
+            {/* CHECKED_IN State Actions (Clean single-line footer without duplicate Make Up / Inspection buttons) */}
             {isCheckedIn && (
               <>
                 <button
@@ -3011,26 +3608,18 @@ export default function ReservationDetailDrawer({
                   Edit Reservasi
                 </button>
 
-                {data.require_checkout_inspection && (!data.checkout_inspection || data.checkout_inspection.clearance_state === 'REQUESTED' || data.checkout_inspection.clearance_state === 'INSPECTING') ? (
-                  !data.checkout_inspection ? (
-                    <button
-                      type="button"
-                      disabled={requestingInspection}
-                      onClick={handleRequestCheckoutInspection}
-                      className="px-4 py-2 bg-emerald-800 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      {requestingInspection ? 'Mengirim...' : 'Minta Pemeriksaan Kamar'}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled
-                      className="px-4 py-2 bg-stone-300 text-stone-500 font-bold text-xs rounded-xl cursor-not-allowed shadow-none whitespace-nowrap"
-                      title="Pemeriksaan Housekeeping harus diselesaikan terlebih dahulu"
-                    >
-                      ⏳ Menunggu Housekeeping
-                    </button>
-                  )
+                {data.require_checkout_inspection &&
+                (!data.checkout_inspection ||
+                  data.checkout_inspection.clearance_state === 'REQUESTED' ||
+                  data.checkout_inspection.clearance_state === 'INSPECTING') ? (
+                  <button
+                    type="button"
+                    disabled
+                    className="px-3.5 py-2 bg-stone-200 text-stone-500 font-bold text-xs rounded-xl cursor-not-allowed shadow-none whitespace-nowrap"
+                    title="Selesaikan Pemeriksaan Kamar Pre-Checkout pada kartu Operasional Housekeeping di atas sebelum Check-out"
+                  >
+                    🔒 Check-out (Wajib Periksa HK)
+                  </button>
                 ) : (
                   <button
                     type="button"
@@ -3104,6 +3693,101 @@ export default function ReservationDetailDrawer({
          )}
 
          {/* KTP-MATCH-1: Mismatch confirmation dialog */}
+         {confirmHkModal && (
+           <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+             <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-md border border-stone-200 overflow-hidden">
+               <div
+                 className={`px-6 py-4 text-white ${
+                   confirmHkModal === 'MAKEUP' ? 'bg-sky-900' : 'bg-[#123524]'
+                 }`}
+               >
+                 <h3 className="text-sm font-bold">
+                   {confirmHkModal === 'MAKEUP'
+                     ? `Konfirmasi Make Up Room — Kamar ${data.room_number || '-'}`
+                     : `Konfirmasi Pemeriksaan Pre-Checkout — Kamar ${data.room_number || '-'}`}
+                 </h3>
+                 <p className="text-[11px] opacity-85 mt-0.5">
+                   Tamu: {primaryGuestName || data.guest_name || '-'}
+                 </p>
+               </div>
+               <div className="p-5 space-y-4 text-xs text-stone-700">
+                 {confirmHkModal === 'MAKEUP' ? (
+                   <>
+                     <p className="leading-relaxed">
+                       Apakah Anda yakin ingin mengirim instruksi{' '}
+                       <strong className="font-bold text-sky-900">
+                         Make Up Room &amp; Pengisian Ulang Complimentary
+                       </strong>{' '}
+                       untuk <strong className="font-bold">Kamar {data.room_number || '-'}</strong>{' '}
+                       ke HP tim Housekeeping?
+                     </p>
+                     <div>
+                       <label className="block text-[11px] font-bold text-stone-600 mb-1">
+                         Catatan untuk Housekeeping (Opsional)
+                       </label>
+                       <input
+                         type="text"
+                         value={makeUpCustomNote}
+                         onChange={(e) => setMakeUpCustomNote(e.target.value)}
+                         placeholder="Contoh: Tamu minta ekstra handuk / sedang makan siang..."
+                         className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-stone-800 text-xs"
+                       />
+                     </div>
+                   </>
+                 ) : (
+                   <p className="leading-relaxed">
+                     Apakah Anda yakin tamu{' '}
+                     <strong className="font-bold">
+                       Kamar {data.room_number || '-'} ({primaryGuestName || data.guest_name || '-'})
+                     </strong>{' '}
+                     hendak Check-out dan ingin mengirim panggilan{' '}
+                     <strong className="font-bold text-emerald-900">
+                       Pemeriksaan Kamar &amp; Minibar
+                     </strong>{' '}
+                     ke HP Housekeeping?
+                   </p>
+                 )}
+
+                 <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-100">
+                   <button
+                     type="button"
+                     disabled={requestingMakeUpRoom || requestingInspection}
+                     onClick={() => {
+                       setConfirmHkModal(null);
+                       setMakeUpCustomNote('');
+                     }}
+                     className="px-3.5 py-2 rounded-xl border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 font-semibold text-xs cursor-pointer"
+                   >
+                     Batal
+                   </button>
+                   <button
+                     type="button"
+                     disabled={requestingMakeUpRoom || requestingInspection}
+                     onClick={() => {
+                       if (confirmHkModal === 'MAKEUP') {
+                         void handleRequestMakeUpRoom(makeUpCustomNote);
+                       } else {
+                         void handleRequestCheckoutInspection();
+                       }
+                     }}
+                     className={`px-4 py-2 rounded-xl text-white font-bold text-xs shadow-xs cursor-pointer disabled:opacity-50 ${
+                       confirmHkModal === 'MAKEUP'
+                         ? 'bg-sky-700 hover:bg-sky-600'
+                         : 'bg-[#123524] hover:bg-emerald-900'
+                     }`}
+                   >
+                     {requestingMakeUpRoom || requestingInspection
+                       ? 'Mengirim...'
+                       : confirmHkModal === 'MAKEUP'
+                       ? 'Ya, Kirim Make Up Room'
+                       : 'Ya, Minta Pemeriksaan'}
+                   </button>
+                 </div>
+               </div>
+             </div>
+           </div>
+         )}
+
          {ktpMismatchState && (
            <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
              <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-lg border border-rose-200 overflow-hidden">
@@ -3517,9 +4201,16 @@ export default function ReservationDetailDrawer({
           propertyId={activePropId}
           defaultGuestName={data.guest_name || data.booker_name || null}
           defaultGuestPhone={data.guest_phone || data.booker_phone || null}
+          defaultGuestSegment={data.guest_segment || null}
           defaultCheckIn={data.check_in || null}
           defaultCheckOut={data.check_out || null}
-          onClose={() => setIsAddRoomModalOpen(false)}
+          defaultRoomTypeId={addRoomDefaults.roomTypeId}
+          defaultRoomId={addRoomDefaults.roomId}
+          defaultRatePlanId={addRoomDefaults.ratePlanId}
+          onClose={() => {
+            setIsAddRoomModalOpen(false);
+            setAddRoomDefaults({});
+          }}
           onSuccess={async () => {
             await loadFullReservation(data.id);
             await loadFolio(data.id);

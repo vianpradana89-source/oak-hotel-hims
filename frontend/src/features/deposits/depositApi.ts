@@ -142,6 +142,18 @@ export const depositApi = {
       body: JSON.stringify(data),
     }),
 
+  applyGroup: (depositId: number, data: {
+    property_id: number; reservation_id: number; amount?: number;
+    mode?: 'AUTO_GROUP' | 'SINGLE';
+    allocations?: Array<{ reservationId: number; amount: number }>;
+    idempotency_key: string; notes?: string;
+  }) =>
+    apiFetch<any>(`/api/deposits/${depositId}/apply-group`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(data),
+    }),
+
   refund: (depositId: number, data: {
     property_id: number; reservation_id: number; amount: number;
     payment_method: string; idempotency_key: string; notes?: string;

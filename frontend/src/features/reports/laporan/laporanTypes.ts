@@ -77,6 +77,7 @@ export interface RoomSaleRow {
   tax_amount?: number | string;
   attachment_id?: number | null;
   payment_evidence_id?: number | null;
+  bukti_bayar_path?: string | null;
   reservation_status: string;
   is_complimentary: boolean;
   estimated_comp_value: number | string;
@@ -246,6 +247,9 @@ export interface PosItemSaleRow {
   tax_amount?: number | string;
   guest_segment?: string;
   attachment_id?: number | null;
+  payment_evidence_id?: number | null;
+  bukti_bayar_path?: string | null;
+  reservation_id?: number | null;
   is_complimentary: boolean;
   sale_source?: 'POS' | 'MINIBAR' | string;
 }
@@ -342,6 +346,10 @@ export interface FixedAssetItem {
   depreciation_rate: number;
   status: string;
   notes: string | null;
+  disposal_date?: string | null;
+  disposal_price?: number;
+  disposal_payment_method?: string | null;
+  disposal_reason?: string | null;
 }
 
 export interface AccountingPayableItem {

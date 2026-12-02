@@ -88,7 +88,9 @@ Alur ini menghubungkan meja resepsionis dengan staf Housekeeping saat tamu henda
    * Klik tombol **Simpan Tugas**.
 4. **Pelaksanaan Pembersihan oleh Petugas**:
    * Saat mulai bekerja, petugas mengubah status tugas menjadi **Sedang Dikerjakan (In Progress)**.
-   * Setelah selesai membersihkan dan merapikan kamar, petugas mencentang daftar periksa (*Checklist*) dan menekan tombol **Selesai Dibersihkan**. Status kamar berubah menjadi **Menunggu Inspeksi (Waiting Inspection)**.
+   * Setelah selesai membersihkan dan merapikan kamar, petugas mencentang daftar periksa (*Checklist*) dan menekan tombol **Selesai Dibersihkan**.
+   * **Untuk Kamar Tamu Menginap (*Make Up Room / Stayover*)**: Status kamar otomatis menjadi **OCCUPIED_CLEAN** (*Kamar Selesai Make Up Room*) dan langsung tampil di kartu **KAMAR SIAP HUNI** serta tabel **Operasional Kamar** lengkap dengan nama *Room Attendant* yang membersihkan dan rincian *Complimentary* harian yang diisi ulang.
+   * **Untuk Kamar Kosong Pasca-Checkout (*Turnover*)**: Status kamar berubah menjadi **Vacant Clean** (atau **Menunggu Inspeksi** jika fitur inspeksi akhir diaktifkan).
 5. **Inspeksi oleh Supervisor**:
    * Supervisor mengecek hasil kerja di kamar fisik.
    * Jika kamar telah memenuhi standar kebersihan OAK LAWANG, Supervisor menekan tombol **Verifikasi Bersih (Inspected / Ready)**.
@@ -134,6 +136,22 @@ Jika ditemukan kerusakan fasilitas kamar yang memerlukan perbaikan dari teknisi:
 4. Pilih **Kategori Kendala**: Kelistrikan/Lampu, Pipa/Plumbing, Pendingin Ruangan (AC), Perabot/Mebel, Kunci Pintu Elektronik, atau Kebocoran Dinding.
 5. Tentukan **Tingkat Urgensi**: Rendah, Sedang, atau Darurat (*Emergency*).
 6. Tuliskan deskripsi kerusakan secara detail. Laporan ini akan langsung tampil di daftar pantauan tim pemeliharaan gedung.
+
+---
+
+### 8. Pengaturan Standar Paket Complimentary & Minibar Kamar (Gudang HKP)
+
+Menu ini mengatur daftar produk standar yang otomatis disiapkan di kamar, baik **Complimentary Gratis** (Air Mineral yang dipotong stoknya saat pembersihan kamar) maupun **Minibar Berbayar** (minuman/makanan ringan yang dicek saat *pre-checkout* dan ditagihkan ke tamu):
+
+1. **Menambahkan Standar Produk Kamar**:
+   * Pilih produk dari Gudang HKP, pilih **Jenis Peruntukan Kamar** (*Complimentary Gratis* atau *Minibar Berbayar*), pilih **Cakupan Tipe Kamar** (`Semua Tipe Kamar (Otomatis)`, `Semua Kecuali Standard (Khusus Minibar)`, atau tipe kamar tertentu), isi kuantitas standar, lalu klik **+ Simpan Standar**.
+2. **Melihat Rincian & Mengurangi Cakupan Tipe Kamar per Produk**:
+   * Pada kolom **Cakupan Tipe Kamar** di tabel daftar standar, **klik langsung lencana/badge cakupan** (contoh: `Semua Tipe Kamar (9 Tipe) ✏️`).
+   * Akan tampil jendela **Sesuaikan Cakupan Tipe Kamar** yang memuat daftar seluruh tipe kamar lengkap dengan kotak centang (*checkbox*).
+   * Hilangkan centang pada tipe kamar yang tidak memiliki fasilitas minibar (atau tekan tombol pintas **⚡ Kecualikan Tipe Standard**), lalu klik **Simpan Cakupan**.
+3. **Aksi Cepat Massal (Kecualikan Kamar Standard dari Seluruh Minibar Berbayar)**:
+   * Apabila kamar tipe **Standard** tidak dilengkapi kulkas minibar berbayar, klik tombol **⚡ Kecualikan Kamar Standard dari Seluruh Minibar Berbayar** di bagian atas tabel.
+   * Cukup dengan 1 kali klik, seluruh produk **Minibar Berbayar** otomatis dikecualikan dari tipe kamar Standard, sedangkan produk **Complimentary Gratis (Air Mineral)** tetap berlaku penuh di semua tipe kamar.
 
 ---
 ---

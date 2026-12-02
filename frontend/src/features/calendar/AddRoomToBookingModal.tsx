@@ -18,6 +18,9 @@ export interface AddRoomToBookingModalProps {
   defaultGuestSegment?: string | null;
   defaultCheckIn?: string | null;
   defaultCheckOut?: string | null;
+  defaultRoomTypeId?: number | null;
+  defaultRoomId?: number | null;
+  defaultRatePlanId?: number | null;
   onClose: () => void;
   onSuccess: (result: AddRoomSuccessResult) => void | Promise<void>;
 }
@@ -71,6 +74,9 @@ export const AddRoomToBookingModal: React.FC<AddRoomToBookingModalProps> = ({
   defaultGuestSegment,
   defaultCheckIn,
   defaultCheckOut,
+  defaultRoomTypeId,
+  defaultRoomId,
+  defaultRatePlanId,
   onClose,
   onSuccess,
 }) => {
@@ -120,9 +126,9 @@ export const AddRoomToBookingModal: React.FC<AddRoomToBookingModalProps> = ({
      setBackendError(null);
      setSubmitting(false);
      setMutationSucceeded(false);
-     setSelectedRoomTypeId(null);
-    setSelectedRoomId(null);
-    setSelectedRatePlanId(null);
+     setSelectedRoomTypeId(defaultRoomTypeId ? Number(defaultRoomTypeId) : null);
+    setSelectedRoomId(defaultRoomId ? Number(defaultRoomId) : null);
+    setSelectedRatePlanId(defaultRatePlanId ? Number(defaultRatePlanId) : null);
     setAvailableRoomTypes(null);
     setRatePlans([]);
     availabilityRequestRef.current += 1;
@@ -136,7 +142,7 @@ export const AddRoomToBookingModal: React.FC<AddRoomToBookingModalProps> = ({
     setGuestPhone(defaultGuestPhone || '');
     setGuestSegment(defaultGuestSegment || 'Reguler');
     setSpecialRequests('');
-  }, [open, defaultCheckIn, defaultCheckOut, defaultGuestName, defaultGuestPhone, defaultGuestSegment]);
+  }, [open, defaultCheckIn, defaultCheckOut, defaultGuestName, defaultGuestPhone, defaultGuestSegment, defaultRoomTypeId, defaultRoomId, defaultRatePlanId]);
 
   // ── Load rate plans (server-authoritative) ──────────────────────────────
   useEffect(() => {
@@ -392,7 +398,7 @@ export const AddRoomToBookingModal: React.FC<AddRoomToBookingModalProps> = ({
             userMessage = 'Rate plan tidak cocok dengan tipe kamar yang dipilih.';
             break;
           case 'ROOM_NOT_SELLABLE':
-            userMessage = 'Kamar yang dipilih tidak dapat dijual (bukan status VACANT_CLEAN).';
+            userMessage = 'Kamar yang dipilih sedang tidak dapat dijual (Out of Order / Out of Service).';
             break;
           case 'BOOKING_EFFECTIVELY_TERMINAL':
             userMessage = 'Booking sudah berakhir (semua kamar sudah check-out atau dibatalkan).';
@@ -456,6 +462,14 @@ export const AddRoomToBookingModal: React.FC<AddRoomToBookingModalProps> = ({
     (t) => Number(t.id) === Number(selectedRoomTypeId)
   );
   const selectedRooms = selectedRoomType?.rooms || [];
+  const allAvailableRoomsWithTypes = (availableRoomTypes || []).flatMap((rt) =>
+    (rt.rooms || []).map((room) => ({
+      ...room,
+      roomTypeId: Number(rt.id),
+      roomTypeName: rt.name,
+      roomTypeCode: rt.code,
+    }))
+  );
   const selectedRatePlan = ratePlans.find((rp) => Number(rp.id) === Number(selectedRatePlanId));
 
   if (!open) return null;
@@ -635,28 +649,44 @@ export const AddRoomToBookingModal: React.FC<AddRoomToBookingModalProps> = ({
               )}
             </div>
 
-            {selectedRoomTypeId && (
-              <div>
-                <label className="block font-semibold text-stone-700 mb-1">
-                  Kamar Fisik <span className="text-rose-500">*</span>
-                </label>
-                <select
-                  value={selectedRoomId ?? ''}
-                  onChange={(e) => setSelectedRoomId(e.target.value ? Number(e.target.value) : null)}
-                  className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs focus:border-emerald-600 focus:outline-hidden"
-                >
-                  <option value="">— Pilih kamar fisik —</option>
-                  {selectedRooms.map((room) => (
-                    <option key={room.id} value={room.id}>
-                      {room.room_number || `Kamar ${room.id}`}
-                    </option>
-                  ))}
-                </select>
-                {selectedRooms.length === 0 && !availabilityLoading && (
-                  <p className="text-rose-600 mt-0.5">Tidak ada kamar fisik tersedia untuk periode ini.</p>
-                )}
-              </div>
-            )}
+            <div>
+              <label className="block font-semibold text-stone-700 mb-1">
+                Kamar Fisik <span className="text-rose-500">*</span>
+              </label>
+              <select
+                value={selectedRoomId ?? ''}
+                onChange={(e) => {
+                  const nextRoomId = e.target.value ? Number(e.target.value) : null;
+                  setSelectedRoomId(nextRoomId);
+                  if (nextRoomId && !selectedRoomTypeId) {
+                    const matched = allAvailableRoomsWithTypes.find((r) => Number(r.id) === nextRoomId);
+                    if (matched) {
+                      setSelectedRoomTypeId(matched.roomTypeId);
+                    }
+                  }
+                }}
+                disabled={availabilityLoading || allAvailableRoomsWithTypes.length === 0}
+                className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs focus:border-emerald-600 focus:outline-hidden disabled:bg-stone-100 disabled:cursor-not-allowed"
+              >
+                <option value="">
+                  {selectedRoomTypeId
+                    ? '— Pilih kamar fisik —'
+                    : '— Pilih kamar fisik langsung (otomatis pilih tipe kamar) —'}
+                </option>
+                {(selectedRoomTypeId ? selectedRooms : allAvailableRoomsWithTypes).map((room: any) => (
+                  <option key={room.id} value={room.id}>
+                    {room.room_number ? `Kamar ${room.room_number}` : `Kamar ${room.id}`}
+                    {!selectedRoomTypeId && room.roomTypeName ? ` — ${room.roomTypeName}` : ''}
+                  </option>
+                ))}
+              </select>
+              {selectedRoomTypeId && selectedRooms.length === 0 && !availabilityLoading && (
+                <p className="text-rose-600 mt-0.5">Tidak ada kamar fisik tersedia untuk tipe dan periode ini.</p>
+              )}
+              {!selectedRoomTypeId && allAvailableRoomsWithTypes.length === 0 && !availabilityLoading && availableRoomTypes !== null && (
+                <p className="text-rose-600 mt-0.5">Tidak ada kamar fisik tersedia untuk periode ini.</p>
+              )}
+            </div>
           </div>
 
           {/* Section 3: Rate Plan */}

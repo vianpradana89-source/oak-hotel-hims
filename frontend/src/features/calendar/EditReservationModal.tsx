@@ -8,6 +8,12 @@ import OtaSourceManagerModal from '../ota/OtaSourceManagerModal';
 import { StayChargePickerCombobox } from '../stayCharges/StayChargePickerCombobox';
 import type { StayChargeRule } from '../stayCharges/stayChargesTypes';
 import type { Guest } from '../guests/guestTypes';
+import {
+  BreakfastPackageSelector,
+  type BreakfastSelectionItem,
+  type BreakfastPackageMeta,
+  isBreakfastRatePlan,
+} from '../booking/BreakfastPackageSelector';
 
 interface EditReservationModalProps {
   isOpen: boolean;
@@ -102,6 +108,8 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
   const [roomTypeId, setRoomTypeId] = useState<number | null>(null);
   const [roomId, setRoomId] = useState<number | null>(null);
   const [ratePlanId, setRatePlanId] = useState<number | null>(null);
+  const [breakfastItems, setBreakfastItems] = useState<BreakfastSelectionItem[]>([]);
+  const [breakfastPackageMeta, setBreakfastPackageMeta] = useState<BreakfastPackageMeta | null>(null);
 
   // Additional Rooms added via "+ Tambah Kamar"
   const [additionalRooms, setAdditionalRooms] = useState<AdditionalRoomDraft[]>([]);
@@ -142,6 +150,7 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
   // Lower Price Confirmation Modal State
   const [showDecreaseModal, setShowDecreaseModal] = useState<boolean>(false);
   const [ratePlanTouched, setRatePlanTouched] = useState<boolean>(false);
+  const [applyRatePlanToGroup, setApplyRatePlanToGroup] = useState<boolean>(false);
   const previewRequestRef = useRef(0);
   const availabilityRequestRef = useRef(0);
   const saveRequestKeyRef = useRef<string | null>(null);
@@ -282,6 +291,16 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
     setRoomTypeId(Number(reservation.room_type_id || reservation.booked_room_type_id_snapshot) || null);
     setRoomId(Number(reservation.room_id) || null);
     setRatePlanId(Number(reservation.rate_plan_id) || null);
+    setBreakfastItems(
+      Array.isArray(reservation.breakfast_items_json)
+        ? reservation.breakfast_items_json
+        : []
+    );
+    setBreakfastPackageMeta(
+      reservation.breakfast_package_meta && typeof reservation.breakfast_package_meta === 'object'
+        ? reservation.breakfast_package_meta
+        : null
+    );
     setAdditionalRooms([]);
 
     const nightsCount = st === 'DAY_USE'
@@ -310,6 +329,7 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
     setRemovedFolioEntryIds([]);
     setPendingStayCharges([]);
     setRatePlanTouched(false);
+    setApplyRatePlanToGroup(false);
     setGuestNameTouched(false);
     setError(null);
     setPreviewData(null);
@@ -374,8 +394,9 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
               const entryTypeUpper = String(ent.entry_type || ent.source_type || '').toUpperCase();
               const sourceTypeUpper = String(ent.source_type || '').toUpperCase();
               const isRoomCharge = entryTypeUpper === 'ROOM_CHARGE' || sourceTypeUpper === 'ROOM_CHARGE';
+              const isExtraBf = entryTypeUpper === 'EXTRA_BREAKFAST' || sourceTypeUpper === 'EXTRA_BREAKFAST';
               const isSystemEntry = ['PAYMENT_VOID', 'PAYMENT_REVERSAL', 'REFUND_DEBIT', 'DEPOSIT_UNAPPLY'].includes(entryTypeUpper);
-              return isDebit && !isRoomCharge && !isSystemEntry && !ent.is_voided;
+              return isDebit && !isRoomCharge && !isExtraBf && !isSystemEntry && !ent.is_voided;
             })
             .map((ent: any) => ({
               id: Number(ent.id),
@@ -607,8 +628,10 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
 
   const additionalRoomChargesTotal = additionalRoomsCalcs.reduce((s, c) => s + c.roomCharge, 0);
   const additionalStayChargesTotal = additionalRoomsCalcs.reduce((s, c) => s + c.stayChargesTotal, 0);
+  const extraBreakfastTotal = Math.max(0, Math.round(Number(breakfastPackageMeta?.extra_charge_total || 0)));
 
-  const totalStayCharges = existingStayChargesTotal + pendingStayChargesTotal + additionalStayChargesTotal;
+  const totalStayCharges =
+    existingStayChargesTotal + pendingStayChargesTotal + additionalStayChargesTotal + extraBreakfastTotal;
   const grossTotal = effectiveRoomCharge + additionalRoomChargesTotal + totalStayCharges;
   const computedDiscountAmount = discountType === 'PERCENT'
     ? Math.min(grossTotal, Math.max(0, Math.round((grossTotal * Number(discountValue || 0)) / 100)))
@@ -771,6 +794,9 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
     discount_value: computedDiscountAmount > 0 ? Number(discountValue || 0) : 0,
     discount_amount: computedDiscountAmount,
     discount_reason: computedDiscountAmount > 0 ? (discountReason.trim() || 'Diskon Reservasi') : '',
+    breakfast_items: breakfastItems,
+    breakfast_package_meta: breakfastPackageMeta,
+    apply_rate_plan_to_group: applyRatePlanToGroup,
     property_id: propertyId
   });
 
@@ -1642,6 +1668,76 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                           </option>
                         ))}
                       </select>
+                      {(() => {
+                        const otherActiveSiblingsCount = Array.isArray(reservation?.sibling_reservations)
+                          ? reservation.sibling_reservations.filter((sib: any) => {
+                              const st = String(sib.status || '').toUpperCase();
+                              return (
+                                Number(sib.id) !== Number(reservation?.id) &&
+                                (st === 'BOOKED' || st === 'CHECKED_IN')
+                              );
+                            }).length
+                          : 0;
+                        if (otherActiveSiblingsCount <= 0) return null;
+                        const isBf = isBreakfastRatePlan(selectedRatePlan);
+                        return (
+                          <label className="mt-2.5 flex items-start gap-2.5 p-3 rounded-xl bg-emerald-50/80 border border-emerald-200 cursor-pointer hover:bg-emerald-50 transition">
+                            <input
+                              type="checkbox"
+                              checked={applyRatePlanToGroup}
+                              onChange={(e) => {
+                                setApplyRatePlanToGroup(e.target.checked);
+                                if (e.target.checked) setRatePlanTouched(true);
+                              }}
+                              className="mt-0.5 rounded border-emerald-300 text-emerald-700 focus:ring-emerald-600"
+                            />
+                            <span className="text-[11px] leading-snug text-emerald-950">
+                              <strong className="font-bold block">
+                                Terapkan jenis Rate Plan ini ke seluruh kamar aktif dalam grup ({otherActiveSiblingsCount + 1} kamar)
+                              </strong>
+                              <span className="text-emerald-800/80">
+                                Seluruh kamar aktif di grup ini akan otomatis disesuaikan menjadi paket{' '}
+                                <b>{isBf ? 'With Breakfast (Termasuk Sarapan)' : 'Room Only (Tanpa Sarapan)'}</b>{' '}
+                                beserta penyesuaian harga sesuai tipe kamar masing-masing.
+                              </span>
+                            </span>
+                          </label>
+                        );
+                      })()}
+                    </div>
+                  )}
+                  {stayType !== 'DAY_USE' && (
+                    <div className="sm:col-span-2">
+                      <BreakfastPackageSelector
+                        propertyId={propertyId}
+                        value={breakfastItems}
+                        meta={breakfastPackageMeta}
+                        isIncludedBreakfastPlan={!isOta && isBreakfastRatePlan(selectedRatePlan)}
+                        includedPaxCount={
+                          !isOta && isBreakfastRatePlan(selectedRatePlan)
+                            ? /TRIPLE/i.test(
+                                String(selectedRatePlan?.name || '') +
+                                  ' ' +
+                                  String(selectedAvailableType?.name || reservation?.room_type_name || '')
+                              )
+                              ? 3
+                              : 2
+                            : 0
+                        }
+                        onChange={(items, nextMeta) => {
+                          setBreakfastItems(items);
+                          if (nextMeta !== undefined) setBreakfastPackageMeta(nextMeta);
+                        }}
+                        nights={stayNights}
+                        printContext={{
+                          roomNumber: availableRooms.find((r: any) => Number(r.id) === Number(roomId))?.room_number || reservation?.room_number,
+                          roomTypeName: selectedAvailableType?.name || reservation?.room_type_name,
+                          guestName: guestName || reservation?.guest_name,
+                          bid: reservation?.bid || reservation?.booking_number,
+                          checkIn,
+                          checkOut,
+                        }}
+                      />
                     </div>
                   )}
                 </div>

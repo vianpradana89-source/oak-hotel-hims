@@ -72,6 +72,7 @@ function getCartLineKey(item: { id: number; variant_name?: string | null }): str
 export interface PosOrderItem {
   id: number;
   order_number: string;
+  transaction_no?: string | null;
   reservation_id?: number | null;
   table_number?: string;
   guest_name?: string;
@@ -422,13 +423,68 @@ export default function PosWorkspace({
   const [deletedOrderIds, setDeletedOrderIds] = useState<number[]>([]);
   const [deletingOrderId, setDeletingOrderId] = useState<number | null>(null);
   const [expandedNoteKeys, setExpandedNoteKeys] = useState<Record<string, boolean>>({});
+  const [directFetchedOrders, setDirectFetchedOrders] = useState<PosOrderItem[] | null>(null);
+  const [refreshingOrdersList, setRefreshingOrdersList] = useState<boolean>(false);
+  const [ordersFetchError, setOrdersFetchError] = useState<string | null>(null);
+
+  // Reset directFetchedOrders when propertyId changes
+  useEffect(() => {
+    setDirectFetchedOrders(null);
+    setOrdersFetchError(null);
+  }, [propertyId]);
+
+  const handleRefreshOrdersTab = useCallback(async () => {
+    if (propertyId === null || propertyId === undefined) return;
+    setRefreshingOrdersList(true);
+    setOrdersFetchError(null);
+    try {
+      const fetcher = authFetch ?? authenticatedFetch;
+      const res = await fetcher(`/api/pos/orders?property_id=${propertyId}`);
+      if (!res.ok) {
+        throw new Error(`Gagal memuat riwayat pesanan (HTTP ${res.status})`);
+      }
+      const json = await res.json().catch(() => null);
+      if (json?.status === 'OK' && Array.isArray(json.data)) {
+        setDirectFetchedOrders(json.data);
+      }
+      onRefresh?.();
+    } catch (err: any) {
+      setOrdersFetchError(err?.message || 'Gagal memuat riwayat pesanan POS');
+    } finally {
+      setRefreshingOrdersList(false);
+    }
+  }, [propertyId, authFetch, onRefresh]);
+
+  // Saat pengguna membuka tab Riwayat Order ('orders') dan authFetch tersedia (mode aplikasi nyata),
+  // otomatis segarkan daftar order dari server agar order terbaru tidak pernah terlewat.
+  useEffect(() => {
+    if (activeTab === 'orders' && propertyId !== null && authFetch) {
+      void handleRefreshOrdersTab();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, propertyId]);
+
+  const mergedPosOrders = useMemo(() => {
+    if (!directFetchedOrders || directFetchedOrders.length === 0) {
+      return posOrders;
+    }
+    const byId = new Map<number, PosOrderItem>();
+    for (const o of posOrders) {
+      byId.set(Number(o.id), o);
+    }
+    for (const o of directFetchedOrders) {
+      byId.set(Number(o.id), o);
+    }
+    return Array.from(byId.values()).sort((a, b) => Number(b.id) - Number(a.id));
+  }, [posOrders, directFetchedOrders]);
+
   const visiblePosOrders = useMemo(() => {
-    return posOrders.filter(
+    return mergedPosOrders.filter(
       (order) =>
         String(order.status || '').toUpperCase() !== 'VOIDED' &&
         !deletedOrderIds.includes(Number(order.id))
     );
-  }, [posOrders, deletedOrderIds]);
+  }, [mergedPosOrders, deletedOrderIds]);
 
   const dateFilteredPosOrders = useMemo(() => {
     if (orderDatePreset === 'ALL') return visiblePosOrders;
@@ -491,12 +547,14 @@ export default function PosWorkspace({
     return dateFilteredPosOrders.filter((order) => {
       const shortRef = formatPosOrderDisplayRef(order.id).toLowerCase();
       const orderNum = (order.order_number || '').toLowerCase();
+      const txNo = (order.transaction_no || '').toLowerCase();
       const guest = (order.guest_name || '').toLowerCase();
       const tbl = (order.table_number || '').toLowerCase();
       const idStr = String(order.id);
       return (
         shortRef.includes(q) ||
         orderNum.includes(q) ||
+        txNo.includes(q) ||
         guest.includes(q) ||
         tbl.includes(q) ||
         idStr.includes(q)
@@ -513,7 +571,7 @@ export default function PosWorkspace({
     () =>
       searchAndDateFilteredOrders.filter((o) => {
         const s = String(o.status || 'PAID').toUpperCase();
-        return s === 'PAID' || s === 'BILLED_TO_ROOM';
+        return ['PAID', 'BILLED_TO_ROOM', 'COMPLETED', 'CLOSED', 'SETTLED', 'POSTED'].includes(s);
       }).length,
     [searchAndDateFilteredOrders]
   );
@@ -525,7 +583,7 @@ export default function PosWorkspace({
     if (orderStatusTab === 'SELESAI') {
       return searchAndDateFilteredOrders.filter((o) => {
         const s = String(o.status || 'PAID').toUpperCase();
-        return s === 'PAID' || s === 'BILLED_TO_ROOM';
+        return ['PAID', 'BILLED_TO_ROOM', 'COMPLETED', 'CLOSED', 'SETTLED', 'POSTED'].includes(s);
       });
     }
     return searchAndDateFilteredOrders;
@@ -663,6 +721,7 @@ export default function PosWorkspace({
     // POS-EDIT-1B.4: reservation_id dari GET detail — dipakai untuk refresh
     // panel reservasi yang benar setelah edit sukses (ON clause WHERE IN).
     reservationId: number | null;
+    roomNumber?: string | null;
     // ── POS-EDIT-1B.2.2: snapshot pricing order existing (untuk preview
     // cart edit) — TIDAK boleh diganti master settings properti saat ini;
     // backend pun memakai snapshot ini saat recompute di PUT.
@@ -714,6 +773,8 @@ export default function PosWorkspace({
     discountReason: string;
     orderDiscountType: 'NOMINAL' | 'PERCENT' | '';
     orderDiscountInput: string;
+    svcEnabled?: boolean;
+    taxEnabled?: boolean;
   }
   const [editMeta, setEditMeta] = useState<EditMetaDraft | null>(null);
 
@@ -989,8 +1050,7 @@ export default function PosWorkspace({
     if (editMode !== 'edit' || editModeRef.current !== 'edit') return false;
     const cur = editingOrderRef.current ?? editingOrder;
     if (!cur) return false;
-    if (cur.status !== 'OPEN') return false;
-    if (appliedPaidOrderIdRef.current === cur.orderId || localPaidOrderId === cur.orderId) return false;
+    if (cur.status === 'VOIDED') return false;
     if (editSubmittingRef.current || editSaving) return false;
     if (editAmbiguousRef.current || editAmbiguous) return false;
     if (editConflictRef.current !== null || editConflict !== null) return false;
@@ -1071,7 +1131,7 @@ export default function PosWorkspace({
       markEditDraftChanged();
       let applied = false;
       setEditCart((prev) => {
-        if (!prev || prev.length <= 1 || index < 0 || index >= prev.length) {
+        if (!prev || index < 0 || index >= prev.length) {
           return prev;
         }
         applied = true;
@@ -1179,16 +1239,31 @@ export default function PosWorkspace({
       const orderDiscountType = editMeta
         ? (editMeta.orderDiscountType === '' || orderDiscountInput.trim() === '' ? '' : editMeta.orderDiscountType) as PosDiscountType
         : ((editingOrder.orderDiscountType ?? '') as PosDiscountType);
+      const effSvcEnabled =
+        editMeta?.svcEnabled !== undefined ? editMeta.svcEnabled : editingOrder.svcSnapshotEnabled;
+      const effTaxEnabled =
+        editMeta?.taxEnabled !== undefined ? editMeta.taxEnabled : editingOrder.taxSnapshotEnabled;
+      const effSvcPercent =
+        editingOrder.svcSnapshotPercent > 0
+          ? editingOrder.svcSnapshotPercent
+          : (pricingSettings.status === 'ready' && pricingSettings.data.service_charge_percent > 0
+              ? pricingSettings.data.service_charge_percent
+              : 10);
+      const effTaxPercent =
+        editingOrder.taxSnapshotPercent > 0
+          ? editingOrder.taxSnapshotPercent
+          : (pricingSettings.status === 'ready' && pricingSettings.data.tax_percent > 0
+              ? pricingSettings.data.tax_percent
+              : 10);
       return previewPosDraft(
         lines,
         orderDiscountType,
         orderDiscountInput,
         {
-          // Snapshot order existing — BUKAN master settings properti saat ini.
-          serviceChargeEnabled: editingOrder.svcSnapshotEnabled,
-          serviceChargePercent: editingOrder.svcSnapshotPercent,
-          taxEnabled: editingOrder.taxSnapshotEnabled,
-          taxPercent: editingOrder.taxSnapshotPercent,
+          serviceChargeEnabled: effSvcEnabled,
+          serviceChargePercent: effSvcPercent,
+          taxEnabled: effTaxEnabled,
+          taxPercent: effTaxPercent,
         }
       );
     } catch {
@@ -1196,7 +1271,7 @@ export default function PosWorkspace({
       // expected_total; backend tetap menghitung final.
       return null;
     }
-  }, [editCart, editingOrder, editMeta]);
+  }, [editCart, editingOrder, editMeta, pricingSettings]);
 
   // ── Bangun items[] payload edit dari cart edit ─────────────────────────────
   // Dipanggil oleh saveEditedOrder saat siklus BARU (bukan retry).
@@ -1289,6 +1364,14 @@ export default function PosWorkspace({
                   return Number.isSafeInteger(n) && n >= 0 ? n : null;
                 })()
               : editingOrder.orderDiscountValue,
+            service_charge_enabled:
+              editMeta?.svcEnabled !== undefined && editMeta.svcEnabled !== editingOrder.svcSnapshotEnabled
+                ? editMeta.svcEnabled
+                : undefined,
+            tax_enabled:
+              editMeta?.taxEnabled !== undefined && editMeta.taxEnabled !== editingOrder.taxSnapshotEnabled
+                ? editMeta.taxEnabled
+                : undefined,
           },
           canDiscountPos
         );
@@ -1437,16 +1520,10 @@ export default function PosWorkspace({
       }
       const epoch = ++editDetailEpochRef.current;
       const draftRevisionAtStart = editDraftRevisionRef.current;
-      // epoch berubah → respons ini sudah basi (dibatalkan oleh closeEditorView,
-      // GET yang lebih baru, atau perubahan properti).
       const isStale = (): boolean => epoch !== editDetailEpochRef.current;
       setEditLoading(true);
       setEditError(null);
       setEditConflict(null);
-      // P3b: pelaporan kegagalan GET. Kegagalan GET BUKAN kegagalan PUT —
-      // pada jalur sync pasca-PUT: warning (bukan editError) + banner sukses
-      // PUT dipertahankan. Bila PUT mengirim item baru, identitas item
-      // tersimpan belum pasti → blokir simpan lanjutan (mekanisme unresolved).
       const reportSyncFailure = (msg: string): void => {
         if (preserveSuccess) {
           setEditSyncWarning(msg);
@@ -1455,8 +1532,6 @@ export default function PosWorkspace({
           setEditError(msg);
         }
       };
-      // P3c: tandai SINKRON bahwa GET berjalan — guard handler simpan lanjutan
-      // membaca ref ini (tidak menunggu render tombol disabled).
       editDetailInFlightRef.current = true;
       try {
         const res = await authFetch(
@@ -1554,7 +1629,10 @@ export default function PosWorkspace({
 
         const isPaidOrder = (appliedPaidOrderIdRef.current === orderId || localPaidOrderId === orderId);
         const effectiveStatus = isPaidOrder ? 'PAID' : status;
-        const effectiveEditMode = effectiveStatus === 'OPEN' ? 'edit' : 'readonly';
+        const effectiveEditMode = effectiveStatus === 'VOIDED' ? 'readonly' : 'edit';
+        const resolvedRoomNumber = typeof order.room_number === 'string' && order.room_number.trim() ? order.room_number.trim() : (order.reservation_id != null && roomNumberInitial ? roomNumberInitial : null);
+        const rawTbl = typeof order.table_number === 'string' ? order.table_number.trim() : '';
+        const effectiveOrderTableNumber = resolvedRoomNumber && (!rawTbl || /^(walk[\s_-]*in|takeaway)$/i.test(rawTbl)) ? resolvedRoomNumber : (typeof order.table_number === 'string' ? order.table_number : null);
 
         // P3 race guard: draft berubah selama GET sinkronisasi pasca-PUT
         if (preserveSuccess && editDraftRevisionRef.current !== draftRevisionAtStart) {
@@ -1583,7 +1661,7 @@ export default function PosWorkspace({
               return changed ? next : prev;
             });
           }
-          if (effectiveStatus !== 'OPEN') setEditMode('readonly');
+          if (effectiveStatus === 'VOIDED') setEditMode('readonly');
           setEditLoading(false);
           // Pemetaan tidak pasti -> blokir simpan lanjutan
           editServerSnapshotRef.current = null;
@@ -1609,7 +1687,7 @@ export default function PosWorkspace({
           status: effectiveStatus,
           orderNumber: String(order.order_number ?? ''),
           items,
-          tableNumber: typeof order.table_number === 'string' ? order.table_number : null,
+          tableNumber: effectiveOrderTableNumber,
           guestName: typeof order.guest_name === 'string' ? order.guest_name : null,
           guestPhone: typeof order.guest_phone === 'string' ? order.guest_phone : null,
           orderNotes: typeof order.notes === 'string' ? order.notes : null,
@@ -1619,6 +1697,7 @@ export default function PosWorkspace({
           // POS-EDIT-1B.4: reservation_id dari GET detail (null = order umum /
           // tidak terikat reservasi) — dipakai onOrderEdited untuk scoping refresh.
           reservationId: order.reservation_id == null ? null : Number(order.reservation_id),
+          roomNumber: resolvedRoomNumber,
           svcSnapshotEnabled: order.service_charge_enabled_snapshot === true,
           svcSnapshotPercent: Number(order.service_charge_percent_snapshot) || 0,
           taxSnapshotEnabled: order.tax_enabled_snapshot === true,
@@ -1629,7 +1708,7 @@ export default function PosWorkspace({
         seedEditCartFromDetail(items);
         // POS-EDIT-1B.3: seed meta draft dari nilai existing (untuk form input).
         setEditMeta({
-          tableNumber: typeof order.table_number === 'string' ? order.table_number : '',
+          tableNumber: effectiveOrderTableNumber ?? '',
           guestName: typeof order.guest_name === 'string' ? order.guest_name : '',
           guestPhone: typeof order.guest_phone === 'string' ? order.guest_phone : '',
           orderNotes: typeof order.notes === 'string' ? order.notes : '',
@@ -1638,6 +1717,8 @@ export default function PosWorkspace({
             ? order.discount_type
             : '',
           orderDiscountInput: order.discount_value == null ? '' : String(order.discount_value),
+          svcEnabled: order.service_charge_enabled_snapshot === true,
+          taxEnabled: order.tax_enabled_snapshot === true,
         });
         setEditMode(effectiveEditMode);
         editModeRef.current = effectiveEditMode;
@@ -1647,7 +1728,7 @@ export default function PosWorkspace({
           status: effectiveStatus,
           orderNumber: String(order.order_number ?? ''),
           items,
-          tableNumber: typeof order.table_number === 'string' ? order.table_number : null,
+          tableNumber: effectiveOrderTableNumber,
           guestName: typeof order.guest_name === 'string' ? order.guest_name : null,
           guestPhone: typeof order.guest_phone === 'string' ? order.guest_phone : null,
           orderNotes: typeof order.notes === 'string' ? order.notes : null,
@@ -1655,6 +1736,7 @@ export default function PosWorkspace({
           orderDiscountType: (order.discount_type === 'NOMINAL' || order.discount_type === 'PERCENT') ? order.discount_type : null,
           orderDiscountValue: order.discount_value == null ? null : Number(order.discount_value),
           reservationId: order.reservation_id == null ? null : Number(order.reservation_id),
+          roomNumber: resolvedRoomNumber,
           svcSnapshotEnabled: order.service_charge_enabled_snapshot === true,
           svcSnapshotPercent: Number(order.service_charge_percent_snapshot) || 0,
           taxSnapshotEnabled: order.tax_enabled_snapshot === true,
@@ -1923,6 +2005,14 @@ export default function PosWorkspace({
                     return Number.isSafeInteger(n) && n >= 0 ? n : null;
                   })()
                 : editingOrder.orderDiscountValue,
+              service_charge_enabled:
+                editMeta?.svcEnabled !== undefined && editMeta.svcEnabled !== editingOrder.svcSnapshotEnabled
+                  ? editMeta.svcEnabled
+                  : undefined,
+              tax_enabled:
+                editMeta?.taxEnabled !== undefined && editMeta.taxEnabled !== editingOrder.taxSnapshotEnabled
+                  ? editMeta.taxEnabled
+                  : undefined,
             },
             canDiscountPos
           );
@@ -3265,46 +3355,186 @@ export default function PosWorkspace({
   }, [handleSaveOrder]);
 
   /**
-   * "Bayar" — kombinasi: simpan order, lalu (hanya bila sukses
-   * dan order masih OPEN) segera buka modal pembayaran CASH dari dalam
-   * PosWorkspace.
+   * "Bayar" — Buka modal pembayaran CASH/QRIS/DEBIT/COMPLIM dari dalam PosWorkspace
+   * SECARA LANGSUNG SEBAGAI DRAFT tanpa menyimpan order ke database terlebih dahulu.
    *
    * Alur:
-   *  1. `handleSaveOrder()` → POST /api/pos/orders dengan idempotency key.
-   *     Mengembalikan `PosSaveOrderResult` — hasil sukses membawa
-   *     order tervalidasi + context pembayaran; hasil gagal tidak
-   *     membawa context.
-   *  2. Sukses + order.status === 'OPEN' → `onOpenCashPayment(payContext)`
-   *     → App membuka PosPayCashModal.
-   *  3. Sukses + order.status === 'PAID' (replay order sudah dibayar)
-   *     → tampilkan indikator "sudah dibayar", TIDAK buka modal.
-   *  4. Status terminal lainnya (VOIDED, CANCELLED, dsb.) → TIDAK buka modal.
-   *  5. Gagal (4xx, 5xx, network) → modal pembayaran TIDAK dibuka.
-   *     Draft tetap ada untuk retry.
+   *  1. Validasi cart & pricing. Jangan simpan ke database dan jangan hapus cart.
+   *  2. Buat draft context lengkap dengan draftPayload & callback onDraftPaidSuccess.
+   *  3. Buka modal pembayaran (PosPayCashModal) dengan isDraft: true.
+   *  4. Bila user membatalkan (klik "Batal" atau close di modal), tidak ada order
+   *     yang tersimpan di DB dan keranjang (cart) tetap utuh di PosWorkspace.
+   *  5. Order baru disimpan ke DB dan diselesaikan (status: PAID) saat kasir menekan
+   *     "Konfirmasi Pembayaran" di dalam PosPayCashModal.
+   *  6. Setelah pembayaran terverifikasi sukses, callback onDraftPaidSuccess dipanggil:
+   *     cart dibersihkan, status lokal menjadi PAID, dan receipt ditampilkan.
    */
-  const handleSaveAndPay = useCallback(async () => {
-    const result = await handleSaveOrder();
-    if (!result.ok) return;
+  const handleSaveAndPay = useCallback(() => {
+    if (!canEditPos || !canSaveDraft || cart.length === 0 || saving || busy || billingToRoom) {
+      return;
+    }
+    if (pricingSettingsBlocked && !idempotencySnapshotRef.current?.unresolved) {
+      setSaveResult({
+        ok: false,
+        message:
+          'Pengaturan pricing properti belum siap — submit diblokir. ' +
+          'Muat ulang pengaturan pricing lalu simpan ulang.',
+      });
+      return;
+    }
 
-    if (result.order.status === 'OPEN') {
-      if (onOpenCashPayment) {
-        onOpenCashPayment(result.payContext);
+    if (!propertyId || propertyId <= 0) {
+      setSaveResult({ ok: false, message: 'Properti tidak valid.' });
+      return;
+    }
+
+    const estimatedTotal = draftPreview.value?.total;
+    if (estimatedTotal === undefined || estimatedTotal <= 0) {
+      setSaveResult({ ok: false, message: 'Total pesanan harus lebih besar dari 0.' });
+      return;
+    }
+
+    const effectiveResId = reservationId ?? pickedGuest?.reservation_id ?? null;
+    const effRoomNo =
+      effectiveResId != null
+        ? (reservationId != null ? roomNumberInitial : pickedGuest?.room_number) ?? null
+        : null;
+    const effGuestName =
+      (effectiveResId != null
+        ? (reservationId != null ? guestNameInitial : pickedGuest?.guest_name) ?? null
+        : null) || (pickedGuest ? pickedGuest.guest_name || '' : guestName) || 'Guest';
+
+    const psSvcOn = pricingSettings.status === 'ready' ? pricingSettings.data.service_charge_enabled : false;
+    const psTaxOn = pricingSettings.status === 'ready' ? pricingSettings.data.tax_enabled : false;
+    const effectiveSvcToggle = svcToggleOn && psSvcOn;
+    const effectiveTaxToggle = taxToggleOn && psTaxOn;
+
+    let payload: any;
+    try {
+      payload = buildPosOrderDraft(cart, {
+        propertyId,
+        reservationId: effectiveResId,
+        tableNumber,
+        guestName: pickedGuest ? pickedGuest.guest_name || '' : guestName,
+        guestPhone,
+        notes: orderNotes,
+        discountType: orderDiscountType,
+        discountInput: orderDiscountInput,
+        discountReason,
+        serviceChargeEnabled: effectiveSvcToggle,
+        taxEnabled: effectiveTaxToggle,
+        expectedTotal: pricingSettings.status === 'ready' && estimatedTotal !== undefined
+          ? estimatedTotal
+          : undefined,
+        locationId: stockLocationId ? Number(stockLocationId) : null,
+      }, canDiscountPos);
+    } catch (err) {
+      setSaveResult({ ok: false, message: err instanceof Error ? err.message : 'Periksa data pesanan.' });
+      return;
+    }
+
+    const onDraftPaidSuccess = (createdOrder: any) => {
+      cartRef.current = [];
+      setCart([]);
+      setGuestPhone('');
+      setOrderNotes('');
+      setOrderDiscountType('PERCENT');
+      setOrderDiscountInput('');
+      setDiscountReason('');
+      const redeemedPts = posPointsToRedeem;
+      const redeemedGuestId = activeCrmGuest?.id ?? null;
+      setPosPointsToRedeem(0);
+      setPosRedeemPointsInput('');
+
+      if (redeemedPts > 0 && redeemedGuestId && propertyId !== null) {
+        const fetcher = authFetch ?? authenticatedFetch;
+        Promise.resolve(
+          fetcher('/api/guests/loyalty-ledger', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              property_id: propertyId,
+              guest_id: redeemedGuestId,
+              entry_type: 'REDEEM',
+              points: redeemedPts,
+              description: `Redeem Poin di POS Resto (${createdOrder.order_number})`,
+              reference_no: createdOrder.order_number,
+            }),
+          })
+        )
+          .then(() => fetchPosCrmData())
+          .catch(() => {});
       }
-    } else if (result.order.status === 'PAID') {
-      // Replay: order sudah dibayar sebelumnya. Tampilkan status,
-      // jangan buka modal pembayaran.
+
+      ambiguousRef.current = false;
+      idempotencySnapshotRef.current = null;
+      reportUnresolvedToParent();
+      reportDirtyToParent();
+
       setSaveResult({
         ok: true,
-        message: `Order ${result.order.order_number} sudah dibayar (PAID).`,
-        order: result.order,
+        message: `Order ${createdOrder.order_number || formatPosOrderDisplayRef(createdOrder.id)} LUNAS (pembayaran terverifikasi).`,
+        order: { ...createdOrder, status: 'PAID' },
       });
-      setLocalPaidOrderId(result.order.id);
-      appliedPaidOrderIdRef.current = result.order.id;
+      setLocalPaidOrderId(createdOrder.id);
+      appliedPaidOrderIdRef.current = createdOrder.id;
+
+      try {
+        onOrderCreated?.(createdOrder);
+        onRefresh?.();
+      } catch (cbErr) {
+        console.error('[PosWorkspace] onDraftPaidSuccess callback failed:', cbErr);
+      }
+    };
+
+    const onDraftCreated = (createdOrder: any) => {
+      cartRef.current = [];
+      setCart([]);
+      ambiguousRef.current = false;
+      idempotencySnapshotRef.current = null;
+      reportUnresolvedToParent();
+      reportDirtyToParent();
+
+      setSaveResult({
+        ok: true,
+        message: `Order ${createdOrder.order_number || formatPosOrderDisplayRef(createdOrder.id)} tersimpan (OPEN). Menunggu pembayaran.`,
+        order: createdOrder,
+      });
+
+      try {
+        onOrderCreated?.(createdOrder);
+        onRefresh?.();
+      } catch (cbErr) {
+        console.error('[PosWorkspace] onDraftCreated callback failed:', cbErr);
+      }
+    };
+
+    const draftPayContext: PosPayCashOrderContext = {
+      orderId: 0,
+      propertyId: propertyId!,
+      orderNumber: 'Draft Pesanan',
+      totalAmount: estimatedTotal,
+      guestName: effGuestName,
+      roomNumber: effRoomNo,
+      reservationId: effectiveResId,
+      isDraft: true,
+      draftPayload: payload,
+      draftKey: generateUUIDv4(),
+      onDraftPaidSuccess,
+      onDraftCreated,
+    };
+
+    if (onOpenCashPayment) {
+      onOpenCashPayment(draftPayContext);
     }
-    // Status terminal lainnya (VOIDED, CANCELLED, dsb.) → tidak ada aksi
-    // pembayaran; saveResult sudah menampilkan status order dari
-    // handleSaveOrder.
-  }, [handleSaveOrder, onOpenCashPayment]);
+  }, [
+    canEditPos, canSaveDraft, cart, saving, busy, billingToRoom, pricingSettingsBlocked,
+    draftPreview, reservationId, pickedGuest, roomNumberInitial, guestNameInitial, guestName,
+    pricingSettings, svcToggleOn, taxToggleOn, propertyId, tableNumber, guestPhone,
+    orderNotes, orderDiscountType, orderDiscountInput, discountReason, stockLocationId,
+    canDiscountPos, onOpenCashPayment, posPointsToRedeem, activeCrmGuest, authFetch,
+    fetchPosCrmData, onOrderCreated, onRefresh, reportDirtyToParent, reportUnresolvedToParent
+  ]);
 
   const handleSaveAndBillToRoom = useCallback(async () => {
     const effectiveResId = reservationId ?? pickedGuest?.reservation_id ?? null;
@@ -3493,7 +3723,7 @@ export default function PosWorkspace({
     const statusLabel = String(order.status || 'OPEN').toUpperCase();
     const confirmMsg =
       statusLabel === 'PAID' || statusLabel === 'BILLED_TO_ROOM'
-        ? `Hapus order ${displayRef} (${statusLabel})?\nData penjualan/folio terkait akan dibatalkan dan stok produk otomatis dikembalikan ke gudang.`
+        ? `Hapus order ${displayRef} (${statusLabel})?\nData penjualan/folio terkait akan dibatalkan, kuota complimentary (jika ada) otomatis dikembalikan, dan stok produk dikembalikan ke gudang.`
         : `Hapus order ${displayRef} (${statusLabel})?\nOrder ini akan dihapus dari daftar riwayat.`;
     if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
       if (!window.confirm(confirmMsg)) return;
@@ -3535,6 +3765,54 @@ export default function PosWorkspace({
       setDeletingOrderId(null);
     }
   }, [canEditPos, propertyId, deletingOrderId, saving, editSaving, authFetch, onRefresh]);
+
+  const [batchVoiding, setBatchVoiding] = useState<boolean>(false);
+
+  const handleBatchVoidOpenOrders = useCallback(async () => {
+    if (!canEditPos) {
+      alert('Anda tidak memiliki izin untuk membatalkan order POS.');
+      return;
+    }
+    if (propertyId === null) return;
+    const count = prosesOrdersCount;
+    if (count === 0) {
+      alert('Tidak ada pesanan berstatus Proses (OPEN) untuk dibatalkan.');
+      return;
+    }
+    const confirmed = typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm(
+          `Apakah Anda yakin ingin membatalkan semua ${count} pesanan berstatus Proses (OPEN)?\n\n` +
+          `Seluruh pesanan tersebut akan dibatalkan (VOIDED) dan dikeluarkan dari daftar pesanan aktif.`
+        )
+      : true;
+    if (!confirmed) return;
+
+    setBatchVoiding(true);
+    try {
+      const fetcher = authFetch ?? authenticatedFetch;
+      const res = await fetcher(`/api/pos/orders/batch-void-open?property_id=${propertyId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ property_id: propertyId }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json.status === 'SUCCESS') {
+        const voidedCount = Number(json.count ?? count);
+        const voidedIds = Array.isArray(json.voided_orders) ? json.voided_orders.map((o: any) => Number(o.id)).filter(Boolean) : [];
+        if (voidedIds.length > 0) {
+          setDeletedOrderIds((prev) => [...prev, ...voidedIds]);
+        }
+        alert(`Berhasil membatalkan ${voidedCount} pesanan berstatus Proses.`);
+        onRefresh?.();
+      } else {
+        alert(json.message || 'Gagal membatalkan pesanan terbuka.');
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Terjadi kesalahan saat membatalkan pesanan terbuka.');
+    } finally {
+      setBatchVoiding(false);
+    }
+  }, [canEditPos, propertyId, prosesOrdersCount, authFetch, onRefresh]);
 
   const activeOrderFilterSummary = useMemo(() => {
     const dateLabel =
@@ -3794,23 +4072,32 @@ export default function PosWorkspace({
             {editingOrder !== null ? (
               <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
 
-              <div className="bg-white border border-purple-200 rounded-2xl shadow-xs flex flex-col flex-1 min-h-0 overflow-hidden">
-                {/* Header panel */}
-                <div className="shrink-0 px-4 py-3 border-b border-gray-100 bg-gray-50/50 flex items-center justify-between flex-wrap gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono font-bold text-purple-900 text-sm">
-                      {editingOrder.orderNumber}
+              <div className="bg-white flex flex-col flex-1 min-h-0 overflow-hidden">
+                {/* Header Slip Pesanan (Edit Mode — seragam dengan Gambar 3) */}
+                <div className="shrink-0 pb-2.5 border-b border-gray-100 flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <h3 className="font-bold text-sm text-gray-900">Slip Pesanan</h3>
+                    <span className="font-mono font-bold text-purple-900 text-xs bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-md">
+                      {formatPosOrderDisplayRef(editingOrder.orderId) || editingOrder.orderNumber}
                     </span>
-                    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
-                      editMode === 'readonly'
-                        ? 'bg-gray-100 text-gray-600 border-gray-200'
-                        : 'bg-purple-50 text-purple-700 border-purple-200'
+                    <span className="sr-only">{editingOrder.orderNumber}</span>
+                    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      editingOrder.status === 'PAID'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : editingOrder.status === 'BILLED_TO_ROOM'
+                          ? 'bg-sky-50 text-sky-700 border-sky-200'
+                          : editMode === 'readonly'
+                            ? 'bg-gray-100 text-gray-600 border-gray-200'
+                            : 'bg-amber-50 text-amber-700 border-amber-200'
                     }`}>
-                      {editingOrder.status}
+                      {editingOrder.status === 'PAID' ? 'LUNAS' : editingOrder.status}
                     </span>
                     <span className="text-[11px] text-gray-400">v{editingOrder.version}</span>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs bg-purple-50 text-purple-700 font-semibold px-2 py-0.5 rounded-full">
+                      {(editCart ?? []).reduce((c, l) => c + l.quantity, 0)} Items
+                    </span>
                     {/* Navigasi TIDAK dikunci saat editLoading: GET detail yang
                         masih berjalan dibatalkan lewat epoch guard
                         (closeEditorView menaikkan editDetailEpochRef), bukan
@@ -3828,7 +4115,7 @@ export default function PosWorkspace({
                   </div>
                 </div>
 
-                <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-3 my-2">
 
                   {/* ── Konflik 409 (ORDER_VERSION_CONFLICT) ───────────────── */}
                   {editConflict && (
@@ -3915,22 +4202,32 @@ export default function PosWorkspace({
                     </div>
                   )}
 
-                  {/* ── Detail order (read-only saat PAID/VOIDED, editable saat OPEN) ── */}
+                  {/* ── Detail order (Slip Pesanan Editable) ── */}
                   {!editConflict && (
-                    <div className={`space-y-3 ${editSaving ? 'opacity-60 pointer-events-none' : ''}`}>
+                    <div className={`space-y-2.5 ${editSaving ? 'opacity-60 pointer-events-none' : ''}`}>
 
                       {/* Metadata editable (hanya editMode='edit') */}
                       {editMode === 'edit' && editMeta && (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                           <div>
-                            <label className="block text-[10px] uppercase font-bold text-gray-500 mb-0.5">Meja</label>
+                            <label className="block text-[10px] uppercase font-bold text-gray-500 mb-0.5">
+                              {editingOrder.reservationId != null || editingOrder.roomNumber != null || reservationId != null ? (
+                                <>Nomor Kamar <span className="sr-only">Meja</span></>
+                              ) : (
+                                'Nomor Meja'
+                              )}
+                            </label>
                             <input
                               type="text"
                               maxLength={20}
                               value={editMeta.tableNumber}
                               onChange={e => updateEditMeta({ tableNumber: e.target.value })}
-                              className="w-full border border-gray-200 rounded-lg p-1.5"
-                              placeholder="Tabel / Takeaway"
+                              className="w-full text-xs bg-gray-50 border border-gray-200 rounded-lg p-1.5"
+                              placeholder={
+                                editingOrder.reservationId != null || editingOrder.roomNumber != null || reservationId != null
+                                  ? 'Contoh: 104'
+                                  : 'Contoh: Meja 1'
+                              }
                             />
                           </div>
                           <div className="relative">
@@ -3945,8 +4242,8 @@ export default function PosWorkspace({
                                 updateEditMeta({ guestName: e.target.value });
                                 setShowEditGuestSuggest(true);
                               }}
-                              className="w-full border border-gray-200 rounded-lg p-1.5"
-                              placeholder="Nama tamu (opsional)"
+                              className="w-full text-xs bg-gray-50 border border-gray-200 rounded-lg p-1.5"
+                              placeholder="Ketik nama tamu (rekomendasi CRM)..."
                             />
                             {showEditGuestSuggest && editCrmGuestSuggestions.length > 0 && (
                               <div className="absolute left-0 right-0 z-30 mt-1 max-h-48 overflow-y-auto rounded-lg border border-emerald-200 bg-white shadow-lg divide-y divide-gray-100">
@@ -3987,82 +4284,28 @@ export default function PosWorkspace({
                               </div>
                             )}
                           </div>
-                          <div>
-                            <label className="block text-[10px] uppercase font-bold text-gray-500 mb-0.5">No. WhatsApp</label>
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs font-semibold text-gray-600 mb-0.5">Nomor WhatsApp untuk struk (opsional) — No. WhatsApp</label>
                             <input
                               type="tel"
                               maxLength={50}
                               value={editMeta.guestPhone}
                               onChange={e => updateEditMeta({ guestPhone: e.target.value })}
-                              className="w-full border border-gray-200 rounded-lg p-1.5"
-                              placeholder="Opsional"
+                              className="w-full text-xs border border-gray-200 rounded-lg p-2"
+                              placeholder="08… atau +62…"
                             />
                           </div>
-                          <div>
-                            <label className="block text-[10px] uppercase font-bold text-gray-500 mb-0.5">Catatan Order</label>
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs font-semibold text-gray-600 mb-0.5">Catatan pesanan (opsional) — Catatan Order</label>
                             <input
                               type="text"
                               maxLength={1000}
                               value={editMeta.orderNotes}
                               onChange={e => updateEditMeta({ orderNotes: e.target.value })}
-                              className="w-full border border-gray-200 rounded-lg p-1.5"
+                              className="w-full text-xs border border-gray-200 rounded-lg p-2"
+                              placeholder="Catatan pesanan (opsional)"
                             />
                           </div>
-                          {canDiscountPos && (
-                            <>
-                              <div>
-                                <label className="block text-[10px] uppercase font-bold text-gray-500 mb-0.5">Alasan Diskon</label>
-                                <input
-                                  type="text"
-                                  maxLength={100}
-                                  value={editMeta.discountReason}
-                                  onChange={e => updateEditMeta({ discountReason: e.target.value })}
-                                  className="w-full border border-gray-200 rounded-lg p-1.5"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-[10px] uppercase font-bold text-gray-500 mb-0.5">Diskon Order</label>
-                                <div className="flex items-center gap-1.5">
-                                  <div className="flex items-center flex-1 min-w-0 border border-gray-200 rounded-lg bg-white overflow-hidden">
-                                    <span className="px-2 py-1.5 text-[11px] font-semibold text-gray-500 bg-gray-50 border-r border-gray-200 select-none shrink-0">
-                                      {editMeta.orderDiscountType === 'NOMINAL' ? 'Rp' : '%'}
-                                    </span>
-                                    <input
-                                      aria-label="Nilai diskon pesanan edit"
-                                      type="number"
-                                      min={0}
-                                      max={(editMeta.orderDiscountType || 'PERCENT') === 'PERCENT' ? 100 : undefined}
-                                      value={editMeta.orderDiscountInput}
-                                      onChange={e => {
-                                        const val = e.target.value;
-                                        if (val.trim() === '') {
-                                          updateEditMeta({ orderDiscountType: '', orderDiscountInput: '' });
-                                        } else {
-                                          const effType = (editMeta.orderDiscountType || 'PERCENT') as 'NOMINAL' | 'PERCENT';
-                                          updateEditMeta({ orderDiscountType: effType, orderDiscountInput: val });
-                                        }
-                                      }}
-                                      placeholder="0"
-                                      className="w-full min-w-0 px-2 py-1.5 text-xs bg-white focus:outline-hidden"
-                                    />
-                                  </div>
-                                  <select
-                                    aria-label="Satuan diskon pesanan edit"
-                                    value={editMeta.orderDiscountType || 'PERCENT'}
-                                    onChange={e => {
-                                      const v = e.target.value;
-                                      const nextType: 'NOMINAL' | 'PERCENT' = (v === 'NOMINAL' || v === 'Rp') ? 'NOMINAL' : 'PERCENT';
-                                      updateEditMeta({ orderDiscountType: nextType });
-                                    }}
-                                    className="w-16 shrink-0 border border-gray-200 rounded-lg px-1.5 py-1.5 text-xs font-medium bg-white"
-                                  >
-                                    <option value="NOMINAL">Rp</option>
-                                    <option value="PERCENT">%</option>
-                                  </select>
-                                </div>
-                              </div>
-                            </>
-                          )}
                           {activeEditCrmGuest && (
                             <div className="sm:col-span-2 rounded-lg border border-emerald-200 bg-emerald-50/60 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                               <div>
@@ -4120,7 +4363,7 @@ export default function PosWorkspace({
                         </div>
                       )}
 
-                      {/* Metadata read-only (PAID/VOIDED atau saat conflict) */}
+                      {/* Metadata read-only (hanya saat VOIDED atau saat conflict) */}
                       {editMode === 'readonly' && (
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-gray-600 space-y-1">
                           <div><strong className="text-gray-500">Meja:</strong> {editingOrder.tableNumber ?? 'Takeaway'}</div>
@@ -4137,40 +4380,29 @@ export default function PosWorkspace({
                         </div>
                       )}
 
-                      {/* Service charge & PBJT snapshot (read-only) */}
-                      <div className="flex gap-4 text-[11px] text-gray-500 bg-gray-50 border border-gray-200 rounded-lg p-2">
-                        <span>
-                          Service Charge: <strong>{editingOrder.svcSnapshotEnabled ? `ON (${editingOrder.svcSnapshotPercent}%)` : 'OFF'}</strong>
-                        </span>
-                        <span>
-                          PBJT: <strong>{editingOrder.taxSnapshotEnabled ? `ON (${editingOrder.taxSnapshotPercent}%)` : 'OFF'}</strong>
-                        </span>
-                      </div>
-
-                      {/* ── Cart items ───────────────────────────────────────── */}
+                      {/* ── Cart items (seragam dengan Slip Pesanan Gambar 3) ── */}
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between">
                           <h3 className="text-xs font-bold text-gray-700 uppercase tracking-wide">
                             Item Pesanan ({(editCart ?? []).length})
                           </h3>
-                          {editMode === 'edit' && !editSaving && !editConflict && (
-                            <span className="text-[11px] text-gray-400">
-                              Item new memakai harga live; item existing mempertahankan snapshot.
-                            </span>
-                          )}
                         </div>
 
-                        {(editCart ?? []).map((line, idx) => {
+                        {(editCart ?? []).length === 0 ? (
+                          <div className="py-6 text-center text-xs text-gray-400">
+                            Klik item menu di samping untuk menambahkan pesanan.
+                          </div>
+                        ) : (editCart ?? []).map((line, idx) => {
                           const editNoteKey = `edit-${line.localId || line.orderItemId || idx}`;
                           const showEditNote = Boolean((line.notes ?? '').trim() !== '' || expandedNoteKeys[editNoteKey]);
                           return (
                           <div
                             key={line.orderItemId ?? `new-${line.menuItemId}-${idx}`}
-                            className="border border-gray-200 rounded-lg px-2.5 py-1.5 space-y-1 bg-gray-50/40"
+                            className="px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs space-y-1"
                           >
                             <div className="flex items-center justify-between gap-1.5 flex-nowrap">
                               <div className="flex items-center gap-1 flex-1 min-w-0">
-                                <span className="font-mono text-xs font-bold text-gray-900 truncate" title={line.name}>
+                                <span className="font-semibold text-xs text-gray-800 truncate" title={line.name}>
                                   {line.name}
                                 </span>
                                 {line.orderItemId === undefined && (
@@ -4239,14 +4471,14 @@ export default function PosWorkspace({
                                     type="button"
                                     onClick={() => updateEditCartQuantity(idx, -1)}
                                     disabled={line.quantity <= 1}
-                                    className="w-5 h-5 flex items-center justify-center rounded border border-gray-300 bg-white text-gray-600 text-xs hover:bg-gray-100 disabled:opacity-30 cursor-pointer"
+                                    className="w-5 h-5 flex items-center justify-center rounded border border-gray-300 bg-white text-gray-700 font-bold text-xs hover:bg-gray-100 disabled:opacity-30 cursor-pointer"
                                     aria-label="Kurangi jumlah"
                                   >−</button>
                                   <span className="w-8 text-center text-xs font-bold text-gray-900">{line.quantity}</span>
                                   <button
                                     type="button"
                                     onClick={() => updateEditCartQuantity(idx, 1)}
-                                    className="w-5 h-5 flex items-center justify-center rounded border border-gray-300 bg-white text-gray-600 text-xs hover:bg-gray-100 cursor-pointer"
+                                    className="w-5 h-5 flex items-center justify-center rounded border border-gray-300 bg-white text-gray-700 font-bold text-xs hover:bg-gray-100 cursor-pointer"
                                     aria-label="Tambah jumlah"
                                   >+</button>
                                 </div>
@@ -4254,7 +4486,7 @@ export default function PosWorkspace({
                                 <span className="text-xs font-bold text-gray-900 shrink-0">× {line.quantity}</span>
                               )}
 
-                              {/* Total baris (canonical preview net setelah diskon item, sebelum diskon order/service/PBJT) */}
+                              {/* Total baris */}
                               <span
                                 data-edit-line-total={line.name}
                                 className="font-bold text-xs text-gray-900 tabular-nums shrink-0 text-right min-w-[4.25rem]"
@@ -4282,8 +4514,8 @@ export default function PosWorkspace({
                                 </button>
                               )}
 
-                              {/* Hapus item (hanya edit mode, dan bukan baris terakhir) */}
-                              {editMode === 'edit' && !editSaving && !editConflict && (editCart?.length ?? 0) > 1 && (
+                              {/* Hapus item (selalu tampil di mode edit agar semua item bisa dihapus/diganti) */}
+                              {editMode === 'edit' && !editSaving && !editConflict && (
                                 <button
                                   type="button"
                                   aria-label={`Hapus item ${line.name}`}
@@ -4320,61 +4552,159 @@ export default function PosWorkspace({
                           </div>
                           );
                         })}
-
-                        {editMode === 'edit' && !editSaving && !editConflict && editCart && editCart.length > 0 && (
-                          <p className="text-[10px] text-gray-400">
-                            Klik kartu menu di sebelah kiri untuk menambahkan item baru (badge BARU); item existing tidak diubah otomatis.
-                          </p>
-                        )}
                       </div>
                     </div>
                   )}
                 </div>
 
-                {/* Footer tetap EDIT: rincian total, alert item kosong, tombol Simpan & Bayar, loading */}
-                <div className="shrink-0 px-4 pb-4 pt-2 border-t border-gray-100 bg-white space-y-2">
-                  {!editConflict && editPreview && (
-                    <div className="bg-purple-50 border border-purple-200 rounded-xl p-3 text-xs space-y-1">
-                      <div className="flex justify-between text-purple-700">
-                        <span>Estimasi Subtotal</span>
-                        <span>{formatIDR(editPreview.subtotal)}</span>
+                {/* Footer Slip Pesanan EDIT (seragam dengan Gambar 3) */}
+                <div className="shrink-0 pt-3 border-t border-gray-100 bg-white space-y-2">
+                  <div className="flex justify-between text-xs text-gray-500">
+                    <span>Subtotal</span>
+                    <span>{formatIDR(editPreview?.subtotal ?? 0)}</span>
+                  </div>
+
+                  {editMode === 'edit' && editMeta && canDiscountPos && (
+                    <div className="space-y-2">
+                      <div>
+                        <label className="flex items-center gap-2 text-xs font-semibold text-gray-600">
+                          <span className="shrink-0">Diskon pesanan</span>
+                          <div className="flex items-center border border-gray-200 rounded bg-white px-2 py-1 flex-1">
+                            <span className="text-xs text-gray-500 mr-1 select-none font-normal">
+                              {editMeta.orderDiscountType === 'NOMINAL' ? 'Rp' : '%'}
+                            </span>
+                            <input
+                              aria-label="Nilai diskon pesanan edit"
+                              type="number"
+                              min={0}
+                              max={(editMeta.orderDiscountType || 'PERCENT') === 'PERCENT' ? 100 : undefined}
+                              value={editMeta.orderDiscountInput}
+                              onChange={e => {
+                                const val = e.target.value;
+                                if (val.trim() === '') {
+                                  updateEditMeta({ orderDiscountType: '', orderDiscountInput: '' });
+                                } else {
+                                  const effType = (editMeta.orderDiscountType || 'PERCENT') as 'NOMINAL' | 'PERCENT';
+                                  updateEditMeta({ orderDiscountType: effType, orderDiscountInput: val });
+                                }
+                              }}
+                              placeholder="0"
+                              className="w-full text-xs outline-none bg-transparent font-normal"
+                            />
+                          </div>
+                          <select
+                            aria-label="Satuan diskon pesanan edit"
+                            value={editMeta.orderDiscountType || 'PERCENT'}
+                            onChange={e => {
+                              const v = e.target.value;
+                              const nextType: 'NOMINAL' | 'PERCENT' = (v === 'NOMINAL' || v === 'Rp') ? 'NOMINAL' : 'PERCENT';
+                              updateEditMeta({ orderDiscountType: nextType });
+                            }}
+                            className="w-16 border border-gray-200 rounded p-1 text-xs bg-white font-normal"
+                          >
+                            <option value="NOMINAL">Rp</option>
+                            <option value="PERCENT">%</option>
+                          </select>
+                        </label>
                       </div>
-                      {editPreview.orderDiscount > 0 && (
-                        <div className="flex justify-between text-purple-600">
-                          <span>Diskon Order</span>
-                          <span>-{formatIDR(editPreview.orderDiscount)}</span>
-                        </div>
-                      )}
-                      {editPreview.serviceCharge > 0 && (
-                        <div className="flex justify-between text-purple-600">
-                          <span>Service Charge</span>
-                          <span>{formatIDR(editPreview.serviceCharge)}</span>
-                        </div>
-                      )}
-                      {editPreview.tax > 0 && (
-                        <div className="flex justify-between text-purple-600">
-                          <span>PBJT</span>
-                          <span>{formatIDR(editPreview.tax)}</span>
-                        </div>
-                      )}
-                      <div className="flex justify-between font-bold text-purple-900 pt-1 border-t border-purple-100">
-                        <span>Total Estimasi</span>
-                        <span>{formatIDR(editPreview.total)}</span>
+                      <div>
+                        <label className="sr-only">Alasan Diskon</label>
+                        <input
+                          aria-label="Alasan diskon pesanan"
+                          type="text"
+                          maxLength={100}
+                          value={editMeta.discountReason}
+                          onChange={e => updateEditMeta({ discountReason: e.target.value })}
+                          placeholder="Alasan diskon (opsional)"
+                          className="w-full border border-gray-200 rounded p-2 text-xs"
+                        />
                       </div>
-                      <p className="text-[10px] text-purple-400 italic">
-                        Estimasi lokal. Total final dihitung server (harga DB + kalkulasi otoritatif).
-                      </p>
+                      <p className="text-[11px] text-gray-500">Diskon pesanan dihitung setelah diskon setiap baris.</p>
                     </div>
                   )}
+
+                  {editPreview && (
+                    <>
+                      <div className="flex justify-between text-xs text-gray-500">
+                        <span>Diskon item</span>
+                        <span>{formatIDR(editPreview.itemDiscount)}</span>
+                      </div>
+                      <div className="flex justify-between text-xs text-gray-500">
+                        <span>Diskon pesanan</span>
+                        <span>{formatIDR(editPreview.orderDiscount)}</span>
+                      </div>
+                    </>
+                  )}
+
+                  {/* Interactive Service Charge & PBJT checkboxes (seperti Gambar 3) */}
+                  {(() => {
+                    const effSvcOn = editMeta?.svcEnabled !== undefined ? editMeta.svcEnabled : editingOrder.svcSnapshotEnabled;
+                    const effTaxOn = editMeta?.taxEnabled !== undefined ? editMeta.taxEnabled : editingOrder.taxSnapshotEnabled;
+                    const effSvcPct = editingOrder.svcSnapshotPercent > 0
+                      ? editingOrder.svcSnapshotPercent
+                      : (pricingSettings.status === 'ready' && pricingSettings.data.service_charge_percent > 0 ? pricingSettings.data.service_charge_percent : 10);
+                    const effTaxPct = editingOrder.taxSnapshotPercent > 0
+                      ? editingOrder.taxSnapshotPercent
+                      : (pricingSettings.status === 'ready' && pricingSettings.data.tax_percent > 0 ? pricingSettings.data.tax_percent : 10);
+                    return (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex items-center gap-1.5 text-xs font-medium text-gray-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={effSvcOn}
+                              disabled={editMode !== 'edit' || editSaving || editConflict !== null}
+                              onChange={e => updateEditMeta({ svcEnabled: e.target.checked })}
+                              className="rounded border-gray-300 text-emerald-600 focus:ring-emerald-500"
+                              aria-label="Aktifkan Service Charge edit"
+                            />
+                            <span>
+                              Service Charge <span className="text-gray-400">({effSvcPct}%)</span>
+                            </span>
+                          </label>
+                          <label className="flex items-center gap-1.5 text-xs font-medium text-gray-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={effTaxOn}
+                              disabled={editMode !== 'edit' || editSaving || editConflict !== null}
+                              onChange={e => updateEditMeta({ taxEnabled: e.target.checked })}
+                              className="rounded border-gray-300 text-emerald-600 focus:ring-emerald-500"
+                              aria-label="Aktifkan PBJT edit"
+                            />
+                            <span>
+                              PBJT <span className="text-gray-400">({effTaxPct}%)</span>
+                            </span>
+                          </label>
+                        </div>
+                        {editPreview && editPreview.serviceCharge > 0 && (
+                          <div className="flex justify-between text-xs text-gray-500">
+                            <span>Service Charge ({effSvcPct}%)</span>
+                            <span>{formatIDR(editPreview.serviceCharge)}</span>
+                          </div>
+                        )}
+                        {editPreview && editPreview.tax > 0 && (
+                          <div className="flex justify-between text-xs text-gray-500">
+                            <span>PBJT ({effTaxPct}%)</span>
+                            <span>{formatIDR(editPreview.tax)}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  <div className="flex justify-between items-center text-sm font-bold text-gray-900 pt-1">
+                    <span>Total perkiraan</span>
+                    <span>{formatIDR(editPreview?.total ?? 0)}</span>
+                  </div>
 
                   {/* Blok: semua item dihapus */}
                   {!editConflict && editCart !== null && editCart.length === 0 && editMode === 'edit' && (
                     <div role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2">
-                      Semua item dihapus. Simpan diblokir — kembalikan minimal 1 item atau batalkan edit pesanan.
+                      Semua item dihapus. Tambahkan minimal 1 item menu di kiri sebelum menyimpan, atau hapus pesanan ini.
                     </div>
                   )}
 
-                  {/* Aksi Simpan & Bayar berdampingan di bawah rincian total (hanya mode edit / OPEN) */}
+                  {/* Aksi Simpan & Bayar berdampingan di bawah rincian total */}
                   {editMode === 'edit' && !editConflict && (
                     <div className="flex gap-2 pt-2 border-t border-gray-100">
                       {(!editSuccess || hasUnsavedEditChanges) && (
@@ -4382,7 +4712,7 @@ export default function PosWorkspace({
                           type="button"
                           onClick={() => void saveEditedOrder()}
                           disabled={editSaving || editLoading || editConflict !== null || editIdentityUnresolved !== null || (editCart !== null && editCart.length === 0)}
-                          className="flex-1 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-purple-900 text-white hover:bg-purple-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-xs cursor-pointer"
+                          className="flex-1 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-xs cursor-pointer"
                         >
                           {editSaving ? 'Menyimpan…' : (hasUnsavedEditChanges ? 'Simpan Perubahan' : 'Simpan')}
                         </button>
@@ -4392,7 +4722,7 @@ export default function PosWorkspace({
                           type="button"
                           onClick={() => void handleEditPay()}
                           disabled={editSaving || editLoading || editPayPending || editIdentityUnresolved !== null || editAmbiguous}
-                          className="flex-1 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-emerald-700 hover:bg-emerald-600 text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-xs cursor-pointer"
+                          className="flex-1 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-emerald-800 hover:bg-emerald-900 text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-xs cursor-pointer"
                         >
                           {editPayPending ? 'Menunggu simpan…' : 'Bayar'}
                         </button>
@@ -4438,7 +4768,7 @@ export default function PosWorkspace({
                           // draft ter-lock atau request sedang in-flight.
                           if (draftLocked || submittingRef.current) return;
                           setPickedGuest(g);
-                          setGuestPhone('');
+                          setGuestPhone(g.guest_phone ? String(g.guest_phone) : '');
                           // Set guest_name dari reservasi — hanya bila draft masih kosong
                           // (tidak menyentuh draft yang sudah ada).
                           if (cart.length === 0 && idempotencySnapshotRef.current === null && !saving) {
@@ -5369,6 +5699,25 @@ export default function PosWorkspace({
                     </div>
                   )}
 
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshOrdersTab()}
+                    disabled={refreshingOrdersList}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 shadow-2xs cursor-pointer disabled:opacity-50"
+                    title="Segarkan daftar riwayat pesanan POS"
+                  >
+                    <svg
+                      className={`w-3.5 h-3.5 text-gray-500 ${refreshingOrdersList ? 'animate-spin' : ''}`}
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth={2}
+                      viewBox="0 0 24 24"
+                    >
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h5M20 20v-5h-5M4 9a9 9 0 0114.65-3.65L20 7M20 15a9 9 0 01-14.65 3.65L4 17" />
+                    </svg>
+                    <span>{refreshingOrdersList ? 'Memuat...' : 'Segarkan'}</span>
+                  </button>
+
                   {(orderFilterQuery || orderDatePreset !== 'ALL' || orderStatusTab !== 'ALL') && (
                     <button
                       type="button"
@@ -5387,43 +5736,76 @@ export default function PosWorkspace({
                   )}
                 </div>
 
-                {/* Sub-tab Proses (OPEN) & Selesai (PAID / BILLED_TO_ROOM) */}
-                <div className="inline-flex items-center rounded-xl bg-gray-200/70 p-1 gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setOrderStatusTab('ALL')}
-                    className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      orderStatusTab === 'ALL'
-                        ? 'bg-white text-purple-900 shadow-2xs'
-                        : 'text-gray-600 hover:text-gray-900'
-                    }`}
-                  >
-                    Semua ({searchAndDateFilteredOrders.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOrderStatusTab('PROSES')}
-                    className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      orderStatusTab === 'PROSES'
-                        ? 'bg-amber-500 text-white shadow-2xs'
-                        : 'text-gray-600 hover:text-gray-900'
-                    }`}
-                  >
-                    Proses ({prosesOrdersCount})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOrderStatusTab('SELESAI')}
-                    className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      orderStatusTab === 'SELESAI'
-                        ? 'bg-emerald-600 text-white shadow-2xs'
-                        : 'text-gray-600 hover:text-gray-900'
-                    }`}
-                  >
-                    Selesai ({selesaiOrdersCount})
-                  </button>
+                {/* Sub-tab Proses (OPEN) & Selesai (PAID / BILLED_TO_ROOM) + Tombol Batalkan Semua */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="inline-flex items-center rounded-xl bg-gray-200/70 p-1 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setOrderStatusTab('ALL')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        orderStatusTab === 'ALL'
+                          ? 'bg-white text-purple-900 shadow-2xs'
+                          : 'text-gray-600 hover:text-gray-900'
+                      }`}
+                    >
+                      Semua ({searchAndDateFilteredOrders.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOrderStatusTab('PROSES')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        orderStatusTab === 'PROSES'
+                          ? 'bg-amber-500 text-white shadow-2xs'
+                          : 'text-gray-600 hover:text-gray-900'
+                      }`}
+                    >
+                      Proses ({prosesOrdersCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOrderStatusTab('SELESAI')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        orderStatusTab === 'SELESAI'
+                          ? 'bg-emerald-600 text-white shadow-2xs'
+                          : 'text-gray-600 hover:text-gray-900'
+                      }`}
+                    >
+                      Selesai ({selesaiOrdersCount})
+                    </button>
+                  </div>
+
+                  {canEditPos && orderStatusTab === 'PROSES' && prosesOrdersCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleBatchVoidOpenOrders()}
+                      disabled={batchVoiding || deletingOrderId !== null}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-bold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 transition-all cursor-pointer disabled:opacity-50 shadow-2xs"
+                      title="Batalkan semua pesanan berstatus Proses (OPEN)"
+                    >
+                      {batchVoiding ? (
+                        <span className="w-3.5 h-3.5 border-2 border-red-400 border-t-red-700 rounded-full animate-spin" />
+                      ) : (
+                        <svg className="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                        </svg>
+                      )}
+                      <span>Batalkan Semua ({prosesOrdersCount})</span>
+                    </button>
+                  )}
                 </div>
               </div>
+              {ordersFetchError && (
+                <div className="px-4 py-2.5 bg-rose-50 border-b border-rose-200 text-rose-800 text-xs flex items-center justify-between gap-2">
+                  <span>⚠ {ordersFetchError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshOrdersTab()}
+                    className="px-2.5 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-900 font-bold cursor-pointer"
+                  >
+                    Coba Lagi
+                  </button>
+                </div>
+              )}
               <div className="overflow-x-auto lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
                 <table className="w-full text-left text-xs sm:text-sm">
                   <thead className="bg-gray-50/80 border-b border-gray-200 text-gray-600 font-semibold uppercase text-[11px] tracking-wider">
@@ -5494,6 +5876,11 @@ export default function PosWorkspace({
                                 )}
                               </button>
                             </div>
+                            {order.transaction_no && (
+                              <div className="text-[10px] font-mono text-gray-500 mt-0.5">
+                                {order.transaction_no}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-gray-700">
                             {order.table_number || 'Takeaway'}

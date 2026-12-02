@@ -1,6 +1,7 @@
-import { Fragment, useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, useCallback, lazy, Suspense } from 'react';
 import { authenticatedFetch } from './lib/authenticatedFetch.ts';
 import { TransactionWorkspace } from './features/transactions/TransactionWorkspace.tsx';
+import { PaymentVoucherWorkspace } from './features/transactions/PaymentVoucherWorkspace.tsx';
 import {
   formatIdrInput,
   parseIdrInput,
@@ -38,15 +39,16 @@ import type {
   PaymentEvidenceItem,
   PaymentEvidenceType
 } from './features/transactions/paymentEvidenceTypes.ts';
-import { GuestCrmWorkspace } from './features/guests/GuestCrmWorkspace.tsx';
+const GuestCrmWorkspace = lazy(() => import('./features/guests/GuestCrmWorkspace.tsx').then((m) => ({ default: m.GuestCrmWorkspace })));
 import { GuestCommunicationPanel } from './features/guests/GuestCommunicationPanel.tsx';
-import { MessageSquareText, X as LucideX } from 'lucide-react';
+import { MessageSquareText, X as LucideX, Wrench, AlertTriangle } from 'lucide-react';
 import { HousekeepingWorkspace } from './features/housekeeping/HousekeepingWorkspace.tsx';
-import { EmployeeMobileWorkspace } from './features/employee/EmployeeMobileWorkspace.tsx';
-import DocumentCenter from './features/documents/DocumentCenter.tsx';
-import { EmployeeMobileManagementWorkspace } from './features/employee/EmployeeMobileManagementWorkspace.tsx';
-import { HrdWorkspace } from './features/hrd/HrdWorkspace.tsx';
-import { LaporanWorkspace } from './features/reports/laporan/LaporanWorkspace';
+import { MinibarCheckoutConfirmationCard } from './features/housekeeping/MinibarCheckoutConfirmationCard.tsx';
+const EmployeeMobileWorkspace = lazy(() => import('./features/employee/EmployeeMobileWorkspace.tsx').then((m) => ({ default: m.EmployeeMobileWorkspace })));
+const DocumentCenter = lazy(() => import('./features/documents/DocumentCenter.tsx'));
+const EmployeeMobileManagementWorkspace = lazy(() => import('./features/employee/EmployeeMobileManagementWorkspace.tsx').then((m) => ({ default: m.EmployeeMobileManagementWorkspace })));
+const HrdWorkspace = lazy(() => import('./features/hrd/HrdWorkspace.tsx').then((m) => ({ default: m.HrdWorkspace })));
+const LaporanWorkspace = lazy(() => import('./features/reports/laporan/LaporanWorkspace').then((m) => ({ default: m.LaporanWorkspace })));
 import ProductInventorySection from './features/productInventory/ProductInventorySection';
 import RoomMasterPage from './features/roomMaster/RoomMasterPage';
 import ProductMasterPage from './features/products/ProductMasterPage';
@@ -63,6 +65,14 @@ import { AuthProvider, useAuth } from './features/auth/AuthContext';
 import { ProtectedRoute } from './features/auth/ProtectedRoute';
 import { getDefaultNavKey, isNavAllowed, getVisibleNavKeys } from './features/auth/accessControl';
 import { ManagementSettingsWorkspace, type SettingsCategoryKey } from './features/settings/ManagementSettingsWorkspace.tsx';
+const HelpCenterWorkspace = lazy(() => import('./features/help/HelpCenterWorkspace.tsx').then((m) => ({ default: m.HelpCenterWorkspace })));
+const ActivityLogWorkspace = lazy(() => import('./features/activityLogs/ActivityLogWorkspace.tsx').then((m) => ({ default: m.ActivityLogWorkspace })));
+import { DokuWorkspace } from './features/doku/DokuWorkspace.tsx';
+const RoomOrderPortal = lazy(() => import('./features/doku/RoomOrderPortal.tsx').then((m) => ({ default: m.RoomOrderPortal })));
+import {
+  InRoomOrderNotificationPopup,
+  type InRoomOrderNotificationItem,
+} from './features/doku/InRoomOrderNotificationPopup.tsx';
 import { getFallbackPropertyBranding, type PropertyBrandingConfig } from './features/propertySettings/propertyBrandingTypes.ts';
 import { fetchPropertyBranding, savePropertyBranding } from './features/propertySettings/propertyBrandingApi.ts';
 import type { ActiveRoomReservation } from './features/roomMaster/roomMasterTypes';
@@ -397,6 +407,17 @@ function AppContent() {
     }
     setSelectedMenu(menu);
   };
+
+  useEffect(() => {
+    const onNavigateMenu = (e: Event) => {
+      const targetMenu = (e as CustomEvent<MainNavKey>).detail;
+      if (targetMenu && isNavAllowed(effectiveAccess?.effective, targetMenu)) {
+        setSelectedMenu(targetMenu);
+      }
+    };
+    window.addEventListener('oak_hims_navigate_menu', onNavigateMenu);
+    return () => window.removeEventListener('oak_hims_navigate_menu', onNavigateMenu);
+  }, [effectiveAccess]);
 
   // Guard close POS modal (dipakai X, Escape, backdrop, dan tombol navigasi).
   // Batal close → cart & properti tetap; setuju → tutup & buang draft.
@@ -883,7 +904,8 @@ function AppContent() {
   }, [fetchProperties]);
   // Anchor date for the grid window and handlers to shift the window
   const [anchorDate, setAnchorDate] = useState<Date>(new Date());
-  const [windowSize, setWindowSize] = useState<number>(7);
+  const [kpiSelectedDate, setKpiSelectedDate] = useState<string>(() => hotelDateFromInstant(new Date()));
+  const [windowSize, setWindowSize] = useState<number>(14);
   const [isMonthView, setIsMonthView] = useState<boolean>(false);
   const [calendarOpen, setCalendarOpen] = useState<boolean>(false);
   const [calendarViewDate, setCalendarViewDate] = useState<Date>(new Date());
@@ -925,13 +947,16 @@ function AppContent() {
   const shiftDays = (delta: number) => {
     setAnchorDate((prev) => {
       const shifted = addHotelDays(hotelDateFromInstant(prev), delta);
+      setKpiSelectedDate(shifted);
       return hotelDateToLocalDate(shifted) || prev;
     });
   };
   const goToday = () => {
-    setWindowSize(7);
+    const todayIso = hotelDateFromInstant(new Date());
+    setWindowSize(14);
     setIsMonthView(false);
-    setAnchorDate(hotelDateToLocalDate(hotelDateFromInstant(new Date())) || new Date());
+    setKpiSelectedDate(todayIso);
+    setAnchorDate(hotelDateToLocalDate(todayIso) || new Date());
   };
   const [reservationResizePreview, setReservationResizePreview] = useState<Record<string, string>>({});
   const [reservationResizeState, setReservationResizeState] = useState<{ reservationId: number; startX: number; startCheckOut: string; pointerId: number } | null>(null);
@@ -1144,8 +1169,9 @@ function AppContent() {
 
     setCalendarViewDate(d);
     setAnchorDate(d);
+    setKpiSelectedDate(calendarSelectedDate);
     setIsMonthView(false);
-    setWindowSize(7);
+    setWindowSize(14);
     setCalendarOpen(false);
   };
 
@@ -1441,7 +1467,19 @@ function AppContent() {
       ));
 
       if (selectedRes && Number(selectedRes.id) === reservationId) {
-        setSelectedRes({ ...selectedRes, status: 'CANCELLED', stay_status: 'CANCELLED' });
+        const nextActiveSibling = reservations.find(
+          (r) =>
+            r.booking_id &&
+            selectedRes.booking_id &&
+            Number(r.booking_id) === Number(selectedRes.booking_id) &&
+            Number(r.id) !== reservationId &&
+            String(r.status || '').toUpperCase() !== 'CANCELLED'
+        );
+        if (nextActiveSibling) {
+          setSelectedRes(nextActiveSibling);
+        } else {
+          setSelectedRes({ ...selectedRes, status: 'CANCELLED', stay_status: 'CANCELLED' });
+        }
       }
 
       fetchData();
@@ -1548,7 +1586,7 @@ function AppContent() {
   };
   fetchDataRef.current = fetchData;
 
-  const loadDailyKpis = async (targetPropId?: number | null) => {
+  const loadDailyKpis = async (targetPropId?: number | null, dateOverride?: string | null) => {
     const propId = targetPropId !== undefined ? targetPropId : propertyId;
     if (propId === null || propId === undefined) {
       setDailyKpis(null);
@@ -1556,6 +1594,7 @@ function AppContent() {
       ++dailyKpiHistoryRequestVersionRef.current;
       return;
     }
+    const targetDate = dateOverride || kpiSelectedDate || hotelDateFromInstant(anchorDate);
     // Invalidate any in-flight history request BEFORE starting the new load,
     // so stale history responses from a prior call cannot overwrite the UI.
     ++dailyKpiHistoryRequestVersionRef.current;
@@ -1564,7 +1603,7 @@ function AppContent() {
     const requestVersion = ++dailyKpiRequestVersionRef.current;
     let kpiData: DailyKpiData | null = null;
     try {
-      kpiData = await fetchDailyKpisApi(propId, undefined, authFetch);
+      kpiData = await fetchDailyKpisApi(propId, targetDate, authFetch);
       if (requestVersion !== dailyKpiRequestVersionRef.current) return;
       setDailyKpis(kpiData);
     } catch (err) {
@@ -1590,6 +1629,13 @@ function AppContent() {
   loadDailyKpisRef.current = loadDailyKpis;
 
   useEffect(() => {
+    if (propertyId !== null && kpiSelectedDate) {
+      void loadDailyKpis(propertyId, kpiSelectedDate);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [propertyId, kpiSelectedDate]);
+
+  useEffect(() => {
     const apiType = summaryDrawerType ? (DRAWER_TYPE_TO_KPI_DRILLDOWN[summaryDrawerType] as DailyKpiDrilldownType | undefined) : undefined;
     if (!apiType || propertyId === null) {
       kpiDrilldownRequestVersionRef.current += 1;
@@ -1600,7 +1646,7 @@ function AppContent() {
     }
     const requestVersion = ++kpiDrilldownRequestVersionRef.current;
     const propId = propertyId;
-    const date = dailyKpis?.business_date;
+    const date = kpiSelectedDate || dailyKpis?.business_date;
     setKpiDrilldownLoading(true);
     setKpiDrilldownError(null);
     void fetchDailyKpiDrilldownApi(propId, apiType, date, authFetch)
@@ -1618,15 +1664,33 @@ function AppContent() {
           setKpiDrilldownLoading(false);
         }
       });
-  }, [summaryDrawerType, propertyId, dailyKpis, authFetch]);
+  }, [summaryDrawerType, propertyId, dailyKpis, kpiSelectedDate, authFetch]);
 
   useEffect(() => {
     if (selectedMenu === 'Kalender' && propertyId !== null) void fetchDataRef.current();
   }, [days[0]?.date, days[days.length - 1]?.date, calendarIncludeInactive, selectedMenu, propertyId]);
 
+  const refreshPosOrdersOnly = useCallback(async (targetPropId?: number | null) => {
+    const pid = targetPropId ?? propertyId;
+    if (pid === null || pid === undefined) return;
+    try {
+      const res = await authFetch(`/api/pos/orders?property_id=${pid}`);
+      if (!res.ok) return;
+      const json = await res.json().catch(() => null);
+      if (json?.status === 'OK' && Array.isArray(json.data)) {
+        setPosOrders(json.data);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }, [propertyId, authFetch]);
+
+  const lastOperationsPropRef = useRef<number | null>(null);
+
   const fetchOperationsData = async () => {
     if (propertyId === null) {
       operationsRequestVersionRef.current++;
+      lastOperationsPropRef.current = null;
       setPosMenu([]);
       setPosOrders([]);
       setFinanceSummary(null);
@@ -1634,34 +1698,46 @@ function AppContent() {
     }
     const targetPropertyId = propertyId;
     const requestVersion = ++operationsRequestVersionRef.current;
-    setPosMenu([]);
-    setPosOrders([]);
-    setFinanceSummary(null);
+    if (lastOperationsPropRef.current !== targetPropertyId) {
+      lastOperationsPropRef.current = targetPropertyId;
+      setPosMenu([]);
+      setPosOrders([]);
+      setFinanceSummary(null);
+    }
     const isStale = () =>
       operationsRequestVersionRef.current !== requestVersion || targetPropertyId !== propertyId;
     try {
-      const [housekeepingRes, maintenanceRes, posMenuRes, posOrderRes, financeRes, employeesRes, payrollRes, checkoutRes] = await Promise.all([
-        authFetch(`/api/housekeeping/tasks?property_id=${targetPropertyId}`),
-        authFetch(`/api/maintenance/tasks?property_id=${targetPropertyId}`),
-        authFetch(`/api/pos/menu?property_id=${targetPropertyId}`),
-        authFetch('/api/pos/orders?property_id=' + targetPropertyId),
-        authFetch('/api/accounting/summary?property_id=' + targetPropertyId),
-        authFetch('/api/hr/employees'),
-        authFetch('/api/hr/payroll'),
-        authFetch(`/api/housekeeping/checkout-inspections?property_id=${targetPropertyId}`)
+      const parseSafeJson = async (p: Promise<Response>) => {
+        try {
+          const r = await p;
+          if (!r.ok) return null;
+          return await r.json();
+        } catch {
+          return null;
+        }
+      };
+
+      const [
+        housekeepingData,
+        maintenanceData,
+        posMenuData,
+        posOrderData,
+        financeData,
+        employeesData,
+        payrollData,
+        checkoutData,
+      ] = await Promise.all([
+        parseSafeJson(authFetch(`/api/housekeeping/tasks?property_id=${targetPropertyId}`)),
+        parseSafeJson(authFetch(`/api/maintenance/tasks?property_id=${targetPropertyId}`)),
+        parseSafeJson(authFetch(`/api/pos/menu?property_id=${targetPropertyId}`)),
+        parseSafeJson(authFetch('/api/pos/orders?property_id=' + targetPropertyId)),
+        parseSafeJson(authFetch('/api/accounting/summary?property_id=' + targetPropertyId)),
+        parseSafeJson(authFetch('/api/hr/employees')),
+        parseSafeJson(authFetch('/api/hr/payroll')),
+        parseSafeJson(authFetch(`/api/housekeeping/checkout-inspections?property_id=${targetPropertyId}`)),
       ]);
       if (isStale()) return; // properti berganti atau request lebih baru — abaikan respons lama
 
-      const housekeepingData = await housekeepingRes.json();
-      const maintenanceData = await maintenanceRes.json();
-      const posMenuData = await posMenuRes.json();
-      const posOrderData = await posOrderRes.json();
-      const financeData = await financeRes.json();
-      const employeesData = await employeesRes.json();
-      const payrollData = await payrollRes.json();
-      const checkoutData = await checkoutRes.json();
-
-      if (isStale()) return; // cegah data properti lama menimpa properti baru
       if (housekeepingData?.status === 'OK') setHousekeepingTasks(housekeepingData.data || []);
       if (checkoutData?.status === 'OK') {
         setCheckoutInspections(checkoutData.data?.inspections || []);
@@ -1770,6 +1846,92 @@ function AppContent() {
       void fetchDailyOperations(propertyId);
     }
   }, [propertyId, selectedMenu]);
+
+  // ── Real-Time In-Room Dining Notifications & Popup (Kalender / Lonceng) ───
+  const [inRoomNotifications, setInRoomNotifications] = useState<InRoomOrderNotificationItem[]>([]);
+  const [unconfirmedOrderCount, setUnconfirmedOrderCount] = useState<number>(0);
+  const [activeInRoomPopup, setActiveInRoomPopup] = useState<InRoomOrderNotificationItem | null>(null);
+  const [confirmingInRoomOrder, setConfirmingInRoomOrder] = useState<boolean>(false);
+  const [deliveringInRoomOrder, setDeliveringInRoomOrder] = useState<boolean>(false);
+  const poppedOrderIdsRef = useRef<Set<number>>(new Set());
+
+  const fetchInRoomNotifications = useCallback(async () => {
+    if (propertyId === null) return;
+    try {
+      const res = await authFetch(`/api/doku/notifications?property_id=${propertyId}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json?.status === 'OK' && json.data) {
+        const list: InRoomOrderNotificationItem[] = Array.isArray(json.data.notifications)
+          ? json.data.notifications
+          : [];
+        setInRoomNotifications(list);
+        setUnconfirmedOrderCount(Number(json.data.unconfirmed_count || 0));
+
+        // Jika ada pesanan baru yang sudah LUNAS dan belum dikonfirmasi, otomatis buka popup
+        const nextUnconfirmed = list.find(
+          (item) => !item.confirmed_at && !poppedOrderIdsRef.current.has(item.doku_tx_id)
+        );
+        if (nextUnconfirmed) {
+          poppedOrderIdsRef.current.add(nextUnconfirmed.doku_tx_id);
+          setActiveInRoomPopup((curr) => curr || nextUnconfirmed);
+        }
+      }
+    } catch {
+      // ignore background poll errors
+    }
+  }, [propertyId, authFetch]);
+
+  useEffect(() => {
+    if (propertyId === null) return;
+    void fetchInRoomNotifications();
+    const timer = setInterval(() => {
+      void fetchInRoomNotifications();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [propertyId, fetchInRoomNotifications]);
+
+  const handleConfirmAndCloseInRoomPopup = async (notif: InRoomOrderNotificationItem) => {
+    if (notif.confirmed_at || propertyId === null) {
+      setActiveInRoomPopup(null);
+      return;
+    }
+    setConfirmingInRoomOrder(true);
+    try {
+      await authFetch(`/api/doku/notifications/${notif.doku_tx_id}/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ property_id: propertyId }),
+      });
+      setActiveInRoomPopup(null);
+      await fetchInRoomNotifications();
+    } catch {
+      setActiveInRoomPopup(null);
+    } finally {
+      setConfirmingInRoomOrder(false);
+    }
+  };
+
+  const handleDeliverAndCloseInRoomPopup = async (notif: InRoomOrderNotificationItem) => {
+    if (notif.delivered_at || propertyId === null) {
+      setActiveInRoomPopup(null);
+      return;
+    }
+    setDeliveringInRoomOrder(true);
+    try {
+      await authFetch(`/api/doku/notifications/${notif.doku_tx_id}/deliver`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ property_id: propertyId }),
+      });
+      setActiveInRoomPopup(null);
+      await fetchInRoomNotifications();
+    } catch {
+      setActiveInRoomPopup(null);
+    } finally {
+      setDeliveringInRoomOrder(false);
+    }
+  };
 
   const fetchReservationAudit = async (reservationId: number) => {
     try {
@@ -2742,6 +2904,11 @@ function AppContent() {
           void loadDailyKpisRef.current();
           if (eventName === 'RoomStatusUpdated') {
             void fetchOperationsData();
+            try {
+              window.dispatchEvent(new CustomEvent('oak:room-status-updated', { detail: data }));
+            } catch {
+              // ignore
+            }
           }
           if (eventName === 'CheckoutInspectionUpdated') {
             const signaledResId = Number(data?.reservation_id);
@@ -3427,7 +3594,7 @@ function AppContent() {
           className="inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[10px] font-bold bg-amber-100 text-amber-900 border-amber-300 shadow-2xs"
           title={`Not Ready: ${firstFinding?.finding_type_label || 'Temuan blocking aktif'} (${firstFinding?.notes || ''})`}
         >
-          <span>⚠</span>
+          <AlertTriangle className="w-3 h-3 shrink-0" />
           <span>Not Ready</span>
         </span>
       );
@@ -4030,14 +4197,23 @@ function AppContent() {
 
   if (isDirectMobilePath) {
     const activePropId = propertyId || (properties[0]?.id || 1);
-    const activePropName = properties.find((p: any) => p.id === activePropId)?.name || 'OAK Hotel Grand';
+    const activePropName = properties.find((p: any) => p.id === activePropId)?.name || 'OAK LAWANG';
     return (
-      <EmployeeMobileWorkspace
-        propertyId={activePropId}
-        propertyName={activePropName}
-        initialTab={window.location.pathname === '/housekeeping' ? 'TASKS' : 'HOME'}
-        onLogout={logout}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-neutral-900 flex flex-col items-center justify-center text-white p-4">
+            <div className="w-8 h-8 border-3 border-emerald-400 border-t-transparent rounded-full animate-spin mb-3" />
+            <p className="text-xs text-neutral-300">Memuat Portal Karyawan...</p>
+          </div>
+        }
+      >
+        <EmployeeMobileWorkspace
+          propertyId={activePropId}
+          propertyName={activePropName}
+          initialTab={window.location.pathname === '/housekeeping' ? 'TASKS' : 'HOME'}
+          onLogout={logout}
+        />
+      </Suspense>
     );
   }
 
@@ -4095,7 +4271,28 @@ function AppContent() {
         }}
         onLogout={logout}
         onOpenPos={isNavAllowed(effectiveAccess?.effective, 'POS') ? openPosModal : undefined}
+        onOpenHelp={() => handleSelectMenu('Pusat Bantuan')}
         propertyBranding={activeBranding}
+        searchValue={calendarSearch}
+        onSearchChange={setCalendarSearch}
+        searchMatchCount={calendarSearchQuery ? calendarSummary.totalReservations : null}
+        onSearchActivate={() => {
+          if (selectedMenu !== 'Kalender') {
+            handleSelectMenu('Kalender');
+          }
+        }}
+        inRoomNotifications={inRoomNotifications}
+        unconfirmedOrderCount={unconfirmedOrderCount}
+        onSelectInRoomNotification={(notif) => setActiveInRoomPopup(notif)}
+      />
+
+      <InRoomOrderNotificationPopup
+        notification={activeInRoomPopup}
+        confirming={confirmingInRoomOrder}
+        delivering={deliveringInRoomOrder}
+        onConfirmAndClose={handleConfirmAndCloseInRoomPopup}
+        onDeliverAndClose={handleDeliverAndCloseInRoomPopup}
+        onClose={() => setActiveInRoomPopup(null)}
       />
 
       <div className="hotel-layout">
@@ -4112,6 +4309,14 @@ function AppContent() {
         />
 
         <main className="hotel-main">
+          <Suspense
+            fallback={
+              <div className="flex flex-col items-center justify-center py-20 text-stone-500">
+                <div className="w-8 h-8 border-3 border-emerald-700 border-t-transparent rounded-full animate-spin mb-3" />
+                <p className="text-sm font-medium">Memuat modul...</p>
+              </div>
+            }
+          >
 
           {propertyId === null && (
             <div className="p-8 text-center text-gray-500">
@@ -4126,7 +4331,11 @@ function AppContent() {
               <div className="flex items-end justify-between gap-3">
                 <div>
                   <div className="text-xs uppercase tracking-[0.24em] text-blue-600 font-semibold">Operasional kalender</div>
-                  <h3 className="text-lg font-semibold text-gray-900">Ringkasan booking hari ini</h3>
+                  <h3 className="text-lg font-semibold text-gray-900">
+                    {kpiSelectedDate === getOperationalDateKey()
+                      ? 'Ringkasan booking hari ini'
+                      : `Ringkasan booking (${(hotelDateToLocalDate(kpiSelectedDate) || anchorDate).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })})`}
+                  </h3>
                 </div>
                 <div className="flex flex-col items-end gap-1.5">
                   <button
@@ -4156,7 +4365,7 @@ function AppContent() {
                       setKpiDrilldownLoading(true);
                       setSummaryDrawerType(card.drawerType);
                     }}
-                    badge={card.key === 'checkoutCheck' ? (dailyKpis?.checkout_check?.pending ?? 0) : undefined}
+                    badge={(card.key === 'checkout' || card.key === 'checkoutCheck') ? (dailyKpis?.checkout_check?.pending ?? 0) : undefined}
                     trendData={card.trendData}
                     trendDelta={card.trendDelta}
                     isOccupancy={card.key === 'occupancy'}
@@ -4201,37 +4410,20 @@ function AppContent() {
             )}
 
             <div className="bg-white p-4 rounded-xl shadow-xs border border-slate-200/90">
-              <div className="flex flex-col gap-3 mb-4 lg:flex-row lg:justify-between lg:items-center">
-                <div className="room-search-wrap calendar-search-wrap">
-                  <span className="room-search-icon">⌕</span>
-                  <input
-                    type="text"
-                    value={calendarSearch}
-                    onChange={(e) => setCalendarSearch(e.target.value)}
-                    placeholder="Cari BID, nama, HP, atau room..."
-                    className="room-search-input"
-                  />
-                </div>
-                <div className="flex flex-wrap gap-2 items-center">
-                  <div className="calendar-date-nav" role="group" aria-label="Navigasi tanggal Tape Chart">
-                    <button type="button" onClick={() => shiftDays(-7)}>‹ 7 Hari</button>
-                    <button type="button" onClick={() => shiftDays(-1)}>‹ 1 Hari</button>
-                    <button type="button" className="calendar-date-nav__today" onClick={goToday}>Hari Ini</button>
-                    <button type="button" onClick={() => shiftDays(1)}>1 Hari ›</button>
-                    <button type="button" onClick={() => shiftDays(7)}>7 Hari ›</button>
-                  </div>
-
-                  <button onClick={() => { setCalendarViewDate(anchorDate); setCalendarSelectedDate(localDateISO(anchorDate)); setCalendarOpen(true); }} className="calendar-month-picker">
-                    <span className="text-base">📅</span>
-                    <span>{new Date(anchorDate).toLocaleString('id-ID', { month: 'long' })}</span>
+              {calendarSearchQuery && (
+                <div className="mb-3 text-xs text-emerald-800 bg-emerald-50/70 border border-emerald-200 px-3 py-1.5 rounded-lg flex items-center justify-between">
+                  <span>
+                    Menyorot <b>{calendarSummary.totalReservations}</b> reservasi yang cocok dengan pencarian <b>"{calendarSearch}"</b>.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCalendarSearch('')}
+                    className="text-emerald-700 hover:text-emerald-950 font-semibold cursor-pointer"
+                  >
+                    Bersihkan
                   </button>
                 </div>
-                {calendarSearchQuery && (
-                  <div className="text-xs text-gray-500">
-                    Menyorot {calendarSummary.totalReservations} reservasi yang cocok dengan pencarian.
-                  </div>
-                )}
-              </div>
+              )}
 
               <CalendarFilters
                 roomSearch={calendarRoomSearch}
@@ -4253,6 +4445,33 @@ function AppContent() {
                 onToggleUnresolvedGuarantees={canViewGuaranteeQueue ? handleToggleUnresolvedGuarantees : undefined}
                 unresolvedGuaranteeCount={canViewGuaranteeQueue ? unresolvedGuaranteeItems.length : undefined}
                 unresolvedGuaranteeLoading={unresolvedGuaranteeLoading}
+                rightSlot={
+                  <>
+                    <div className="calendar-date-nav" role="group" aria-label="Navigasi tanggal Tape Chart">
+                      <button type="button" onClick={() => shiftDays(-1)}>‹ 1 Hari</button>
+                      <button type="button" className="calendar-date-nav__today" onClick={goToday}>Hari Ini</button>
+                      <button type="button" onClick={() => shiftDays(1)}>1 Hari ›</button>
+                    </div>
+                    <button
+                      onClick={() => {
+                        const targetDt = hotelDateToLocalDate(kpiSelectedDate) || anchorDate;
+                        setCalendarViewDate(targetDt);
+                        setCalendarSelectedDate(kpiSelectedDate || localDateISO(anchorDate));
+                        setCalendarOpen(true);
+                      }}
+                      className="calendar-month-picker"
+                      title="Pilih tanggal kalender & KPI"
+                    >
+                      <span className="text-base">📅</span>
+                      <span>
+                        {(hotelDateToLocalDate(kpiSelectedDate) || anchorDate).toLocaleDateString('id-ID', {
+                          day: 'numeric',
+                          month: 'long',
+                        })}
+                      </span>
+                    </button>
+                  </>
+                }
               />
 
               {canViewGuaranteeQueue && showUnresolvedGuarantees && (
@@ -4267,17 +4486,30 @@ function AppContent() {
               )}
 
               <div className="overflow-x-auto calendar-grid-shell">
-                <table className="w-full border-collapse text-xs" style={{ tableLayout: 'fixed' }}>
+                <table
+                  className="border-collapse text-xs"
+                  style={{
+                    tableLayout: 'fixed',
+                    width: `${220 + days.length * 145}px`,
+                    minWidth: '100%',
+                  }}
+                >
                   <thead>
                     <tr className="bg-gray-100 border calendar-header-row">
                       <th className="p-3 border text-left calendar-sticky-corner" style={{ width: '220px', minWidth: '220px' }}>Kamar</th>
                       {days.map((d) => {
                         const todayIso = getOperationalDateKey();
                         const isToday = d.date === todayIso;
+                        const isSelectedKpiDate = d.date === kpiSelectedDate;
                         return (
                           <th
                             key={d.date}
-                            className={`header-date-cell calendar-sticky-header ${isToday ? 'header-date-cell--today' : ''}`}
+                            onClick={() => setKpiSelectedDate(d.date)}
+                            title={`Klik untuk melihat ringkasan & ketersediaan tanggal ${d.date}`}
+                            style={{ width: '145px', minWidth: '145px' }}
+                            className={`header-date-cell calendar-sticky-header cursor-pointer transition-colors ${
+                              isToday ? 'header-date-cell--today' : ''
+                            } ${isSelectedKpiDate && !isToday ? 'bg-emerald-50 ring-2 ring-inset ring-emerald-500/70' : ''}`}
                           >
                             <div className="day-header-label">{d.label}</div>
                             <div className={`day-header-number ${isToday ? 'is-today' : ''}`}>{d.raw.getDate()}</div>
@@ -4305,13 +4537,34 @@ function AppContent() {
                             />
                             {!collapsedCalendarGroups.has(group.key) && group.rooms.map((room) => {
                           const masterActive = room.room_type_id !== null && room.room_is_active !== false && room.room_type_is_active !== false;
+                          const rawRoomStatus = String(room.operational_status || room.status || '').toUpperCase();
+                          const hasBlockingFinding = Boolean(room.has_blocking_finding || (room.blocking_findings && room.blocking_findings.length > 0));
+                          const firstFinding = room.blocking_findings?.[0];
+                          const hasActiveOpBlock = Array.isArray(room.operational_blocks) && room.operational_blocks.some((b: any) => String(b?.status || 'ACTIVE').toUpperCase() === 'ACTIVE');
+                          const isRoomMaintenanceOrOoo = rawRoomStatus === 'OUT_OF_ORDER' || rawRoomStatus === 'OUT_OF_SERVICE' || hasBlockingFinding || hasActiveOpBlock;
+                          const maintenanceTooltip = hasBlockingFinding
+                            ? `Maintenance / Kendala: ${firstFinding?.finding_type_label || 'Kendala Kamar'}${firstFinding?.notes ? ` — "${firstFinding.notes}"` : ''} (Check-in Diblokir)`
+                            : rawRoomStatus === 'OUT_OF_ORDER'
+                            ? 'Out of Order (OOO) — Kamar dalam perbaikan'
+                            : rawRoomStatus === 'OUT_OF_SERVICE'
+                            ? 'Out of Service (OOS) — Kamar tidak dijual sementara'
+                            : 'Kamar sedang dalam status Maintenance / OO';
                           return (
                             <tr key={room.id} className={`calendar-room-row border ${masterActive ? '' : 'calendar-room-row--inactive'}`}>
                               <td className="room-cell border font-medium bg-gray-50 text-[12px] text-gray-700 text-center align-middle calendar-sticky-column" style={{ width: '220px', minWidth: '220px' }}>
                                 <div className="room-cell-inner calendar-room-identity">
-                                  <div className="room-name-wrap calendar-room-number-line">
+                                  <div className="room-name-wrap calendar-room-number-line flex items-center gap-1.5 flex-wrap">
                                     <span className="room-dot"></span>
                                     <span className="room-name-text">{room.room_number}</span>
+                                    {isRoomMaintenanceOrOoo && (
+                                      <span
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-bold leading-none shadow-2xs"
+                                        title={maintenanceTooltip}
+                                      >
+                                        <Wrench className="w-2.5 h-2.5 shrink-0 text-rose-700" />
+                                        <span>OO</span>
+                                      </span>
+                                    )}
                                     {!masterActive && <span className="calendar-inactive-badge">Nonaktif</span>}
                                   </div>
                                   <div className="room-status-wrap calendar-room-status">{renderRoomStatusButton(room)}</div>
@@ -4591,12 +4844,12 @@ function AppContent() {
               }}
             />
 
-        {(selectedMenu === 'Transaksi' || selectedMenu === 'Daftar Purchase Order') && propertyId && (
+        {(selectedMenu === 'Transaksi' || selectedMenu === 'Daftar Purchase Order' || selectedMenu === 'Supplier') && propertyId && (
           <TransactionWorkspace
-            key={selectedMenu === 'Daftar Purchase Order' ? 'po-standalone' : 'tx-default'}
-            mode={selectedMenu === 'Daftar Purchase Order' ? 'STANDALONE_PO' : 'DEFAULT'}
+            key={selectedMenu === 'Supplier' ? 'supplier-standalone' : selectedMenu === 'Daftar Purchase Order' ? 'po-standalone' : 'tx-default'}
+            mode={selectedMenu === 'Supplier' ? 'STANDALONE_SUPPLIER' : selectedMenu === 'Daftar Purchase Order' ? 'STANDALONE_PO' : 'DEFAULT'}
             propertyId={propertyId}
-            currentStaffName="Front Desk Staff"
+            currentStaffName={user?.full_name || user?.username || 'Staff'}
             onOpenQuickBooking={() => setCreateResOpen(true)}
             onNavigateToPurchaseOrders={() => setSelectedMenu('Daftar Purchase Order')}
             reservations={transactionReservations}
@@ -4679,6 +4932,18 @@ function AppContent() {
           />
         )}
 
+        {selectedMenu === 'Voucher Pembayaran' && (
+          <PaymentVoucherWorkspace
+            propertyId={propertyId}
+            propertyName={properties.find((p: any) => p.id === propertyId)?.name || 'OAK LAWANG HIMS'}
+            onNavigateToAkuntansi={
+              isNavAllowed(effectiveAccess?.effective, 'Akuntansi')
+                ? () => handleSelectMenu('Akuntansi')
+                : undefined
+            }
+          />
+        )}
+
         {selectedMenu === 'Akuntansi' && (
           <LaporanWorkspace key="akuntansi-standalone" mode="AKUNTANSI" propertyId={propertyId} />
         )}
@@ -4757,7 +5022,7 @@ function AppContent() {
           />
         )}
 
-        {selectedMenu === 'Analisis Food Cost' && propertyId !== null && (
+        {(selectedMenu === 'Analisis Food Cost' || selectedMenu === 'Kalkulator HPP Otomatis') && propertyId !== null && (
           <FoodCostOverviewSection
             propertyId={propertyId}
           />
@@ -4793,6 +5058,28 @@ function AppContent() {
             onFeatureFlagUpdated={(featureKey, enabled) => setPropertyFeatures(prev => ({ ...prev, [featureKey]: enabled }))}
           />
         )}
+
+        {selectedMenu === 'Log Aktivitas' && (
+          <ActivityLogWorkspace
+            propertyId={propertyId ?? 1}
+            propertyName={properties.find((p: any) => p.id === propertyId)?.name || 'OAK LAWANG'}
+            currentUserName={user?.full_name || user?.username}
+            currentUserRole={user?.role}
+          />
+        )}
+
+        {selectedMenu === 'DOKU' && (
+          <DokuWorkspace
+            propertyId={propertyId ?? 1}
+            propertyName={properties.find((p: any) => p.id === propertyId)?.name || 'OAK LAWANG'}
+            authFetch={authFetch}
+          />
+        )}
+
+        {selectedMenu === 'Pusat Bantuan' && (
+          <HelpCenterWorkspace currentUserRole={user?.role} />
+        )}
+          </Suspense>
         </main>
       </div>
 
@@ -4817,9 +5104,13 @@ function AppContent() {
         guestNameInitial={posModalGuestName}
         roomNumberInitial={posModalRoomNumber}
         onOrderCreated={(order) => {
+          if (order && order.id) {
+            setPosOrders((prev) => [order, ...prev.filter((o: any) => Number(o.id) !== Number(order.id))]);
+          }
           const resId = order?.reservation_id ?? null;
           setPosOrdersRefreshReservationId(resId);
           setPosOrdersRefreshVersion((v) => v + 1);
+          void refreshPosOrdersOnly(posModalPropertyId ?? propertyId);
         }}
         onOrderEdited={(edited) => {
           // POS-EDIT-1B.4: setelah PUT edit sukses, bump refresh panel reservasi
@@ -4828,6 +5119,7 @@ function AppContent() {
           const resId = edited?.reservationId ?? null;
           setPosOrdersRefreshReservationId(resId);
           setPosOrdersRefreshVersion((v) => v + 1);
+          void refreshPosOrdersOnly(posModalPropertyId ?? propertyId);
         }}
         canPickGuest={canPickGuest}
         onRequestPending={(pending) => { posRequestPendingRef.current = pending; }}
@@ -4853,7 +5145,14 @@ function AppContent() {
             // untuk diteruskan ke PosWorkspace → status lokal PAID.
             const ctx = posCashPaymentContext;
             if (ctx) {
-              setPaidPosOrder({ propertyId: ctx.propertyId, orderId: ctx.orderId });
+              const effectiveOrderId = (result as any)?.orderId || (result as any)?.settlement?.pos_order_id || ctx.orderId;
+              setPaidPosOrder({ propertyId: ctx.propertyId, orderId: effectiveOrderId });
+              setPosOrders((prev) =>
+                prev.map((o: any) =>
+                  Number(o.id) === Number(effectiveOrderId) ? { ...o, status: 'PAID' } : o
+                )
+              );
+              void refreshPosOrdersOnly(ctx.propertyId);
             }
             // Refresh panel reservasi sesuai reservationId pada context pembayaran.
             const resId = ctx?.reservationId ?? null;
@@ -4867,6 +5166,7 @@ function AppContent() {
             const resId = posCashPaymentContext?.reservationId ?? null;
             setPosOrdersRefreshReservationId(resId);
             setPosOrdersRefreshVersion((v) => v + 1);
+            void refreshPosOrdersOnly(posCashPaymentContext?.propertyId ?? propertyId);
           }}
         />
       )}
@@ -4971,6 +5271,20 @@ function AppContent() {
                   ))}
                 </div>
               </div>
+            ) : selectedCheckoutInspection.status === 'DONE' && selectedCheckoutInspection.inspection_result === 'ISSUE_FOUND' ? (
+              <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 text-xs space-y-1 text-rose-900">
+                <div className="flex justify-between font-bold">
+                  <span>⚠ Temuan: {selectedCheckoutInspection.issue_type || 'Kendala Kamar'}</span>
+                  {selectedCheckoutInspection.estimated_charge && Number(selectedCheckoutInspection.estimated_charge) > 0 && (
+                    <span className="font-mono text-rose-800">
+                      Rp {Number(selectedCheckoutInspection.estimated_charge).toLocaleString('id-ID')}
+                    </span>
+                  )}
+                </div>
+                {selectedCheckoutInspection.issue_note && (
+                  <div className="text-rose-800">{selectedCheckoutInspection.issue_note}</div>
+                )}
+              </div>
             ) : selectedCheckoutInspection.status === 'DONE' ? (
               <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
                 <span className="text-base font-bold text-emerald-700">✓</span>
@@ -4982,6 +5296,39 @@ function AppContent() {
                 </div>
               </div>
             ) : null}
+
+            {/* Konfirmasi & Penagihan Minibar (Front Office) */}
+            {selectedCheckoutInspection.status === 'DONE' &&
+              (selectedCheckoutInspection.issue_type === 'MINIBAR' ||
+                (Array.isArray(selectedCheckoutInspection.minibar_items_json) &&
+                  selectedCheckoutInspection.minibar_items_json.length > 0)) && (
+                <MinibarCheckoutConfirmationCard
+                  propertyId={propertyId || Number(selectedCheckoutInspection.property_id) || 1}
+                  taskId={Number(selectedCheckoutInspection.id)}
+                  reservationId={selectedCheckoutInspection.reservation_id ? Number(selectedCheckoutInspection.reservation_id) : null}
+                  roomNumber={selectedCheckoutInspection.room_number}
+                  initialItems={selectedCheckoutInspection.minibar_items_json}
+                  billingStatus={selectedCheckoutInspection.minibar_billing_status}
+                  billingMeta={selectedCheckoutInspection.minibar_billing_meta}
+                  estimatedCharge={selectedCheckoutInspection.estimated_charge}
+                  issueNote={selectedCheckoutInspection.issue_note}
+                  onConfirmed={async () => {
+                    await fetchOperationsData();
+                    if (propertyId !== null) {
+                      try {
+                        const res = await authFetch(`/api/housekeeping/checkout-inspections?property_id=${propertyId}`);
+                        const list = await res.json();
+                        if (Array.isArray(list)) {
+                          const updated = list.find((item: any) => Number(item.id) === Number(selectedCheckoutInspection.id));
+                          if (updated) setSelectedCheckoutInspection(updated);
+                        }
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }}
+                />
+              )}
 
             {/* Front Office Guidance banner */}
             <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 text-xs text-blue-900 space-y-1">
@@ -5021,9 +5368,10 @@ function AppContent() {
           summaryDrawerType === 'occupancy' ? 'Okupansi Hari Ini' :
           summaryDrawerType === 'booked' ? 'Booked Hari Ini' :
           summaryDrawerType === 'checkin' ? 'Check-in Hari Ini' :
-          summaryDrawerType === 'checkout' ? 'Check-out Hari Ini' :
+          summaryDrawerType === 'checkout' ? 'Check-out Hari Ini & Checkout Check' :
           summaryDrawerType === 'dirty' ? 'Kamar Kotor' :
           summaryDrawerType === 'ready' ? 'Vacant Clean' :
+          summaryDrawerType === 'available' ? 'Available Room' :
           summaryDrawerType === 'inspection' ? 'Pemeriksaan Checkout' :
           summaryDrawerType === 'maintenance' ? 'Maintenance' : ''
         }
@@ -5041,6 +5389,7 @@ function AppContent() {
               summaryDrawerType === 'checkout' ? (dailyKpis?.check_out_today.rooms ?? 0) :
               summaryDrawerType === 'dirty' ? (dailyKpis?.rooms.dirty ?? 0) :
               summaryDrawerType === 'ready' ? (dailyKpis?.rooms.vacant_clean ?? 0) :
+              summaryDrawerType === 'available' ? (dailyKpis?.rooms.available ?? Math.max(0, (dailyKpis?.occupancy.sellable_rooms ?? 0) - (dailyKpis?.occupancy.occupied_rooms ?? 0))) :
               summaryDrawerType === 'inspection' ? (dailyKpis?.checkout_check.pending ?? 0) :
               summaryDrawerType === 'maintenance' ? (dailyKpis?.rooms.maintenance_ooo_oos ?? 0) : 0
         }
@@ -5053,7 +5402,7 @@ function AppContent() {
           summaryDrawerType === 'inspection' ? 'amber' :
           summaryDrawerType === 'maintenance' ? 'amber' :
           summaryDrawerType === 'dirty' ? 'amber' :
-          summaryDrawerType === 'ready' ? 'emerald' : 'slate'
+          summaryDrawerType === 'ready' || summaryDrawerType === 'available' ? 'emerald' : 'slate'
         }
       >
         <DailyKpiDrilldownList
@@ -6135,6 +6484,23 @@ function OccupancyDonut({ value, secondary, occupancyPct }: { value: string; sec
 }
 
 export default function App() {
+  if (typeof window !== 'undefined') {
+    const m = window.location.pathname.match(/^\/order\/room\/([^/?#]+)/i);
+    if (m && m[1]) {
+      return (
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#072418] flex flex-col items-center justify-center text-white px-4">
+              <div className="w-10 h-10 border-4 border-amber-400 border-t-transparent rounded-full animate-spin mb-4" />
+              <p className="text-sm font-medium tracking-wide text-amber-200">Memuat Menu Kamar OAK...</p>
+            </div>
+          }
+        >
+          <RoomOrderPortal qrToken={decodeURIComponent(m[1])} />
+        </Suspense>
+      );
+    }
+  }
   return (
     <AuthProvider>
       <ProtectedRoute>

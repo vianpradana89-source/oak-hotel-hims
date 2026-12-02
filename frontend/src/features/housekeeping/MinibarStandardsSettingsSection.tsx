@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { Lightbulb, Building2, Droplets, Check, Plus, Trash2 } from 'lucide-react';
+import { Lightbulb, Building2, Droplets, Check, Plus, Trash2, Pencil, X } from 'lucide-react';
 import { authenticatedFetch as authFetch } from '../../lib/authenticatedFetch';
 
 interface MinibarStandardsSettingsSectionProps {
@@ -40,6 +40,15 @@ export const MinibarStandardsSettingsSection: React.FC<MinibarStandardsSettingsS
   const [stockingReady, setStockingReady] = useState<boolean>(false);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // State untuk modal klik rincian & sesuaikan Cakupan Tipe Kamar per produk
+  const [coverageModalItem, setCoverageModalItem] = useState<GroupedStandardItem | null>(null);
+  const [selectedCoverageRtIds, setSelectedCoverageRtIds] = useState<number[]>([]);
+  const [savingCoverage, setSavingCoverage] = useState<boolean>(false);
+
+  const isStandardRoomTypeName = useCallback((name: string) => {
+    return /standard/i.test(String(name || ''));
+  }, []);
 
   const loadData = useCallback(async () => {
     if (!propertyId) return;
@@ -132,8 +141,12 @@ export const MinibarStandardsSettingsSection: React.FC<MinibarStandardsSettingsS
       return;
     }
     const isAllRoomTypes = selectedRoomTypeId === 'ALL';
+    const isExcludeStandard = selectedRoomTypeId === 'EXCLUDE_STANDARD';
+    const nonStdRoomTypes = roomTypes.filter((rt) => !isStandardRoomTypeName(rt.name));
     const targetRtName = isAllRoomTypes
       ? `Semua Tipe Kamar (${roomTypes.length} Tipe)`
+      : isExcludeStandard
+      ? `Semua Tipe Kamar Kecuali Standard (${nonStdRoomTypes.length} Tipe)`
       : roomTypes.find((rt) => String(rt.id) === String(selectedRoomTypeId))?.name || 'Tipe Kamar Terpilih';
 
     try {
@@ -148,7 +161,10 @@ export const MinibarStandardsSettingsSection: React.FC<MinibarStandardsSettingsS
           standard_qty: qty,
           item_role: itemRole,
           apply_all_room_types: isAllRoomTypes,
-          room_type_id: isAllRoomTypes ? null : Number(selectedRoomTypeId),
+          exclude_standard_room_types: isExcludeStandard,
+          room_type_ids: isExcludeStandard ? nonStdRoomTypes.map((rt) => rt.id) : null,
+          sync_exact_room_types: isExcludeStandard,
+          room_type_id: isAllRoomTypes || isExcludeStandard ? null : Number(selectedRoomTypeId),
         }),
       });
       const json = await res.json();
@@ -164,6 +180,107 @@ export const MinibarStandardsSettingsSection: React.FC<MinibarStandardsSettingsS
       await loadData();
     } catch (err: any) {
       setFeedback({ type: 'error', text: err.message || 'Gagal menyimpan standar kamar.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openCoverageModal = (item: GroupedStandardItem) => {
+    setCoverageModalItem(item);
+    if (item.is_all_room_types || item.room_type_ids.length === 0) {
+      setSelectedCoverageRtIds(roomTypes.map((rt) => rt.id));
+    } else {
+      setSelectedCoverageRtIds([...item.room_type_ids]);
+    }
+  };
+
+  const toggleCoverageRtId = (rtId: number) => {
+    setSelectedCoverageRtIds((prev) =>
+      prev.includes(rtId) ? prev.filter((id) => id !== rtId) : [...prev, rtId]
+    );
+  };
+
+  const handleSaveCoverageModal = async () => {
+    if (!coverageModalItem) return;
+    if (selectedCoverageRtIds.length === 0) {
+      const confirmDel = window.confirm(
+        `Anda tidak mencentang tipe kamar sama sekali. Apakah Anda ingin menghapus standar produk "${coverageModalItem.item_name}" dari daftar?`
+      );
+      if (!confirmDel) return;
+      await handleDeleteStandard(coverageModalItem.id, true);
+      setCoverageModalItem(null);
+      return;
+    }
+
+    try {
+      setSavingCoverage(true);
+      setFeedback(null);
+      const res = await authFetch('/api/housekeeping/minibar-standards', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          property_id: propertyId,
+          menu_item_id: coverageModalItem.menu_item_id,
+          standard_qty: coverageModalItem.standard_qty,
+          item_role: coverageModalItem.item_role,
+          room_type_ids: selectedCoverageRtIds,
+          sync_exact_room_types: true,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || json.status === 'ERROR') {
+        throw new Error(json.message || 'Gagal menyimpan cakupan tipe kamar.');
+      }
+      const itemName = coverageModalItem.item_name;
+      const count = selectedCoverageRtIds.length;
+      setCoverageModalItem(null);
+      setFeedback({
+        type: 'success',
+        text: `Cakupan tipe kamar untuk "${itemName}" berhasil diperbarui (${count} dari ${roomTypes.length} Tipe Kamar aktif).`,
+      });
+      await loadData();
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err.message || 'Gagal menyimpan cakupan tipe kamar.' });
+    } finally {
+      setSavingCoverage(false);
+    }
+  };
+
+  const handleBulkExcludeStandardRooms = async () => {
+    const stdRts = roomTypes.filter((rt) => isStandardRoomTypeName(rt.name));
+    const stdLabel = stdRts.length > 0 ? stdRts.map((r) => r.name).join(', ') : 'Standard';
+    const confirmed = window.confirm(
+      `Kecualikan tipe kamar Standard (${stdLabel}) dari SELURUH produk Minibar Berbayar?\n\n` +
+        `• Produk Minibar Berbayar akan dihapus dari cakupan kamar ${stdLabel}.\n` +
+        `• Produk Complimentary Gratis (Air Mineral) TETAP berlaku di semua kamar.`
+    );
+    if (!confirmed) return;
+
+    try {
+      setSaving(true);
+      setFeedback(null);
+      const res = await authFetch('/api/housekeeping/minibar-standards/exclude-standard', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          property_id: propertyId,
+          room_type_ids: stdRts.length > 0 ? stdRts.map((r) => r.id) : null,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || json.status === 'ERROR') {
+        throw new Error(json.message || 'Gagal mengecualikan tipe kamar Standard.');
+      }
+      const names = Array.isArray(json.data?.excluded_room_type_names)
+        ? json.data.excluded_room_type_names.join(', ')
+        : stdLabel;
+      setFeedback({
+        type: 'success',
+        text: `Berhasil mengecualikan kamar ${names} dari seluruh produk Minibar Berbayar. Produk Complimentary tetap aktif di semua tipe kamar.`,
+      });
+      await loadData();
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err.message || 'Gagal mengecualikan tipe kamar Standard.' });
     } finally {
       setSaving(false);
     }
@@ -323,6 +440,7 @@ export const MinibarStandardsSettingsSection: React.FC<MinibarStandardsSettingsS
                 className="w-full text-xs bg-white border border-neutral-300 rounded-xl px-3 py-2 text-neutral-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
               >
                 <option value="ALL">✓ Semua Tipe Kamar (Otomatis)</option>
+                <option value="EXCLUDE_STANDARD">✓ Semua Kecuali Standard (Khusus Minibar)</option>
                 {roomTypes.map((rt) => (
                   <option key={rt.id} value={rt.id}>
                     Khusus: {rt.name}
@@ -354,11 +472,25 @@ export const MinibarStandardsSettingsSection: React.FC<MinibarStandardsSettingsS
               </button>
             </div>
           </div>
-          <div className="text-[11px] text-neutral-500 flex items-center gap-1.5">
-            <Lightbulb className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-            <span>
-              <strong>Tips:</strong> Biarkan pilihan <strong>Cakupan Tipe Kamar</strong> pada <strong>&ldquo;Semua Tipe Kamar (Otomatis)&rdquo;</strong> agar cukup 1x simpan langsung berlaku untuk seluruh tipe kamar. Pilih tipe kamar tertentu hanya jika ada kamar dengan isi minibar khusus.
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="text-[11px] text-neutral-500 flex items-center gap-1.5">
+              <Lightbulb className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span>
+                <strong>Tips:</strong> Klik langsung badge pada kolom <strong>Cakupan Tipe Kamar</strong> di tabel bawah untuk melihat rincian tipe kamar dan mengurangi/mengecualikan tipe kamar tertentu.
+              </span>
+            </div>
+            {groupedStandards.some((s) => s.item_role === 'PAID_MINIBAR') &&
+              roomTypes.some((rt) => isStandardRoomTypeName(rt.name)) && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleBulkExcludeStandardRooms}
+                  className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 transition cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5 shrink-0"
+                  title="Kecualikan otomatis kamar Standard dari seluruh produk Minibar Berbayar (Complimentary tetap di semua kamar)"
+                >
+                  <span>⚡ Kecualikan Kamar Standard dari Seluruh Minibar Berbayar</span>
+                </button>
+              )}
           </div>
         </div>
 
@@ -403,15 +535,52 @@ export const MinibarStandardsSettingsSection: React.FC<MinibarStandardsSettingsS
                     </td>
                     <td className="py-2.5 px-3">
                       {std.is_all_room_types ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                          <Check className="w-3 h-3" />
+                        <button
+                          type="button"
+                          onClick={() => openCoverageModal(std)}
+                          title="Klik untuk melihat rincian dan mengurangi tipe kamar"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition cursor-pointer"
+                        >
+                          <Check className="w-3 h-3 shrink-0" />
                           <span>Semua Tipe Kamar ({roomTypes.length} Tipe)</span>
-                        </span>
+                          <Pencil className="w-2.5 h-2.5 text-emerald-700 opacity-80 shrink-0" />
+                        </button>
                       ) : (
                         <div className="flex flex-col items-start gap-1">
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                            Khusus: {std.room_type_names.join(', ') || '1 Tipe Kamar'}
-                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openCoverageModal(std)}
+                            title={`Tipe kamar aktif: ${std.room_type_names.join(', ')}. Klik untuk menyesuaikan.`}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 hover:bg-amber-200/80 text-amber-900 border border-amber-300 transition cursor-pointer text-left"
+                          >
+                            <span>
+                              {(() => {
+                                const excludedRts = roomTypes.filter((rt) => !std.room_type_ids.includes(rt.id));
+                                const allExcludedAreStandard =
+                                  excludedRts.length > 0 &&
+                                  excludedRts.every((rt) => isStandardRoomTypeName(rt.name));
+                                if (allExcludedAreStandard && std.room_type_ids.length > 0) {
+                                  return `${std.room_type_ids.length} dari ${roomTypes.length} Tipe Kamar (Kecuali Standard)`;
+                                }
+                                if (std.room_type_names.length <= 2) {
+                                  return `Khusus: ${std.room_type_names.join(', ') || '1 Tipe Kamar'}`;
+                                }
+                                return `${std.room_type_ids.length} dari ${roomTypes.length} Tipe Kamar`;
+                              })()}
+                            </span>
+                            <Pencil className="w-2.5 h-2.5 text-amber-800 shrink-0" />
+                          </button>
+                          {(() => {
+                            const excludedRts = roomTypes.filter((rt) => !std.room_type_ids.includes(rt.id));
+                            if (excludedRts.length > 0 && excludedRts.length <= 3) {
+                              return (
+                                <span className="text-[10px] text-neutral-500">
+                                  Dikecualikan: {excludedRts.map((r) => r.name).join(', ')}
+                                </span>
+                              );
+                            }
+                            return null;
+                          })()}
                           <button
                             type="button"
                             disabled={saving}
@@ -525,6 +694,133 @@ export const MinibarStandardsSettingsSection: React.FC<MinibarStandardsSettingsS
           </div>
         </div>
       </div>
+
+      {/* Modal Checklist Rincian & Pengurangan Cakupan Tipe Kamar */}
+      {coverageModalItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+          onClick={() => {
+            if (!savingCoverage) setCoverageModalItem(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl max-w-md w-full border border-neutral-200 overflow-hidden flex flex-col max-h-[88vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-[#1b4332] text-white flex items-center justify-between">
+              <div>
+                <div className="text-[10px] uppercase font-bold tracking-wider text-[#d4af37]">
+                  Sesuaikan Cakupan Tipe Kamar
+                </div>
+                <h4 className="text-sm font-extrabold text-white mt-0.5">
+                  {coverageModalItem.item_name}{' '}
+                  <span className="text-xs font-normal text-emerald-200">
+                    ({coverageModalItem.standard_qty} {coverageModalItem.base_unit_code})
+                  </span>
+                </h4>
+              </div>
+              <button
+                type="button"
+                disabled={savingCoverage}
+                onClick={() => setCoverageModalItem(null)}
+                className="text-emerald-200 hover:text-white p-1 rounded-lg hover:bg-white/10 transition cursor-pointer"
+                aria-label="Tutup"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 overflow-y-auto flex-1">
+              <p className="text-xs text-neutral-600">
+                Hilangkan centang pada tipe kamar yang <strong>tidak memiliki fasilitas ini</strong> (misalnya kamar Standard tanpa minibar), lalu klik <strong>Simpan Cakupan</strong>.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedCoverageRtIds(roomTypes.map((rt) => rt.id))}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 cursor-pointer"
+                >
+                  Pilih Semua ({roomTypes.length} Tipe)
+                </button>
+                {roomTypes.some((rt) => isStandardRoomTypeName(rt.name)) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedCoverageRtIds(
+                        roomTypes.filter((rt) => !isStandardRoomTypeName(rt.name)).map((rt) => rt.id)
+                      )
+                    }
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 cursor-pointer"
+                  >
+                    ⚡ Kecualikan Tipe Standard
+                  </button>
+                )}
+              </div>
+
+              <div className="border border-neutral-200 rounded-xl divide-y divide-neutral-100 overflow-hidden">
+                {roomTypes.map((rt) => {
+                  const checked = selectedCoverageRtIds.includes(rt.id);
+                  const isStd = isStandardRoomTypeName(rt.name);
+                  return (
+                    <label
+                      key={rt.id}
+                      className={`flex items-center justify-between px-3.5 py-2.5 text-xs cursor-pointer transition select-none ${
+                        checked ? 'bg-white hover:bg-emerald-50/40' : 'bg-neutral-50/80 text-neutral-400 hover:bg-neutral-100/70'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleCoverageRtId(rt.id)}
+                          className="h-4 w-4 rounded border-neutral-300 text-[#1b4332] focus:ring-emerald-600 cursor-pointer"
+                        />
+                        <span className={`font-semibold ${checked ? 'text-neutral-900' : 'line-through text-neutral-400'}`}>
+                          {rt.name}
+                        </span>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          checked
+                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                            : 'bg-rose-50 text-rose-700 border border-rose-200'
+                        }`}
+                      >
+                        {checked ? 'Aktif' : isStd ? 'Dikecualikan (Non-Minibar)' : 'Dikecualikan'}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-neutral-50 border-t border-neutral-200 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-neutral-600">
+                Terpilih: <strong>{selectedCoverageRtIds.length}</strong> dari <strong>{roomTypes.length}</strong> Tipe Kamar
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingCoverage}
+                  onClick={() => setCoverageModalItem(null)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold text-neutral-700 bg-white border border-neutral-300 hover:bg-neutral-100 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={savingCoverage}
+                  onClick={handleSaveCoverageModal}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-[#1b4332] hover:bg-[#143326] shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {savingCoverage ? 'Menyimpan...' : 'Simpan Cakupan'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

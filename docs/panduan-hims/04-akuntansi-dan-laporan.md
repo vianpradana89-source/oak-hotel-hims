@@ -215,13 +215,27 @@ Khusus untuk menampung dan merekonsiliasi pembayaran reservasi dari platform age
 
 ---
 
-#### 2.5.1 Pengelolaan Aset Tetap & Perhitungan Otomatis Sesuai Pencarian
+#### 2.5.1 Pengelolaan Aset Tetap, Tampilan Grup Ringkas, & Siklus Hidup Aset Standar Hotel
 Sub-Tampilan: **Aset**
 
-1. **Pencarian & Perhitungan Jumlah serta Nilai Aset Dinamis**:
-   - Ketik kata kunci pada kolom **Cari kode, nama, merek, no seri...** (contoh: ketik `kursi`, `meja`, `sofa`, atau `cctv`) atau pilih filter **Kategori**, **Lokasi Penyimpanan**, dan **Merek**.
-   - Sistem secara otomatis menghitung dan menampilkan **jumlah barang yang cocok** (misal: berapa unit kursi yang ditemukan) beserta **Total Harga Beli** dan **Total Nilai Aset Saat Ini** sesuai hasil pencarian tersebut pada bagian judul atas, kotak ringkasan pencarian, dan baris total di bawah tabel.
-2. **Pengaturan Jumlah Baris Tampilan (`Baris: 30 / 50 / 100 / Semua`)**:
+1. **Mode Ringkas (Tergrup) vs Mode Rincian (Satuan)**:
+   - **Mode Ringkas**: Aset dengan **Nama Barang, Kategori, Merek, dan Lokasi Penyimpanan** yang sama secara otomatis dirangkum ke dalam 1 baris ringkas lengkap dengan lencana **Jumlah (Qty)** (misalnya: `2 Unit`) dan rentang kode aset (contoh: `AT.PLH.0451 s/d AT.PLH.0452`).
+   - Klik tombol **`[X Unit ▼]`** atau **`Rincian`** pada baris grup untuk membuka daftar unit satuan di bawahnya lengkap dengan kode aset masing-masing.
+   - Di sebelah tombol **`Rincian`**, tersedia tombol **Hapus Seluruh Grup** (ikon tempat sampah merah) untuk menghapus seluruh unit dalam satu grup aset sekaligus dengan 1 kali konfirmasi apabila terjadi kesalahan input.
+   - **Mode Rincian**: Menampilkan seluruh unit aset satu per satu per baris.
+2. **Tambah Aset Sekaligus (*Batch Multi-Add*) & Penomoran Kode Otomatis Anti-Bentrok**:
+   - Saat menekan tombol **+ Tambah Aset**, staf dapat mengisi kolom **Jumlah (Qty Unit)** (misalnya `10` unit kursi). Sistem secara otomatis membuatkan kode aset unik berurutan yang belum terpakai pada prefix kategori terkait dan menolak penyimpanan apabila ada kode aset yang sudah dimiliki barang lain.
+3. **Siklus Hidup & Mutasi Status Aset Standar Hotel**:
+   - Gunakan tab filter status di atas tabel (**Aktif**, **Dalam Servis**, **Rusak / Afkir**, **Terjual**, **Hilang**, **Semua Status**) agar tabel utama tetap bersih dan hanya menampilkan aset operasional aktif secara bawaan.
+   - Klik tombol **Status** pada baris unit aset untuk mencatat perubahan kondisi:
+     - **Aktif (Operasional)** & **Dalam Perbaikan / Servis**: Tetap dihitung dalam nilai **Akun 12000 - Aset Tetap** di Neraca.
+     - **Rusak Berat / Afkir**: Mencatat alasan / Nomor Berita Acara (BAP) dan otomatis mengeluarkan nilai aset dari Neraca tanpa menghapus jejak historis.
+     - **Dijual (Barang Bekas)**: Mencatat harga jual dan rekening/kas penerima; nilai aset otomatis dikeluarkan dari Neraca dan uang hasil penjualan otomatis tercatat masuk ke **Kas/Bank** serta **Jurnal Umum**.
+     - **Hilang (Selisih Opname)**: Mencatat keterangan investigasi atau klaim kehilangan saat opname fisik.
+4. **Pencarian & Perhitungan Jumlah serta Nilai Aset Dinamis**:
+   - Ketik kata kunci pada kolom **Cari kode, nama, merek, no seri...** atau pilih filter **Kategori**, **Lokasi Penyimpanan**, dan **Merek**.
+   - Sistem secara otomatis menghitung dan menampilkan **jumlah unit dan grup yang cocok** beserta **Total Harga Beli** dan **Total Nilai Aset Saat Ini** sesuai hasil pencarian tersebut.
+5. **Pengaturan Jumlah Baris Tampilan (`Baris: 30 / 50 / 100 / Semua`)**:
    - Gunakan pemilih **Baris** di sisi kanan bar filter untuk menampilkan `30`, `50`, `100`, atau `Semua` data aset sekaligus, lengkap dengan navigasi halaman **Sebelumnya / Berikutnya**.
 
 ---
@@ -283,8 +297,8 @@ Menyajikan statistik penjualan kamar secara mendalam untuk keperluan *Revenue Ma
 ##### Sub-Tampilan Kinerja Kamar:
 1. **Ringkasan KPI & Metrik Finansial**:
    - Kartu Metrik: **Tingkat Hunian (Occupancy %)**, **Pendapatan Kamar (Room Revenue)**, **ADR**, dan **RevPAR**.
-2. **Tren Kinerja Harian**:
-   - Tabel kronologis tanggal demi tanggal yang memperlihatkan naik-turunnya jumlah kamar terisi, tamu check-in/check-out, pendapatan harian, dan rata-rata harga sewa per malam.
+2. **Tren Kinerja Harian & Rekaman Kamar OO / Kendala Maintenance**:
+   - Tabel kronologis tanggal demi tanggal yang memperlihatkan naik-turunnya jumlah kamar fisik (*Gross*), kamar blokir **OOO / OOS** (mencakup blokir manual *Set Kamar OO* maupun temuan **Kendala & Maintenance Kamar** dari Housekeeping Mobile yang memblokir kesiapan kamar), kamar siap jual (*Sellable*), kamar terjual, serta persentase okupansi harian.
 3. **Occupancy per Tipe Kamar**:
    - Membandingkan tipe kamar mana yang paling diminati tamu (misal: *Deluxe King*, *Standard Twin*, *Executive Suite*) untuk evaluasi alokasi harga dan promosi.
 
@@ -319,10 +333,16 @@ Header Tab Penjualan dilengkapi 8 kartu indikator finansial:
 > Nilai *Jumlah Bayar* dan *Sisa Piutang* selalu klop secara matematis dengan *Net Tagihan*.
 > - **Sinkronisasi Status Pesanan POS & Folio**: Pesanan F&B POS yang dibebankan ke kamar (*Billed to Room*) otomatis berstatus **Selesai (Hijau)** saat tamu melunasi pesanan via QRIS/Tunai/Transfer di kasir atau saat tamu menyelesaikan proses Check-Out di Front Office.
 > - **Warna Status Transaksi**: **Selesai / CO** (*Hijau*), **CI / Menginap** (*Biru*), **Sebagian / PARTIAL** (*Kuning*), dan **Belum Bayar** (*Merah*).
+> - **Thumbnail Gambar Bukti Bayar**: Pada tabel **Laporan Rincian Penjualan**, **Laporan Penjualan Kamar**, dan **Laporan Penjualan Item**, kolom **Bukti Bayar** menampilkan **gambar kecil (thumbnail)** langsung dari file foto bukti pembayaran/transfer yang diunggah. Klik pada gambar kecil tersebut untuk membuka tampilan *preview* ukuran penuh atau mengunduh file bukti bayar. Untuk transaksi tanpa file unggahan (seperti *OTA Collect*), kolom menampilkan tanda `-`.
 
-##### ATURAN EMAS: Perbedaan Laporan Penjualan Minibar vs POS Walk-In
+##### ATURAN EMAS: Pemisahan Otomatis Paket Sarapan Kamar (`With Breakfast`), Minibar, dan POS Walk-In
 > [!IMPORTANT]
-> **Pemisahan Sumber Transaksi Minibar**:
+> **1. Alokasi Otomatis Paket Sarapan Kamar (`With Breakfast / - BF`) ke Laporan F&B & Pemotongan Stok Dapur (`KCH`)**:
+> - Apabila tamu memesan kamar dengan **Rate Plan With Breakfast (`- BF` / `WB`)**, sistem secara otomatis memisahkan nilai paket sarapan (selisih tarif `With Breakfast` dikurangi tarif `Room Only`, misalnya Rp 50.000–Rp 110.000/malam sesuai tipe kamar) dari **Laporan Penjualan Kamar** dan memasukkannya ke **Laporan Penjualan Item / POS (Kategori `BREAKFAST`)** tanpa perlu input ulang di kasir POS dan tanpa perhitungan ganda (*zero double-counting*).
+> - Setiap menu sarapan yang dipilih tamu (`BF NASI GORENG`, `BF BAKMI GORENG`, `BF OMELET`, `BF POTONGAN BUAH`) memiliki resep bahan baku (**BOM**) yang memotong stok bahan baku di **Gudang Kitchen (`KCH`)** secara otomatis saat reservasi berstatus **Check-In / Check-Out**, serta mencatat nilai **HPP** dan **Laba (Profit)** secara akurat di **Laporan Penjualan Item**.
+> - Pada menu **Master Barang & Produk** serta **Master Kamar &rarr; Rate Plan**, tersedia penanda khusus (**`🏨 Tertaut: Rate Plan Kamar With Breakfast (WB / BF)`** dan **`🍽️ Auto Split F&B & Resep Kategori BREAKFAST`**) sebagai informasi keterkaitan otomatis.
+>
+> **2. Pemisahan Sumber Transaksi Minibar**:
 > 1. **Laporan Penjualan Minibar**:
 >    - HANYA menampilkan produk minibar yang **benar-benar dikonsumsi tamu di dalam kamar** (dilaporkan oleh tim Housekeeping saat pemeriksaan kamar pre-checkout dan ditagihkan ke Folio Kamar tamu).
 >    - Contoh: Tamu kamar 304 meminum 1 Collagena dan 1 Susu Kurma dari kulkas kamar.
@@ -352,7 +372,7 @@ Tab: **Metode Bayar**
 Tab ini adalah instrumen wajib yang digunakan oleh Kasir Front Office, Kasir Resto, dan Staf Accounting saat serah terima pergantian shift (*Shift Handover*) maupun penutupan kasir malam.
 
 ##### Cara Membaca & Merekonsiliasi Data Metode Bayar:
-Layar menampilkan kartu total penerimaan yang dikelompokkan berdasarkan cara bayar:
+Layar menampilkan banner **Grand Total Penjualan & Pemasukan (Semua Metode)** yang sinkron 100% dengan **Total Penjualan** pada **Tab Keseluruhan** (`Booking Kamar + POS, F&B & Minibar + Pemasukan Lain`), serta kartu rincian per metode pembayaran (tidak menjumlahkan uang keluar pembelian/pengeluaran ke dalam total penjualan, melainkan menampilkannya secara terpisah sebagai **Info Uang Keluar (Beli/Biaya)**):
 - **Cash (Tunai)**: Jumlah uang kertas dan koin fisik yang wajib ada di dalam laci kasir brankas.
 - **EDC BCA / Mandiri / BRI (Kartu Debit & Kredit)**: Total nominal yang tercatat pada struk rangkuman gesek (*Audit Report / Settlement EDC*).
 - **Transfer Bank**: Penerimaan dana yang harus dicocokkan dengan mutasi rekening koran bank (*Internet Banking*).

@@ -18,6 +18,7 @@ import { createRoomOperationalBlocksRouter } from './domains/roomBlocks/roomOper
 import { createGuestsRouter, createReservationGuestsRouter } from './domains/guests/guestsRouter';
 import { createGuestCommunicationRouter } from './domains/guests/guestCommunicationRouter';
 import { normalizeDigitsOnly, syncPrimaryGuestFromReservation } from './domains/guests/guestService';
+import { triggerAutoCheckinWelcomeIfEnabled } from './domains/guests/waGatewayService';
 import { createPropertiesRouter } from './domains/properties/propertiesRouter';
 import { createPropertyBrandingRouter } from './domains/propertyBranding/propertyBrandingRouter';
 import { parsePropertyId, assertRoomBelongsToProperty } from './domains/roomMaster/roomMasterService';
@@ -36,7 +37,7 @@ import {
 import { reconcileCanonicalAvailability } from './domains/inventory/canonicalReconciliation';
 import { addHotelDays, enumerateHotelDates, hotelDateFromInstant, hotelDateKey, normalizeHotelDate } from './utils/hotelDate';
 import { DayUseIntervalError, validateDayUseInterval } from './utils/dayUseInterval';
-import { payPosOrderCash, payPosOrder, PosSettlementError, POS_SUPPORTED_METHODS } from './domains/pos/posSettlementService';
+import { payPosOrderCash, payPosOrder, PosSettlementError, POS_SUPPORTED_METHODS, PosMethodSpecificInput } from './domains/pos/posSettlementService';
 import { postPosOrderToRoomFolio, PosRoomChargeError } from './domains/pos/posRoomChargeService';
 import { resolvePropertyTimezone } from './utils/propertyTimezone';
 import {
@@ -82,6 +83,7 @@ import { createHousekeepingRouter } from './domains/housekeeping/housekeepingRou
 import { ensureDirtyRoomCleaningTask, ensureCheckoutRoomCleaningTask, getPropertyHousekeepingSettings } from './domains/housekeeping/housekeepingService';
 import { createAttendanceRouter } from './domains/attendance/attendanceRouter';
 import { createHrdRouter } from './domains/hrd/hrdRouter';
+import { getComplimentaryEligibleEmployees } from './domains/hrd/hrdService';
 import { createEmployeeMobileRouter } from './domains/employeeMobile/employeeMobileRouter';
 import { createScheduleRouter } from './domains/schedule/scheduleRouter';
 import { createFeatureRouter } from './domains/features/featureRouter';
@@ -93,10 +95,20 @@ import {
 import { createPricingRouter } from './domains/pricing/pricingRouter';
 import { calculatePriceQuote, createReservationRateSnapshots } from './domains/pricing/pricingService';
 import {
+  getBreakfastCatalogItems,
+  normalizeBreakfastSelectionItems,
+  normalizeBreakfastPackageMeta,
+  saveReservationBreakfastSelection,
+  syncReservationBreakfastInventoryDeduction,
+  syncReservationExtraBreakfastFolio,
+  updateBreakfastCatalogOption
+} from './domains/reservations/breakfastPackageService';
+import {
   CANONICAL_PRICE_QUOTE_FAILED,
   CanonicalPriceQuoteError,
   applyManualOverrideToQuote,
   commercialNetTotal,
+  normalizeQuoteToCommercialRoomGross,
   resolveAuthoritativeRoomGross
 } from './domains/pricing/bookingPricingAuthority';
 import type { PriceQuoteResult } from './domains/pricing/pricingTypes';
@@ -115,6 +127,7 @@ import { createPropertyRegistrationFormTermsRouter } from './domains/registratio
 import { createRegionMasterRouter } from './domains/regionMaster/regionMasterRouter';
 import { persistIdentityDocument } from './domains/identity/identityDocumentStorageService';
 import { addRoomToBooking } from './domains/reservations/addRoomService';
+import { restoreAllReservationEffectsOnCancelOrVoid } from './domains/reservations/reservationCancellationRestoreService';
 import {
   createPendingIdentityDocumentUpload,
   resolveAuthoritativeIdentityPropertyId
@@ -168,7 +181,7 @@ import { releaseReservationInventoryForCheckout } from './domains/reservations/r
 import { createReservationCheckoutHandler } from './domains/reservations/reservationCheckoutHandler';
 import { createPosOrderCreateHandler } from './domains/pos/posOrderCreateHandler';
 import { createPosOrderStatusHandler } from './domains/pos/posOrderStatusHandler';
-import { createPosOrderDeleteHandler } from './domains/pos/posOrderDeleteHandler';
+import { createPosOrderDeleteHandler, createPosBatchVoidOpenOrdersHandler } from './domains/pos/posOrderDeleteHandler';
 import { createPosOrderDetailHandler } from './domains/pos/posOrderDetailHandler';
 import { createPosOrderUpdateHandler } from './domains/pos/posOrderUpdateHandler';
 import { createPosReceiptHandler } from './domains/pos/posReceiptHandler';
@@ -188,6 +201,10 @@ import { seedSuperAdmin } from './domains/auth/authService';
 import { createUsersRouter } from './domains/users/usersRouter';
 import { createRolePermissionsRouter } from './domains/settings/rolePermissionsRouter';
 import { createAccessControlRouter } from './domains/settings/accessControlRouter';
+import { createHelpRouter } from './domains/help/helpRouter';
+import { createActivityLogRouter } from './domains/activityLogs/activityLogRouter';
+import { createActivityLogMiddleware } from './domains/activityLogs/activityLogService';
+import { createHppCalculatorRouter } from './domains/pos/hppCalculatorRouter';
 import { createOperationalAccessGuard } from './domains/settings/operationalAccessGuard';
 import { hasAnyEffectivePermission } from './domains/settings/accessControlService';
 import {
@@ -198,6 +215,7 @@ import {
   createPosMenuItemCreateHandler,
   createPosMenuItemsBulkImportHandler,
   createPosMenuItemDeactivateHandler,
+  createPosMenuItemsBulkDeleteHandler,
   MAX_PRODUCT_PHOTO_BYTES,
   createProductPhotoUploadHandler,
   createProductPhotoDeleteHandler,
@@ -211,6 +229,9 @@ import {
   createStockLocationListHandler,
   createStockLocationCreateHandler,
   createStockLocationPatchHandler,
+  getPropertyCanonicalUnits,
+  createCustomUnitsGetHandler,
+  createCustomUnitsSaveHandler,
 } from './domains/pos/productMasterStage1';
 
 import {
@@ -220,6 +241,8 @@ import {
   createPurchaseReceiptsQueryHandler,
   createStockAdjustmentHandler,
   createStockAdjustmentsQueryHandler,
+  createStockAdjustmentReasonsGetHandler,
+  createStockAdjustmentReasonsSaveHandler,
   createStockOpnameHandler,
   createStockOpnamesQueryHandler,
   createStockTransferHandler,
@@ -259,6 +282,8 @@ import {
   createPosPurchaseTransactionReceivablePreviewHandler,
 } from './domains/pos/posPurchaseOrderHandlers';
 import { createFoodCostHandlers } from './domains/pos/posFoodCostHandlers';
+import { createDokuRouter, createPublicRoomOrderAndWebhookRouter } from './domains/doku/dokuRouter';
+import { ensureDokuSchema } from './domains/doku/dokuService';
 
 
 const app: any = express();
@@ -266,9 +291,19 @@ const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || 'http://localhost:51
   .split(',')
   .map((o) => o.trim())
   .filter(Boolean);
+
+const isAllowedCorsOrigin = (origin: string): boolean => {
+  if (!origin) return true;
+  if (allowedOrigins.includes(origin)) return true;
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return true;
+  if (/^https:\/\/.*\.run\.app$/.test(origin)) return true;
+  if (/^https:\/\/([a-zA-Z0-9-]+\.)*oaklawang\.com$/.test(origin)) return true;
+  return false;
+};
+
 app.use(cors({
   origin: (origin, callback) => {
-    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    if (!origin || isAllowedCorsOrigin(origin)) return callback(null, true);
     callback(new Error('Not allowed by CORS'));
   },
   credentials: false,
@@ -288,7 +323,20 @@ const frontendDist = process.env.FRONTEND_DIST_DIR
     : path.resolve(__dirname, '../frontend/dist');
 
 if (fs.existsSync(frontendDist)) {
-  app.use(express.static(frontendDist));
+  app.use(
+    express.static(frontendDist, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+          res.setHeader('Pragma', 'no-cache');
+          res.setHeader('Expires', '0');
+        } else if (filePath.includes(path.sep + 'assets' + path.sep) || filePath.includes('/assets/')) {
+          // Hashed static assets produced by Vite (e.g. index-d8f92a.js) are immutable
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
+    })
+  );
 }
 
 const memoryUpload = multer({
@@ -544,6 +592,9 @@ function globalIdempotencyCacheBody(poolOverride?: any) {
 app.use(async (req, res, next) => {
   // Only for mutating methods
   if (!['POST','PUT','PATCH','DELETE'].includes(req.method)) return next();
+  // Bypass cache global untuk rute Kalkulator HPP AI & Sync Harga Pasar agar analisis selalu fresh
+  if (req.path.startsWith('/api/pos/hpp-calculator')) return next();
+  if (req.path.startsWith('/api/doku') || req.path.startsWith('/api/public/room-order') || req.path.startsWith('/api/webhooks/doku')) return next();
   // Bypass cache global HANYA untuk POST /api/pos/orders:
   // Dedup POS ditangani di domain (unique partial index di pos_orders + replay
   // dari data order tersimpan). Cache global (idempotency_keys) tidak diaktifkan
@@ -613,6 +664,7 @@ const pool = new Pool({
 __oakGlobalPoolRef = pool;
 
 app.use(createOperationalAccessGuard(pool));
+app.use(createActivityLogMiddleware(pool));
 
 // Simple SSE clients registry - property-scoped
 const sseClients = new Map<number, Array<{ res: import('express').Response; lastActivity: number }>>();
@@ -743,6 +795,7 @@ async function startServer() {
     await ensureBookingCreateRequestsSchema(pool);
     await ensureInventoryTahapAR1Schema(pool);
   }
+  await ensureDokuSchema(pool);
   await seedSuperAdmin(pool);
   const sweepSummary = await sweepExpiredLocks();
   const reconciliation = await reconcileCanonicalAvailability(pool);
@@ -2200,6 +2253,8 @@ async function createCanonicalBooking(
         submittedDiscountPercent: useGlobalDiscount ? 0 : (child.discount_percent ?? child.discountPercent),
         submittedDiscountAmount: useGlobalDiscount ? 0 : (child.discount_amount ?? child.discountAmount),
         submittedDiscountReason: useGlobalDiscount ? null : (child.discount_reason || child.discountReason || bookingPayload.discount_reason),
+        breakfastItems: normalizeBreakfastSelectionItems(child.breakfast_items ?? child.breakfastItems),
+        breakfastPackageMeta: normalizeBreakfastPackageMeta(child.breakfast_package_meta ?? child.breakfastPackageMeta),
         canonicalQuote: null as PriceQuoteResult | null
       });
     }
@@ -2349,14 +2404,14 @@ async function createCanonicalBooking(
     for (const child of normalizedChildren) {
       let quote: PriceQuoteResult | null = null;
       try {
-        quote = await calculatePriceQuote(client, {
+        quote = normalizeQuoteToCommercialRoomGross(await calculatePriceQuote(client, {
           property_id: bookingPropertyId,
           room_type_id: child.roomTypeId!,
           rate_plan_id: child.ratePlanId || undefined,
           check_in: child.checkIn,
           check_out: child.checkOut,
           stay_type: child.stayType
-        });
+        }));
         child.canonicalQuote = quote;
       } catch (quoteErr: any) {
         child.canonicalQuote = null;
@@ -2384,7 +2439,8 @@ async function createCanonicalBooking(
         throw err;
       }
       child.subtotalAmount = child.roomGross;
-      child.discountBase = Number(child.roomGross || 0) + Number(child.stayGross || 0);
+      const extraBfGross = Math.max(0, Number(child.breakfastPackageMeta?.extra_charge_total || 0));
+      child.discountBase = Number(child.roomGross || 0) + Number(child.stayGross || 0) + extraBfGross;
     }
 
     normalizedChildren.sort((a, b) => a.index - b.index);
@@ -2457,14 +2513,15 @@ async function createCanonicalBooking(
             discountReason: childRow.submittedDiscountReason,
             amountPaid: childRow.amountPaid
           });
+          const extraBfGross = Math.max(0, Number(childRow.breakfastPackageMeta?.extra_charge_total || 0));
           childRow.stayGross = rebuilt.stayGross;
-          childRow.discountBase = rebuilt.discountBase;
+          childRow.discountBase = rebuilt.discountBase + extraBfGross;
           childRow.discountAmount = rebuilt.discount;
           childRow.discountPercent = rebuilt.discountPercent;
           childRow.discountType = rebuilt.discountType;
           childRow.discountValue = rebuilt.discountValue;
           childRow.discountReason = rebuilt.reason;
-          childRow.totalPrice = rebuilt.netTotal;
+          childRow.totalPrice = rebuilt.netTotal + extraBfGross;
         } catch (err: any) {
           if (err instanceof ReservationBillingError) {
             throw createHttpError(err.statusCode, `reservations[${childRow.index}]: ${err.message}`, err.code);
@@ -3176,6 +3233,33 @@ async function createCanonicalBooking(
         booking_id: Number(bookingRecord.id),
         stay_sequence: child.index + 1
       });
+
+      if (Array.isArray(child.breakfastItems) && child.breakfastItems.length > 0) {
+        await client.query(
+          `UPDATE reservations SET breakfast_items_json = $1::jsonb WHERE id = $2`,
+          [JSON.stringify(child.breakfastItems), inserted.reservation.id]
+        );
+        insertedChildren[insertedChildren.length - 1].breakfast_items_json = child.breakfastItems;
+      }
+      if (child.breakfastPackageMeta) {
+        await client.query(
+          `UPDATE reservations SET breakfast_package_meta = $1::jsonb WHERE id = $2`,
+          [JSON.stringify(child.breakfastPackageMeta), inserted.reservation.id]
+        );
+        insertedChildren[insertedChildren.length - 1].breakfast_package_meta = child.breakfastPackageMeta;
+        if (
+          Number(child.breakfastPackageMeta.extra_adults || 0) > 0 ||
+          Number(child.breakfastPackageMeta.extra_children || 0) > 0
+        ) {
+          await syncReservationExtraBreakfastFolio(
+            client,
+            inserted.reservation.id,
+            bookingPropertyId,
+            child.breakfastPackageMeta,
+            bookingActor
+          );
+        }
+      }
     }
 
     // ── Unit 3B Step 3: DP receipt — explicit ADVANCE_PAYMENT only ──────────
@@ -3738,6 +3822,50 @@ app.get('/api/reservations', async (req, res) => {
 // the sub-path '/unresolved-guarantees' being captured as ':id' param.
 app.use('/api', createUnresolvedGuaranteeRouter(pool));
 
+app.get('/api/reservations/breakfast-catalog', async (req, res) => {
+  try {
+    const propertyId = Number(req.query.property_id || 1);
+    const items = await getBreakfastCatalogItems(pool, propertyId);
+    return res.json({ status: 'SUCCESS', data: items, items });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal memuat katalog menu sarapan' });
+  }
+});
+
+app.patch('/api/reservations/breakfast-catalog/:productId/toggle', async (req, res) => {
+  try {
+    const productId = Number(req.params.productId);
+    const propertyId = Number(req.body?.property_id || req.query?.property_id || 1);
+    const updated = await updateBreakfastCatalogOption(pool, propertyId, productId, {
+      is_breakfast_package_option: req.body?.is_breakfast_package_option,
+      breakfast_option_role: req.body?.breakfast_option_role,
+    });
+    return res.json({ status: 'SUCCESS', data: updated });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal mengubah status opsi sarapan' });
+  }
+});
+
+app.put('/api/reservations/:id/breakfast-selection', async (req, res) => {
+  try {
+    const reservationId = Number(req.params.id);
+    const propertyId = Number(req.body?.property_id || req.query?.property_id || 1);
+    const actor = resolveAuditActorName(req) || 'FO';
+    const result = await saveReservationBreakfastSelection(
+      pool,
+      reservationId,
+      propertyId,
+      req.body?.breakfast_items,
+      actor,
+      req.body?.breakfast_package_meta
+    );
+    return res.json({ status: 'SUCCESS', data: result });
+  } catch (err: any) {
+    const code = err?.statusCode || 500;
+    return res.status(code).json({ status: 'ERROR', message: err.message || 'Gagal menyimpan pilihan sarapan' });
+  }
+});
+
 app.get('/api/reservations/:id', async (req, res) => {
   const reservationId = Number(req.params.id);
   try {
@@ -3807,7 +3935,11 @@ app.get('/api/reservations/:id', async (req, res) => {
 
     let checkout_inspection: any = null;
     const chkRes = await pool.query(
-      `SELECT id, status, inspection_result, issue_type, issue_note, estimated_charge, created_at, completed_at
+      `SELECT id, task_number, status, inspection_result, issue_type, issue_note, estimated_charge,
+              minibar_items_json, minibar_billing_status, minibar_billing_meta,
+              requested_by_name_snapshot, requested_by_role_snapshot,
+              cleaned_by_name, inspected_by_name, assigned_user_name_snapshot,
+              created_at, started_at, completed_at
        FROM housekeeping_tasks
        WHERE reservation_id = $1 AND task_type = 'CHECKOUT_ROOM_CHECK'
        ORDER BY id DESC LIMIT 1`,
@@ -3820,17 +3952,89 @@ app.get('/api/reservations/:id', async (req, res) => {
       else if (task.status === 'DONE') {
         clearanceState = task.inspection_result === 'ISSUE_FOUND' ? 'ISSUE_FOUND' : 'CLEAR';
       }
+      const rawInspector =
+        task.cleaned_by_name ||
+        task.inspected_by_name ||
+        (task.assigned_user_name_snapshot &&
+        !['HOUSEKEEPING STAFF', 'STAFF', 'SYSTEM'].includes(
+          String(task.assigned_user_name_snapshot).trim().toUpperCase()
+        )
+          ? task.assigned_user_name_snapshot
+          : null);
       checkout_inspection = {
         task_id: task.id,
+        task_number: task.task_number || null,
         status: task.status,
         clearance_state: clearanceState,
         inspection_result: task.inspection_result,
         issue_type: task.issue_type,
         issue_note: task.issue_note,
         estimated_charge: task.estimated_charge !== null && task.estimated_charge !== undefined ? Number(task.estimated_charge) : null,
+        minibar_items_json: Array.isArray(task.minibar_items_json) ? task.minibar_items_json : [],
+        minibar_billing_status: task.minibar_billing_status || 'NONE',
+        minibar_billing_meta: task.minibar_billing_meta || null,
+        requested_by_name: task.requested_by_name_snapshot || 'Front Office',
+        requested_by_role: task.requested_by_role_snapshot || 'Receptionist',
+        inspected_by_name: rawInspector || null,
         created_at: task.created_at,
+        started_at: task.started_at || null,
         completed_at: task.completed_at
       };
+    }
+
+    let stayover_cleaning: any = null;
+    try {
+      const stayRes = await pool.query(
+        `SELECT id, task_number, status, title, description, source_type,
+                requested_by_name_snapshot, requested_by_role_snapshot,
+                cleaned_by_name, assigned_user_name_snapshot,
+                complimentary_restock_meta,
+                created_at, started_at, completed_at, updated_at
+         FROM housekeeping_tasks
+         WHERE property_id = $1
+           AND COALESCE(is_archived, FALSE) = FALSE
+           AND task_type IN ('ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP')
+           AND (
+             reservation_id = $2
+             OR (
+               $3::int IS NOT NULL
+               AND room_id = $3::int
+               AND created_at >= COALESCE($4::timestamptz, NOW() - INTERVAL '1 day')
+             )
+           )
+         ORDER BY id DESC
+         LIMIT 1`,
+        [propertyId, reservationId, row.room_id ? Number(row.room_id) : null, row.checked_in_at || row.check_in || null]
+      );
+      if (hasRows(stayRes)) {
+        const st = stayRes.rows[0];
+        const rawCleaner =
+          st.cleaned_by_name ||
+          (st.assigned_user_name_snapshot &&
+          !['HOUSEKEEPING STAFF', 'STAFF', 'SYSTEM', 'SYSTEM (DIRTY EVENT)'].includes(
+            String(st.assigned_user_name_snapshot).trim().toUpperCase()
+          )
+            ? st.assigned_user_name_snapshot
+            : null);
+        stayover_cleaning = {
+          task_id: st.id,
+          task_number: st.task_number || null,
+          status: st.status,
+          title: st.title,
+          description: st.description || null,
+          source_type: st.source_type || null,
+          requested_by_name: st.requested_by_name_snapshot || 'Front Office',
+          requested_by_role: st.requested_by_role_snapshot || 'Receptionist',
+          cleaned_by_name: rawCleaner || null,
+          complimentary_restock_meta: st.complimentary_restock_meta || null,
+          created_at: st.created_at,
+          started_at: st.started_at || null,
+          completed_at: st.completed_at || null,
+          updated_at: st.updated_at || null
+        };
+      }
+    } catch (_stayErr) {
+      // non-fatal
     }
 
     let requireCheckoutInspection = false;
@@ -3848,7 +4052,10 @@ app.get('/api/reservations/:id', async (req, res) => {
       try {
         const sibRes = await pool.query(
           `SELECT r.id, r.booking_id, r.room_id, rm.room_number,
+                  COALESCE(rm.room_type_id, r.booked_room_type_id_snapshot) AS room_type_id,
+                  r.rate_plan_id, r.guest_name,
                   r.check_in, r.check_out, r.status, r.stay_status, r.total_price,
+                  r.amount_paid, r.applied_deposit, r.remaining_balance, r.payment_status,
                   COALESCE(rt.name, rm.name, r.booked_room_type_name_snapshot) as room_type_name
            FROM reservations r
            LEFT JOIN rooms rm ON rm.id = r.room_id
@@ -3950,6 +4157,7 @@ app.get('/api/reservations/:id', async (req, res) => {
         ...responseData,
         readiness,
         checkout_inspection,
+        stayover_cleaning,
         require_checkout_inspection: requireCheckoutInspection,
         sibling_reservations,
         rate_snapshot,
@@ -4440,6 +4648,13 @@ app.post('/api/bookings/:bid/cancel', async (req, res) => {
       }
 
       const cancelActor = req?.user?.username || req?.user?.full_name || (req?.user as any)?.name || req.body?.actor || undefined;
+      await restoreAllReservationEffectsOnCancelOrVoid({
+        client,
+        propertyId: Number(booking.property_id),
+        reservationId: Number(reservation.id),
+        actorUserId: (req?.user as any)?.id || null,
+        actorName: cancelActor || 'Staff',
+      });
       await client.query(
         `INSERT INTO audit_logs (module, action, entity, record_id, new_value, correlation_id, property_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -5439,6 +5654,13 @@ app.post('/api/reservations/:id/cancel', async (req, res) => {
       lockedChildren[targetIndex] = cancelledReservation;
 
       const cancelResActor = resolveAuditActorName(req);
+      await restoreAllReservationEffectsOnCancelOrVoid({
+        client,
+        propertyId,
+        reservationId,
+        actorUserId: (req?.user as any)?.id || null,
+        actorName: cancelResActor || 'Staff',
+      });
       await client.query(
         `INSERT INTO audit_logs (module, action, entity, record_id, new_value, correlation_id, property_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -6376,21 +6598,18 @@ app.get('/api/pos/menu', async (req, res) => {
     `;
     const items = await pool.query(itemsQuery, itemParams);
     const pkgMapRes = await fetchPropertyPackagingsByItem(pool, propertyId);
+    const propertyCanonicalUnits = await getPropertyCanonicalUnits(pool, propertyId);
     const formattedItems = items.rows.map((row: any) => {
       const itemIdNum = Number(row.id);
       const itemPackagings = pkgMapRes.byItemId.get(itemIdNum) || [];
-      const hasActivePkg = itemPackagings.some((p) => p.is_active);
-      const hasMinibarUsage = pkgMapRes.lockedByMinibarItemIds.has(itemIdNum);
-      const isBaseUnitLocked = !pkgMapRes.schemaReady
-        ? Boolean(row.base_unit || row.canonical_base_unit_code)
-        : hasActivePkg || hasMinibarUsage;
       return formatPosMenuItemRow({
         ...row,
-        is_base_unit_locked: isBaseUnitLocked,
+        is_base_unit_locked: false,
         packaging_conversions: itemPackagings,
       });
     });
 
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({
       status: 'OK',
       data: {
@@ -6399,7 +6618,7 @@ app.get('/api/pos/menu', async (req, res) => {
         status_filter: statusFilter,
         sellable_filter: sellableFilter,
         product_type_filter: productTypeFilter,
-        canonical_units: SYSTEM_CANONICAL_UNITS,
+        canonical_units: propertyCanonicalUnits,
       },
     });
   } catch (err: any) {
@@ -6414,6 +6633,9 @@ app.get('/api/pos/menu', async (req, res) => {
 
 app.post('/api/pos/menu/items', createPosMenuItemCreateHandler({ pool, assertPropertyScope }));
 app.post('/api/pos/menu/items/bulk-import', createPosMenuItemsBulkImportHandler({ pool, assertPropertyScope }));
+app.post('/api/pos/menu/items/bulk-delete', createPosMenuItemsBulkDeleteHandler({ pool, assertPropertyScope }));
+app.get('/api/pos/custom-units', createCustomUnitsGetHandler({ pool, assertPropertyScope }));
+app.put('/api/pos/custom-units', createCustomUnitsSaveHandler({ pool, assertPropertyScope }));
 
 app.delete('/api/pos/menu/items/:id', createPosMenuItemDeactivateHandler({ pool, assertPropertyScope }));
 
@@ -6494,6 +6716,8 @@ app.post('/api/pos/stock/purchase-receipt', createPurchaseReceiptHandler({ pool,
 app.get('/api/pos/stock/purchase-receipts', createPurchaseReceiptsQueryHandler({ pool, assertPropertyScope }));
 app.post('/api/pos/stock/adjustments', createStockAdjustmentHandler({ pool, assertPropertyScope }));
 app.get('/api/pos/stock/adjustments', createStockAdjustmentsQueryHandler({ pool, assertPropertyScope }));
+app.get('/api/pos/stock/adjustment-reasons', createStockAdjustmentReasonsGetHandler({ pool, assertPropertyScope }));
+app.put('/api/pos/stock/adjustment-reasons', createStockAdjustmentReasonsSaveHandler({ pool, assertPropertyScope }));
 app.post('/api/pos/stock/opname', createStockOpnameHandler({ pool, assertPropertyScope }));
 app.post('/api/pos/stock/opnames', createStockOpnameHandler({ pool, assertPropertyScope }));
 app.get('/api/pos/stock/opname', createStockOpnamesQueryHandler({ pool, assertPropertyScope }));
@@ -6831,7 +7055,8 @@ app.get('/api/pos/orders', async (req, res) => {
         SELECT po.*,
                COUNT(poi.id) AS item_count,
                COALESCE(SUM(poi.quantity), 0) AS total_qty,
-               (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1) AS payment_method
+               (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1) AS payment_method,
+               (SELECT t.transaction_no FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1) AS transaction_no
         FROM pos_orders po
         LEFT JOIN pos_order_items poi ON poi.order_id = po.id
         WHERE po.property_id = $1 AND po.reservation_id = $2
@@ -6842,7 +7067,8 @@ app.get('/api/pos/orders', async (req, res) => {
         SELECT po.*,
                COUNT(poi.id) AS item_count,
                COALESCE(SUM(poi.quantity), 0) AS total_qty,
-               (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1) AS payment_method
+               (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1) AS payment_method,
+               (SELECT t.transaction_no FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1) AS transaction_no
         FROM pos_orders po
         LEFT JOIN pos_order_items poi ON poi.order_id = po.id
         WHERE po.property_id = $1
@@ -6902,6 +7128,43 @@ app.post('/api/pos/orders', createPosOrderCreateHandler({
 // computeCashSettlementFingerprint memakai path '/api/pos/orders/pay/cash'
 // sebagai bagian hashing (bukan path HTTP publik).
 // ─────────────────────────���───────────────────────────────────────────────
+app.get('/api/pos/complimentary-quotas', async (req, res) => {
+  const propertyIdRaw = req.query.property_id || req.query.propertyId;
+  if (!propertyIdRaw) {
+    return res.status(400).json({ status: 'ERROR', code: 'VALIDATION_ERROR', message: 'property_id is required' });
+  }
+  const propertyId = Number(propertyIdRaw);
+  if (!Number.isInteger(propertyId) || propertyId <= 0) {
+    return res.status(400).json({ status: 'ERROR', code: 'VALIDATION_ERROR', message: 'invalid property_id' });
+  }
+  try {
+    await assertPropertyScope(req, propertyId);
+  } catch (scopeErr: any) {
+    const sc = scopeErr?.statusCode ?? 403;
+    return res.status(sc).json({
+      status: 'ERROR',
+      code: scopeErr?.code || 'PROPERTY_SCOPE_REQUIRED',
+      message: scopeErr?.message || 'Tidak memiliki akses ke properti ini'
+    });
+  }
+
+  let client: import('pg').PoolClient;
+  try {
+    client = await pool.connect();
+  } catch (connectErr: any) {
+    return res.status(500).json({ status: 'ERROR', message: 'Database connection error' });
+  }
+  try {
+    const employees = await getComplimentaryEligibleEmployees(client, propertyId);
+    res.json({ status: 'SUCCESS', data: employees });
+  } catch (err: any) {
+    console.error('POS complimentary quotas error', err?.message || err);
+    res.status(500).json({ status: 'ERROR', message: 'Internal server error' });
+  } finally {
+    client.release();
+  }
+});
+
 app.post('/api/pos/orders/:id/pay', async (req, res) => {
   const { property_id: propertyIdRaw, payment_method: paymentMethodRaw } = req.body;
 
@@ -6942,13 +7205,25 @@ app.post('/api/pos/orders/:id/pay', async (req, res) => {
   }
 
   // Method-specific inputs from body.
-  const methodInput: { cashReceived?: number | string | null; paymentReference?: string | null } = {};
+  const methodInput: PosMethodSpecificInput = {};
   if (req.body.cash_received != null) {
     methodInput.cashReceived = req.body.cash_received;
   }
   if (req.body.payment_reference != null) {
     const ref = String(req.body.payment_reference).trim();
     methodInput.paymentReference = ref || null;
+  }
+  if (req.body.complimentary_employee_id != null) {
+    methodInput.complimentaryEmployeeId = Number(req.body.complimentary_employee_id);
+  }
+  if (req.body.complimentary_pin != null) {
+    methodInput.complimentaryPin = String(req.body.complimentary_pin).trim();
+  }
+  if (req.body.complimentary_category != null) {
+    methodInput.complimentaryCategory = String(req.body.complimentary_category).trim();
+  }
+  if (req.body.complimentary_guest_name_or_note != null) {
+    methodInput.complimentaryGuestNameOrNote = String(req.body.complimentary_guest_name_or_note).trim();
   }
 
   let parsedLocationId: number | undefined = undefined;
@@ -7155,6 +7430,13 @@ app.patch('/api/pos/orders/:id/status', createPosOrderStatusHandler({
 }));
 
 app.delete('/api/pos/orders/:id', createPosOrderDeleteHandler({
+  pool,
+  connect: () => pool.connect(),
+  release: (client, discard) => { if (discard) { client.release(true); } else { client.release(); } },
+  assertPropertyScope
+}));
+
+app.post('/api/pos/orders/batch-void-open', createPosBatchVoidOpenOrdersHandler({
   pool,
   connect: () => pool.connect(),
   release: (client, discard) => { if (discard) { client.release(true); } else { client.release(); } },
@@ -8468,6 +8750,17 @@ app.post('/api/reservations/:id/checkin', async (req, res) => {
     );
 
     await client.query('COMMIT');
+    // Trigger automated welcome & room menu message via WhatsApp Gateway if configured
+    setImmediate(() => {
+      triggerAutoCheckinWelcomeIfEnabled(pool, propertyId, reservationId).catch((err) => {
+        console.error('[checkinHandler] Failed to trigger auto checkin welcome WA message:', err);
+      });
+    });
+    try {
+      await syncReservationBreakfastInventoryDeduction(pool, reservationId, propertyId, checkinActor || 'FO_CHECKIN');
+    } catch (_bfErr) {
+      // Non-blocking BOM deduction after commit
+    }
     broadcastEvent('ReservationCheckedIn', {
       reservation_id: reservationId,
       room_id: roomId,
@@ -9847,6 +10140,9 @@ app.use('/api/settings/purchases', createPurchaseSettingsRouter(pool));
 app.use('/api/settings/role-permissions', createRolePermissionsRouter(pool));
 app.use('/api/hrd/role-permissions', createRolePermissionsRouter(pool));
 app.use('/api/access-control', createAccessControlRouter(pool));
+app.use('/api/help-docs', createHelpRouter());
+app.use('/api/activity-logs', createActivityLogRouter(pool));
+app.use('/api/pos/hpp-calculator', createHppCalculatorRouter(pool));
 
 
 
@@ -9955,12 +10251,13 @@ app.get('/api/tapechart', async (req, res) => {
     const blockingFindingsRes = roomIds.length > 0
       ? await pool.query(
           `SELECT f.id, f.room_id, f.finding_type_code, f.finding_type_label,
-                  f.severity, f.notes, f.created_at, ft.block_room_ready
+                  f.severity, f.notes, f.created_at,
+                  COALESCE(f.block_room_ready, ft.block_room_ready, FALSE) AS block_room_ready
            FROM housekeeping_task_findings f
-           JOIN housekeeping_finding_types ft ON ft.id = f.finding_type_id
+           LEFT JOIN housekeeping_finding_types ft ON ft.id = f.finding_type_id
            WHERE f.room_id = ANY($1::int[])
-             AND f.status = 'ACTIVE'
-             AND ft.block_room_ready = TRUE
+             AND UPPER(f.status) IN ('OPEN', 'ACTIVE')
+             AND COALESCE(f.block_room_ready, ft.block_room_ready, FALSE) = TRUE
            ORDER BY f.id DESC`,
           [roomIds]
         )
@@ -10076,14 +10373,20 @@ app.get('/api/tapechart', async (req, res) => {
 
           let incoming: any = null;
           if (incomingRes) {
-            const isOutgoingInHouse = departures.some((dep: any) => String(dep.status).toUpperCase() === 'CHECKED_IN');
+            const incomingStatus = String(incomingRes.status || '').toUpperCase();
+            const isOutgoingInHouse = departures.some(
+              (dep: any) => Number(dep.id) !== Number(incomingRes.id) && String(dep.status).toUpperCase() === 'CHECKED_IN'
+            );
             const roomPhysical = normalizePhysicalRoomStatus(room.status);
             let isReady = false;
             let reasonCode: string | null = null;
             let reasonMessage: string | null = null;
             let state: TurnoverState = 'NONE';
 
-            if (isOutgoingInHouse) {
+            if (incomingStatus === 'CHECKED_IN' || incomingStatus === 'CHECKED_OUT') {
+              state = 'READY';
+              isReady = true;
+            } else if (isOutgoingInHouse) {
               state = 'OUTGOING_OCCUPIED';
               reasonCode = 'OUTGOING_NOT_CHECKED_OUT';
               reasonMessage = 'Tamu sebelumnya belum check-out.';
@@ -10203,12 +10506,19 @@ app.get('/api/tapechart', async (req, res) => {
   }
 });
 
+app.use('/api/doku', createDokuRouter({ pool, assertPropertyScope, broadcastEvent }));
+app.use('/api/public', createPublicRoomOrderAndWebhookRouter({ pool, assertPropertyScope, broadcastEvent }));
+app.use('/api/webhooks', createPublicRoomOrderAndWebhookRouter({ pool, assertPropertyScope, broadcastEvent }));
+
 // SPA fallback for non-API client routes
 if (fs.existsSync(frontendDist)) {
   app.get('*', (req: any, res: any, next: any) => {
     if (req.path.startsWith('/api') || req.path.startsWith('/uploads')) {
       return next();
     }
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     res.sendFile(path.join(frontendDist, 'index.html'));
   });
 }

@@ -1,6 +1,6 @@
 /**
  * API Client untuk Master Resep & Bill of Materials (BOM) Bahan Baku POS (MP-04C)
- * OAK Hotel Integrated Management System (HIMS)
+ * OAK HIMS - Integrated Management System
  */
 
 import { authenticatedFetch } from '../../lib/authenticatedFetch';
@@ -68,8 +68,14 @@ export async function fetchPosProductUoms(): Promise<PosProductUom[]> {
 /**
  * Mengambil daftar produk kandidat bahan baku (raw materials)
  */
-export async function fetchRawMaterialCandidates(propertyId?: number): Promise<RawMaterialCandidate[]> {
-  const query = propertyId ? `?property_id=${propertyId}` : '';
+export async function fetchRawMaterialCandidates(
+  propertyId?: number,
+  excludeProductId?: number
+): Promise<RawMaterialCandidate[]> {
+  const params = new URLSearchParams();
+  if (propertyId && propertyId > 0) params.set('property_id', String(propertyId));
+  if (excludeProductId && excludeProductId > 0) params.set('exclude_product_id', String(excludeProductId));
+  const query = params.toString() ? `?${params.toString()}` : '';
   const res = await authenticatedFetch(`/api/pos/raw-materials${query}`);
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));

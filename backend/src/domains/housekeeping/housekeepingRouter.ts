@@ -47,6 +47,7 @@ import {
   getMinibarCatalogAndRoomContext,
   upsertRoomMinibarStandard,
   deleteRoomMinibarStandard,
+  excludeStandardRoomTypesFromPaidMinibar,
   stockReadyRoomsMinibarAndComplimentary,
   confirmCheckoutMinibarBilling
 } from './minibarWorkflowService';
@@ -184,14 +185,14 @@ export function createHousekeepingRouter(pool: Pool, broadcastEvent?: Housekeepi
       // 4. Operational Filter / Stream Type
       const streamParam = req.query.stream ? String(req.query.stream).toUpperCase() : null;
       if (streamParam === 'CLEANING' || filter === 'CLEANING') {
-        sql += ` AND t.room_id IS NOT NULL AND t.task_type = 'ROOM_CLEANING'`;
+        sql += ` AND t.room_id IS NOT NULL AND t.task_type IN ('ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP')`;
         if (!statusParam && scope !== 'history') {
-          sql += ` AND r.status IN ('VACANT_DIRTY', 'DIRTY', 'CLEANING')`;
+          sql += ` AND r.status IN ('VACANT_DIRTY', 'DIRTY', 'CLEANING', 'OCCUPIED_DIRTY')`;
         }
       } else if (streamParam === 'CHECKOUT' || filter === 'CHECKOUT_CHECK' || filter === 'CHECKOUT') {
         sql += ` AND t.task_type = 'CHECKOUT_ROOM_CHECK'`;
       } else if (streamParam === 'TASK' || filter === 'TASK') {
-        sql += ` AND t.task_type NOT IN ('ROOM_CLEANING', 'CHECKOUT_ROOM_CHECK', 'FINAL_INSPECTION') AND (t.source_type = 'MANUAL' OR t.task_category NOT IN ('ROOM_OPERATIONS', 'CHECKOUT_INSPECTION'))`;
+        sql += ` AND t.task_type NOT IN ('ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP', 'CHECKOUT_ROOM_CHECK', 'FINAL_INSPECTION') AND (t.source_type = 'MANUAL' OR t.task_category NOT IN ('ROOM_OPERATIONS', 'CHECKOUT_INSPECTION'))`;
       } else if (filter === 'PRIORITY') {
         sql += ` AND (t.priority IN ('CRITICAL', 'TURNOVER', 'VIP', 'HIGH') OR t.task_type = 'CHECKOUT_ROOM_CHECK')`;
       }
@@ -233,7 +234,7 @@ export function createHousekeepingRouter(pool: Pool, broadcastEvent?: Housekeepi
         const canonicalByRoom = new Map<number, any>();
         const otherTasks: any[] = [];
         for (const t of taskRows) {
-          if (t.task_type === 'ROOM_CLEANING' && t.room_id) {
+          if (['ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP'].includes(t.task_type) && t.room_id) {
             const rid = Number(t.room_id);
             const existing = canonicalByRoom.get(rid);
             if (!existing) {
@@ -274,26 +275,48 @@ export function createHousekeepingRouter(pool: Pool, broadcastEvent?: Housekeepi
         }
       }
 
-      // Same-day arrivals for room metadata
+      // Same-day arrivals & active in-house stayover guests for room metadata
       const todayStr = new Date().toISOString().slice(0, 10);
-      const arrivalsRes = await pool.query(
-        `SELECT r.id, r.room_id, r.guest_name, r.check_in
-         FROM reservations r
-         JOIN bookings b ON b.id = r.booking_id
-         WHERE b.property_id = $1
-           AND r.status = 'BOOKED'
-           AND r.check_in::date = $2::date`,
-        [propertyId, todayStr]
-      );
+      const [arrivalsRes, stayoversRes] = await Promise.all([
+        pool.query(
+          `SELECT r.id, r.room_id, r.guest_name, r.check_in
+           FROM reservations r
+           JOIN bookings b ON b.id = r.booking_id
+           WHERE b.property_id = $1
+             AND r.status = 'BOOKED'
+             AND r.check_in::date = $2::date`,
+          [propertyId, todayStr]
+        ),
+        pool.query(
+          `SELECT r.id, r.room_id, r.guest_name, r.check_in, r.check_out
+           FROM reservations r
+           JOIN bookings b ON b.id = r.booking_id
+           WHERE b.property_id = $1
+             AND UPPER(COALESCE(r.status, '')) = 'CHECKED_IN'
+             AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW', 'CHECKED_OUT')`,
+          [propertyId]
+        )
+      ]);
       const arrivalMap = new Map<number, any>();
       for (const arr of arrivalsRes.rows) {
         if (arr.room_id) arrivalMap.set(Number(arr.room_id), arr);
       }
+      const stayoverMap = new Map<number, any>();
+      for (const st of stayoversRes.rows) {
+        if (st.room_id) stayoverMap.set(Number(st.room_id), st);
+      }
 
       const enriched = taskRows.map((t: any) => {
         const arr = t.room_id ? arrivalMap.get(Number(t.room_id)) : null;
+        const stay = t.room_id ? stayoverMap.get(Number(t.room_id)) : null;
         return {
           ...t,
+          active_stayover: stay ? {
+            reservation_id: stay.id,
+            guest_name: stay.guest_name,
+            check_in: stay.check_in,
+            check_out: stay.check_out
+          } : null,
           next_arrival: arr ? {
             reservation_id: arr.id,
             guest_name: arr.guest_name,
@@ -351,8 +374,8 @@ export function createHousekeepingRouter(pool: Pool, broadcastEvent?: Housekeepi
             AND COALESCE(t.is_archived, FALSE) = FALSE
             AND t.status IN ('REQUESTED', 'PENDING', 'ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS', 'BLOCKED')
             AND t.room_id IS NOT NULL
-            AND t.task_type = 'ROOM_CLEANING'
-            AND r.status IN ('VACANT_DIRTY', 'DIRTY', 'CLEANING')
+            AND t.task_type IN ('ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP')
+            AND r.status IN ('VACANT_DIRTY', 'DIRTY', 'CLEANING', 'OCCUPIED_DIRTY')
         `, [propertyId]),
         pool.query(`
           SELECT COUNT(*)::int AS count FROM housekeeping_tasks t
@@ -633,10 +656,23 @@ export function createHousekeepingRouter(pool: Pool, broadcastEvent?: Housekeepi
       }
 
       await client.query('BEGIN');
+      const reqUser = (req as any).user || (req as any).authUser;
+      const bodyReqName = String(
+        req.body.requested_by_name || req.body.requested_by_name_snapshot || req.body.actor_name || ''
+      ).trim();
+      const resolvedReqName =
+        bodyReqName && bodyReqName.toUpperCase() !== 'FRONT OFFICE'
+          ? bodyReqName
+          : reqUser?.full_name || reqUser?.name || reqUser?.username || bodyReqName || 'Front Office';
       const actor = {
-        id: req.body.requested_by_user_id || req.body.actor_id,
-        name: req.body.requested_by_name || req.body.requested_by_name_snapshot || req.body.actor_name || 'Front Office',
-        role: req.body.requested_by_role || req.body.requested_by_role_snapshot || req.body.actor_role || 'Receptionist'
+        id: req.body.requested_by_user_id || req.body.actor_id || reqUser?.id,
+        name: resolvedReqName,
+        role:
+          req.body.requested_by_role ||
+          req.body.requested_by_role_snapshot ||
+          req.body.actor_role ||
+          reqUser?.role ||
+          'Receptionist'
       };
 
       const task = await requestCheckoutRoomCheck(client, propertyId, reservationId, roomId, actor);
@@ -672,6 +708,330 @@ export function createHousekeepingRouter(pool: Pool, broadcastEvent?: Housekeepi
       await client.query('ROLLBACK').catch(() => {});
       const sc = err.statusCode || 500;
       res.status(sc).json({ status: 'ERROR', code: err.code || 'INTERNAL', message: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
+  // 4b. Urgent Pre-Checkin Room Readiness Ping from Front Office ("Periksa Kamar")
+  router.post('/urgent-room-readiness-request', async (req: Request, res: Response) => {
+    const client = await pool.connect();
+    try {
+      const propertyId = parsePropertyId(req.body.property_id || req.body.propertyId);
+      await assertPropertyExists(propertyId);
+
+      const reservationId = req.body.reservation_id ? Number(req.body.reservation_id) : null;
+      let roomId = Number(req.body.room_id);
+
+      if ((!Number.isInteger(roomId) || roomId <= 0) && reservationId && reservationId > 0) {
+        const resCheck = await client.query(
+          'SELECT r.room_id, r.guest_name FROM reservations r WHERE r.id = $1',
+          [reservationId]
+        );
+        if (resCheck.rowCount && resCheck.rows[0].room_id) {
+          roomId = Number(resCheck.rows[0].room_id);
+        }
+      }
+
+      if (!Number.isInteger(roomId) || roomId <= 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'INVALID_ROOM_ID',
+          message: 'Kamar belum ditentukan pada reservasi ini.'
+        });
+      }
+
+      await client.query('BEGIN');
+      const roomRes = await client.query(
+        'SELECT id, room_number, status FROM rooms WHERE id = $1 AND property_id = $2 FOR UPDATE',
+        [roomId, propertyId]
+      );
+      if (roomRes.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'ERROR', code: 'ROOM_NOT_FOUND', message: 'Kamar tidak ditemukan.' });
+      }
+      const room = roomRes.rows[0];
+      const rawStatus = String(room.status || '').trim().toUpperCase();
+
+      const blockingRes = await client.query(
+        `SELECT id, finding_type_label, notes
+           FROM housekeeping_task_findings
+          WHERE room_id = $1 AND status = 'OPEN' AND block_room_ready = TRUE
+          LIMIT 1`,
+        [roomId]
+      );
+      const hasBlockingFinding = (blockingRes.rowCount ?? 0) > 0;
+
+      if ((rawStatus === 'VACANT_CLEAN' || rawStatus === 'INSPECTED' || rawStatus === 'READY') && !hasBlockingFinding) {
+        await client.query('COMMIT');
+        if (broadcastEvent) {
+          try {
+            broadcastEvent(
+              'RoomStatusUpdated',
+              {
+                room_id: roomId,
+                status: room.status,
+                source: 'FO_READINESS_VERIFIED',
+                timestamp: new Date().toISOString()
+              },
+              propertyId
+            );
+          } catch {
+            // ignore
+          }
+        }
+        return res.json({
+          status: 'OK',
+          already_ready: true,
+          room_status: room.status,
+          message: `Kamar ${room.room_number} sudah berstatus ${room.status} (Siap Huni) dan siap untuk Check-in!`
+        });
+      }
+
+      let guestName = req.body.guest_name ? String(req.body.guest_name).trim() : '';
+      if (!guestName && reservationId) {
+        const gRes = await client.query('SELECT guest_name FROM reservations WHERE id = $1', [reservationId]);
+        guestName = gRes.rows[0]?.guest_name || '';
+      }
+
+      const activeTaskRes = await client.query(
+        `SELECT * FROM housekeeping_tasks
+          WHERE property_id = $1
+            AND room_id = $2
+            AND COALESCE(is_archived, FALSE) = FALSE
+            AND status IN ('REQUESTED', 'PENDING', 'ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS', 'BLOCKED')
+          ORDER BY id DESC
+          LIMIT 1`,
+        [propertyId, roomId]
+      );
+
+      const pingNote = `[⚡ FO PERIKSA KAMAR ${new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} — Tamu ${guestName || 'Check-in'} menunggu kesiapan Kamar ${room.room_number}]`;
+      let taskRow: any = null;
+
+      if ((activeTaskRes.rowCount ?? 0) > 0) {
+        const cur = activeTaskRes.rows[0];
+        const nextTitle = String(cur.title || '').includes('[FO MENUNGGU CHECK-IN]')
+          ? cur.title
+          : `${cur.title} [FO MENUNGGU CHECK-IN]`;
+        const nextNotes = cur.notes ? `${cur.notes}\n${pingNote}` : pingNote;
+        const upd = await client.query(
+          `UPDATE housekeeping_tasks
+              SET priority = 'CRITICAL',
+                  title = $1,
+                  notes = $2,
+                  updated_at = NOW()
+            WHERE id = $3
+            RETURNING *`,
+          [nextTitle, nextNotes, cur.id]
+        );
+        taskRow = upd.rows[0];
+      } else {
+        const created = await ensureDirtyRoomCleaningTask(client, propertyId, roomId, {
+          reservationId,
+          sourceType: 'FO_URGENT_CHECKIN_REQUEST',
+          sourceEntityId: reservationId ? String(reservationId) : String(roomId),
+          actor: {
+            name: req.body.requested_by_name || 'Front Office',
+            role: req.body.requested_by_role || 'Receptionist'
+          }
+        });
+        if (created) {
+          const upd = await client.query(
+            `UPDATE housekeeping_tasks
+                SET priority = 'CRITICAL',
+                    title = $1,
+                    notes = $2,
+                    updated_at = NOW()
+              WHERE id = $3
+              RETURNING *`,
+            [
+              `Periksa & Siapkan Kamar ${room.room_number} [FO MENUNGGU CHECK-IN]`,
+              pingNote,
+              created.id
+            ]
+          );
+          taskRow = upd.rows[0];
+        }
+      }
+
+      await client.query('COMMIT');
+
+      if (broadcastEvent) {
+        try {
+          broadcastEvent(
+            'RoomStatusUpdated',
+            {
+              room_id: roomId,
+              room_number: room.room_number,
+              status: room.status,
+              task_id: taskRow?.id || null,
+              urgent_fo_ping: true,
+              guest_name: guestName || null,
+              source: 'FO_URGENT_READINESS_PING',
+              timestamp: new Date().toISOString()
+            },
+            propertyId
+          );
+        } catch {
+          // ignore
+        }
+      }
+
+      return res.json({
+        status: 'OK',
+        already_ready: false,
+        room_status: room.status,
+        data: taskRow,
+        message: `Notifikasi & alarm percepatan Kamar ${room.room_number} berhasil dikirim ke HP Room Attendant!`
+      });
+    } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      const sc = err.statusCode || 500;
+      return res.status(sc).json({ status: 'ERROR', code: err.code || 'INTERNAL', message: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
+  // 5c. Front Office / Housekeeping Make Up Room (Stayover Cleaning & Complimentary Restock) Request
+  router.post('/request-makeup-room', async (req: Request, res: Response) => {
+    const client = await pool.connect();
+    try {
+      const reservationId = req.body.reservation_id ? Number(req.body.reservation_id) : null;
+      let roomId = req.body.room_id ? Number(req.body.room_id) : null;
+      const propertyId = await resolvePropertyId(req, reservationId || undefined);
+      await assertPropertyExists(propertyId);
+
+      await client.query('BEGIN');
+
+      let guestName = req.body.guest_name ? String(req.body.guest_name).trim() : null;
+      if (reservationId) {
+        const resRes = await client.query(
+          'SELECT id, room_id, guest_name FROM reservations WHERE id = $1',
+          [reservationId]
+        );
+        if (resRes.rows && resRes.rows.length > 0) {
+          if (!roomId && resRes.rows[0].room_id) {
+            roomId = Number(resRes.rows[0].room_id);
+          }
+          if (!guestName && resRes.rows[0].guest_name) {
+            guestName = resRes.rows[0].guest_name;
+          }
+        }
+      }
+
+      if (!roomId) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'ROOM_NOT_ASSIGNED',
+          message: 'Kamar fisik belum ditentukan untuk permintaan Make Up Room ini.'
+        });
+      }
+
+      const roomRes = await client.query(
+        'SELECT id, room_number, status FROM rooms WHERE id = $1 AND property_id = $2 FOR UPDATE',
+        [roomId, propertyId]
+      );
+      if (!roomRes.rows || roomRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({
+          status: 'ERROR',
+          code: 'ROOM_NOT_FOUND',
+          message: 'Kamar tidak ditemukan.'
+        });
+      }
+      const room = roomRes.rows[0];
+
+      // Mark room as DIRTY so it appears in the Cleaning stream while keeping the guest CHECKED_IN
+      if (String(room.status || '').toUpperCase() !== 'CLEANING') {
+        await client.query(
+          `UPDATE rooms SET status = 'DIRTY', updated_at = NOW() WHERE id = $1 AND property_id = $2`,
+          [roomId, propertyId]
+        );
+      }
+
+      const customNotes = req.body.notes ? String(req.body.notes).trim() : '';
+      const defaultMakeupDesc = `Tamu Menginap: ${guestName || 'Tamu'} — Rapikan kamar (Make Up Room) & isi ulang complimentary harian (Air Mineral, Kopi/Teh, Amenitas). Jangan pindahkan barang pribadi tamu.${
+        customNotes ? ` Catatan: ${customNotes}` : ''
+      }`;
+
+      const reqUser = (req as any).user || (req as any).authUser;
+      const bodyReqName = String(req.body.requested_by_name || '').trim();
+      const resolvedReqName =
+        bodyReqName && bodyReqName.toUpperCase() !== 'FRONT OFFICE'
+          ? bodyReqName
+          : reqUser?.full_name || reqUser?.name || reqUser?.username || bodyReqName || 'Front Office';
+      const resolvedReqRole = req.body.requested_by_role || reqUser?.role || 'Receptionist';
+
+      const created = await ensureDirtyRoomCleaningTask(client, propertyId, roomId, {
+        reservationId,
+        sourceType: 'FO_MAKEUP_ROOM_REQUEST',
+        sourceEntityId: reservationId ? String(reservationId) : String(roomId),
+        actor: {
+          id: reqUser?.id ? Number(reqUser.id) : undefined,
+          name: resolvedReqName,
+          role: resolvedReqRole
+        }
+      });
+
+      let taskRow: any = created;
+      if (created) {
+        const upd = await client.query(
+          `UPDATE housekeeping_tasks
+           SET title = $1,
+               description = $2,
+               reservation_id = COALESCE($3, reservation_id),
+               requested_by_name_snapshot = $5,
+               requested_by_role_snapshot = $6,
+               source_type = 'FO_MAKEUP_ROOM_REQUEST',
+               updated_at = NOW()
+           WHERE id = $4
+           RETURNING *`,
+          [
+            `Make Up Room Kamar ${room.room_number} (Tamu Menginap)`,
+            defaultMakeupDesc,
+            reservationId,
+            created.id,
+            resolvedReqName,
+            resolvedReqRole
+          ]
+        );
+        if (upd.rows[0]) taskRow = upd.rows[0];
+      }
+
+      await client.query('COMMIT');
+
+      if (broadcastEvent) {
+        try {
+          broadcastEvent(
+            'RoomStatusUpdated',
+            {
+              room_id: roomId,
+              room_number: room.room_number,
+              status: 'DIRTY',
+              task_id: taskRow?.id || null,
+              makeup_room_request: true,
+              guest_name: guestName || null,
+              source: 'FO_MAKEUP_ROOM_REQUEST',
+              timestamp: new Date().toISOString()
+            },
+            propertyId
+          );
+        } catch {
+          // ignore
+        }
+      }
+
+      return res.json({
+        status: 'OK',
+        data: taskRow,
+        message: `Permintaan Make Up Room & Isi Ulang Complimentary Kamar ${room.room_number} telah dikirim ke HP Housekeeping!`
+      });
+    } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      const sc = err.statusCode || 500;
+      return res.status(sc).json({ status: 'ERROR', code: err.code || 'INTERNAL', message: err.message });
     } finally {
       client.release();
     }
@@ -995,7 +1355,10 @@ export function createHousekeepingRouter(pool: Pool, broadcastEvent?: Housekeepi
       await client.query('BEGIN');
       const rows = await upsertRoomMinibarStandard(client, propertyId, {
         room_type_id: req.body.room_type_id ? Number(req.body.room_type_id) : null,
+        room_type_ids: Array.isArray(req.body.room_type_ids) ? req.body.room_type_ids : null,
         apply_all_room_types: Boolean(req.body.apply_all_room_types),
+        exclude_standard_room_types: Boolean(req.body.exclude_standard_room_types),
+        sync_exact_room_types: Boolean(req.body.sync_exact_room_types),
         menu_item_id: Number(req.body.menu_item_id),
         standard_qty: Number(req.body.standard_qty),
         item_role: req.body.item_role,
@@ -1003,6 +1366,28 @@ export function createHousekeepingRouter(pool: Pool, broadcastEvent?: Housekeepi
       });
       await client.query('COMMIT');
       res.json({ status: 'OK', success: true, data: rows });
+    } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      const sc = err.statusCode || 500;
+      res.status(sc).json({ status: 'ERROR', code: err.code || 'INTERNAL', message: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
+  router.post('/minibar-standards/exclude-standard', async (req: Request, res: Response) => {
+    const client = await pool.connect();
+    try {
+      const propertyId = parsePropertyId(req.body.property_id || req.body.propertyId);
+      await assertPropertyExists(propertyId);
+      await client.query('BEGIN');
+      const result = await excludeStandardRoomTypesFromPaidMinibar(
+        client,
+        propertyId,
+        Array.isArray(req.body.room_type_ids) ? req.body.room_type_ids : null
+      );
+      await client.query('COMMIT');
+      res.json({ status: 'OK', success: true, data: result });
     } catch (err: any) {
       await client.query('ROLLBACK').catch(() => {});
       const sc = err.statusCode || 500;

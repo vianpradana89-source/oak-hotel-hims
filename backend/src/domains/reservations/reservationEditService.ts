@@ -1,5 +1,6 @@
 import { Pool, PoolClient } from 'pg';
 import { addDays, calculatePriceQuote, createReservationRateSnapshots, toHotelDateString } from '../pricing/pricingService';
+import { normalizeQuoteToCommercialRoomGross } from '../pricing/bookingPricingAuthority';
 import { validateEvidenceUpload, saveEvidenceFile, deleteEvidenceFile } from '../payments/evidenceStorageService';
 import { createPaymentInTransaction } from '../payments/paymentDomainService';
 import { syncPrimaryGuestFromReservation, normalizePhone, normalizeDigitsOnly, assertGuestBelongsToProperty, writeGuestAudit } from '../guests/guestService';
@@ -9,6 +10,12 @@ import { assertNoApprovedComplimentaryForMutation } from './complimentaryMutatio
 import { requirePrimaryGuestIdentity } from './reservationEditIdentityGuard';
 import { recalculateReservationFinancials } from '../stayCharges/stayChargesService';
 import { projectFolioEntryToTransaction } from '../transactions/transactionService';
+import {
+  normalizeBreakfastSelectionItems,
+  normalizeBreakfastPackageMeta,
+  syncReservationBreakfastInventoryDeduction,
+  syncReservationExtraBreakfastFolio
+} from './breakfastPackageService';
 
 export interface ReservationEditPayload {
   property_id?: number;
@@ -54,6 +61,9 @@ export interface ReservationEditPayload {
    * omits this flag when the operator actually picked a different plan.
    */
   preserve_rate_plan?: boolean;
+  breakfast_items?: Array<{ product_id: number; name: string; quantity: number }> | null;
+  breakfast_package_meta?: unknown;
+  apply_rate_plan_to_group?: boolean;
 }
 
 export interface ReservationEditAvailability {
@@ -1019,7 +1029,7 @@ export async function applyReservationEdit(
       finalGrandTotal = overrideGross;
     }
   } else if (needsQuote) {
-    quoteResult = await calculatePriceQuote(client, {
+    quoteResult = normalizeQuoteToCommercialRoomGross(await calculatePriceQuote(client, {
       property_id: propertyId,
       room_type_id: Number(targetRoomTypeId),
       rate_plan_id: targetRatePlanId ? Number(targetRatePlanId) : undefined,
@@ -1028,7 +1038,7 @@ export async function applyReservationEdit(
       stay_type: targetStayType,
       adults: targetAdults ? Number(targetAdults) : undefined,
       children: targetChildren ? Number(targetChildren) : undefined
-    });
+    }));
 
     if (!keepCurrentPrice) {
       finalSubtotal = quoteResult.room_subtotal;
@@ -1118,6 +1128,30 @@ export async function applyReservationEdit(
       reservationId
     ]
   );
+
+  if (payload.breakfast_items !== undefined || payload.breakfast_package_meta !== undefined) {
+    const normBf = normalizeBreakfastSelectionItems(payload.breakfast_items);
+    const normMeta = normalizeBreakfastPackageMeta(payload.breakfast_package_meta);
+    await client.query(
+      `UPDATE reservations
+          SET breakfast_items_json = $1::jsonb,
+              breakfast_package_meta = COALESCE($2::jsonb, breakfast_package_meta)
+        WHERE id = $3`,
+      [normBf.length > 0 ? JSON.stringify(normBf) : null, normMeta ? JSON.stringify(normMeta) : null, reservationId]
+    );
+    updatedRes.rows[0].breakfast_items_json = normBf.length > 0 ? normBf : null;
+    if (normMeta) {
+      updatedRes.rows[0].breakfast_package_meta = normMeta;
+      await syncReservationExtraBreakfastFolio(client, reservationId, propertyId, normMeta, actor || 'FO_EDIT');
+    }
+    try {
+      await client.query('SAVEPOINT sp_edit_bf_bom');
+      await syncReservationBreakfastInventoryDeduction(client, reservationId, propertyId, actor || 'FO_EDIT');
+      await client.query('RELEASE SAVEPOINT sp_edit_bf_bom');
+    } catch (_bfErr) {
+      await client.query('ROLLBACK TO SAVEPOINT sp_edit_bf_bom').catch(() => {});
+    }
+  }
 
   // If reservation is CHECKED_IN and physical room changed, update physical room statuses
   if (String(current.status || '').toUpperCase() === 'CHECKED_IN' && roomChanged) {
@@ -1516,7 +1550,7 @@ export async function previewReservationEdit(
       nightly_breakdown: []
     };
   } else {
-    quote = await calculatePriceQuote(pool, {
+    quote = normalizeQuoteToCommercialRoomGross(await calculatePriceQuote(pool, {
       property_id: propertyId,
       room_type_id: Number(targetRoomTypeId),
       rate_plan_id: targetRatePlanId ? Number(targetRatePlanId) : undefined,
@@ -1525,7 +1559,7 @@ export async function previewReservationEdit(
       stay_type: targetStayType,
       adults: targetAdults ? Number(targetAdults) : undefined,
       children: targetChildren ? Number(targetChildren) : undefined
-    });
+    }));
   }
 
   const newTotalPrice = isOta || previewMetadataOnly
@@ -1655,6 +1689,195 @@ export interface EditWithPaymentResult {
   payment_required: number;
 }
 
+function isBreakfastRatePlanRow(rp: any): boolean {
+  if (!rp) return false;
+  const mp = String(rp.meal_plan || '').trim().toUpperCase();
+  if (['WB', 'BB', 'HB', 'FB', 'AI', 'INCLUDE_BREAKFAST', 'WITH_BREAKFAST', 'BREAKFAST'].includes(mp)) {
+    return true;
+  }
+  const combined = `${rp.code || ''} ${rp.name || ''} ${rp.meal_plan_name || ''}`.toUpperCase();
+  if (combined.includes('ROOM ONLY') || combined.includes('TANPA SARAPAN')) {
+    return false;
+  }
+  return (
+    combined.includes('BREAKFAST') ||
+    combined.includes('SARAPAN') ||
+    combined.includes('- BF') ||
+    combined.includes('-WB') ||
+    /\bBF\b/.test(combined)
+  );
+}
+
+async function applyRatePlanToActiveGroupSiblings(
+  client: PoolClient,
+  propertyId: number,
+  sourceReservationId: number,
+  bookingId: number,
+  chosenRatePlanId: number,
+  payload: EditWithPaymentPayload,
+  actor: string
+): Promise<number> {
+  if (!bookingId || !chosenRatePlanId) return 0;
+
+  const chosenRpRes = await client.query(
+    `SELECT id, room_type_id, code, name, meal_plan, rate_type
+       FROM rate_plans
+      WHERE id = $1 AND property_id = $2`,
+    [chosenRatePlanId, propertyId]
+  );
+  if ((chosenRpRes.rowCount ?? 0) === 0) return 0;
+  const chosenRp = chosenRpRes.rows[0];
+  const targetIncludesBreakfast = isBreakfastRatePlanRow(chosenRp);
+
+  const allRpRes = await client.query(
+    `SELECT id, room_type_id, code, name, meal_plan, rate_type, is_active, is_archived, sort_order
+       FROM rate_plans
+      WHERE property_id = $1 AND is_active = TRUE AND COALESCE(is_archived, FALSE) = FALSE
+      ORDER BY sort_order ASC, id ASC`,
+    [propertyId]
+  );
+  const allRatePlans = allRpRes.rows;
+
+  const siblingsRes = await client.query(
+    `SELECT r.*, COALESCE(rm.room_type_id, r.booked_room_type_id_snapshot) AS current_room_type_id
+       FROM reservations r
+       LEFT JOIN rooms rm ON rm.id = r.room_id
+      WHERE r.booking_id = $1
+        AND r.id <> $2
+        AND r.status IN ('BOOKED', 'CHECKED_IN')
+        AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+      ORDER BY r.stay_sequence ASC, r.id ASC
+      FOR UPDATE OF r`,
+    [bookingId, sourceReservationId]
+  );
+
+  let updatedCount = 0;
+  for (const sib of siblingsRes.rows) {
+    const sibId = Number(sib.id);
+    const sibRoomTypeId = Number(sib.current_room_type_id || 0);
+    if (!sibRoomTypeId || sib.ota_source_id != null) continue;
+
+    // Skip if approved complimentary exists
+    const compRes = await client.query(
+      `SELECT 1 FROM complimentary_requests WHERE reservation_id = $1 AND property_id = $2 AND status = 'APPROVED' LIMIT 1`,
+      [sibId, propertyId]
+    );
+    if ((compRes.rowCount ?? 0) > 0) continue;
+
+    const sibStayType = String(sib.stay_type || 'OVERNIGHT').toUpperCase() as 'OVERNIGHT' | 'DAY_USE' | 'TRANSIT';
+    const compatiblePlans = allRatePlans.filter(
+      (rp: any) =>
+        Number(rp.room_type_id) === sibRoomTypeId &&
+        (sibStayType === 'DAY_USE' ? rp.rate_type === 'DAY_USE' : rp.rate_type !== 'DAY_USE')
+    );
+    if (compatiblePlans.length === 0) continue;
+
+    let matchedRp: any = null;
+    if (sibRoomTypeId === Number(chosenRp.room_type_id)) {
+      matchedRp = compatiblePlans.find((rp: any) => Number(rp.id) === Number(chosenRp.id)) || null;
+    }
+    if (!matchedRp) {
+      matchedRp = compatiblePlans.find((rp: any) => isBreakfastRatePlanRow(rp) === targetIncludesBreakfast) || null;
+    }
+    if (!matchedRp) continue;
+
+    const sibCheckIn = normalizeHotelDate(sib.check_in);
+    const sibCheckOut = normalizeHotelDate(sib.check_out);
+    const sibQuote = normalizeQuoteToCommercialRoomGross(
+      await calculatePriceQuote(client, {
+        property_id: propertyId,
+        room_type_id: sibRoomTypeId,
+        rate_plan_id: Number(matchedRp.id),
+        check_in: String(sibCheckIn),
+        check_out: String(sibCheckOut),
+        stay_type: sibStayType === 'DAY_USE' ? 'DAY_USE' : 'OVERNIGHT'
+      })
+    );
+
+    const sibDiscount = Math.max(0, Math.round(Number(sib.discount_amount || 0)));
+    const sibFinalTotal = Math.max(0, sibQuote.grand_total - sibDiscount);
+    const sibAmountPaid = Number(sib.amount_paid || 0);
+    const sibAppliedDeposit = Number(sib.applied_deposit || 0);
+    const sibEffectiveSettlement = sibAmountPaid + sibAppliedDeposit;
+    const sibRemaining = Math.max(0, sibFinalTotal - sibEffectiveSettlement);
+    const sibPayStatus =
+      sibEffectiveSettlement >= sibFinalTotal
+        ? 'PAID'
+        : sibEffectiveSettlement > 0
+        ? 'PARTIAL'
+        : 'UNPAID';
+
+    await client.query(`DELETE FROM reservation_nightly_rates WHERE reservation_id = $1`, [sibId]);
+    await createReservationRateSnapshots(client, sibId, propertyId, sibQuote);
+
+    await client.query(
+      `UPDATE reservations
+          SET rate_plan_id = $1,
+              subtotal_amount = $2,
+              service_amount = $3,
+              tax_amount = $4,
+              total_price = $5,
+              remaining_balance = $6,
+              payment_status = $7,
+              is_manual_override = FALSE,
+              manual_override_reason = NULL
+        WHERE id = $8`,
+      [
+        Number(matchedRp.id),
+        sibQuote.room_subtotal,
+        sibQuote.service_amount,
+        sibQuote.tax_amount,
+        sibFinalTotal,
+        sibRemaining,
+        sibPayStatus,
+        sibId
+      ]
+    );
+
+    await client.query(
+      `UPDATE folio_entries
+          SET amount = $1, base_amount = $2, tax_amount = $3, service_amount = $4
+        WHERE reservation_id = $5 AND entry_type = 'ROOM_CHARGE' AND is_voided = FALSE`,
+      [sibFinalTotal, sibQuote.room_subtotal, sibQuote.tax_amount, sibQuote.service_amount, sibId]
+    );
+
+    if (targetIncludesBreakfast && Array.isArray(payload.breakfast_items) && payload.breakfast_items.length > 0) {
+      const normBf = normalizeBreakfastSelectionItems(payload.breakfast_items);
+      if (normBf.length > 0) {
+        await client.query(
+          `UPDATE reservations
+              SET breakfast_items_json = COALESCE(breakfast_items_json, $1::jsonb)
+            WHERE id = $2`,
+          [JSON.stringify(normBf), sibId]
+        );
+      }
+    }
+
+    await recalculateReservationFinancials(client, sibId, propertyId, Math.max(0, sibAmountPaid));
+
+    await client.query(
+      `INSERT INTO audit_logs (module, action, entity, record_id, new_value, correlation_id, property_id)
+       VALUES ('PMS', 'GROUP_RATE_PLAN_BULK_UPDATE', 'RESERVATION', $1, $2, $3, $4)`,
+      [
+        String(sibId),
+        JSON.stringify({
+          source_reservation_id: sourceReservationId,
+          booking_id: bookingId,
+          new_rate_plan_id: Number(matchedRp.id),
+          new_rate_plan_name: matchedRp.name,
+          new_total_price: sibFinalTotal,
+          actor
+        }),
+        `bulk-rp-${sourceReservationId}-${Date.now()}`,
+        propertyId
+      ]
+    );
+
+    updatedCount++;
+  }
+
+  return updatedCount;
+}
 function calculateEditSettlement(
   oldTotal: number,
   newTotal: number,
@@ -1762,6 +1985,22 @@ export async function executeReservationEditWithPayment(
       requireAssignedRoom: true,
       actor
     });
+
+    if (
+      payload.apply_rate_plan_to_group === true &&
+      editResult.reservation?.booking_id &&
+      editResult.reservation?.rate_plan_id
+    ) {
+      await applyRatePlanToActiveGroupSiblings(
+        client,
+        editResult.property_id,
+        reservationId,
+        Number(editResult.reservation.booking_id),
+        Number(editResult.reservation.rate_plan_id),
+        payload,
+        actor
+      );
+    }
 
     const { old_total_price, new_total_price, price_difference } = editResult;
     const propertyId = editResult.property_id;

@@ -1,10 +1,11 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Pencil, Trash2 } from 'lucide-react';
+import { Pencil, Trash2, Settings, Plus, RotateCcw, Check, X } from 'lucide-react';
 import { authenticatedFetch } from '../../lib/authenticatedFetch';
 import { useAuth } from '../auth/AuthContext';
 import { getMasterProductCapabilities } from './productMasterPermissions';
 import ProductRecipeModal from './ProductRecipeModal';
+import { invalidateBreakfastCatalogCache } from '../booking/BreakfastPackageSelector';
 import {
   downloadProductTemplateXlsx,
   exportProductsToXlsx,
@@ -13,7 +14,13 @@ import {
   type ParsedExcelProductRow,
 } from './productExcelUtils';
 
-export type ProductTypeCode = 'RAW_MATERIAL' | 'SEMI_FINISHED' | 'FINISHED_GOOD' | 'OPERATIONAL_ITEM';
+export type ProductTypeCode =
+  | 'RAW_MATERIAL'
+  | 'SEMI_FINISHED'
+  | 'FINISHED_GOOD'
+  | 'OPERATIONAL_ITEM'
+  | 'MINI_ZOO'
+  | 'GARDEN';
 export type ProductKindCode = 'STANDARD';
 export type RoadmapProductKindCode = 'WEIGHED' | 'UNLIMITED' | 'SERVICE' | 'BUNDLE' | 'FORMULA';
 export type UnitDimension = 'COUNT' | 'WEIGHT' | 'VOLUME';
@@ -297,10 +304,13 @@ export interface ProductItem {
   category_name?: string | null;
   price: number | string | null;
   cost_price?: number | string | null;
+  last_cost?: number | string | null;
+  average_cost?: number | string | null;
   is_active?: boolean;
   is_sellable_pos?: boolean;
   track_stock?: boolean;
   track_inventory?: boolean;
+  default_location_id?: number | null;
   storage_sublocation?: string | null;
   variants?: ProductVariantDto[] | null;
   product_type?: ProductTypeCode | string | null;
@@ -340,7 +350,14 @@ interface Props {
 }
 
 type StatusFilter = 'active' | 'inactive' | 'all';
-type ProductTypeFilter = 'ALL' | 'FINISHED_GOOD' | 'SEMI_FINISHED' | 'RAW_MATERIAL' | 'OPERATIONAL_ITEM';
+type ProductTypeFilter =
+  | 'ALL'
+  | 'FINISHED_GOOD'
+  | 'SEMI_FINISHED'
+  | 'RAW_MATERIAL'
+  | 'OPERATIONAL_ITEM'
+  | 'MINI_ZOO'
+  | 'GARDEN';
 type SellableFilter = 'all' | 'sellable' | 'internal';
 type StockFilter = 'all' | 'tracked' | 'untracked';
 
@@ -350,6 +367,7 @@ export interface ProductFormState {
   name: string;
   category: string;
   price: string;
+  costPrice?: string;
   description: string;
   productType: string;
   productKind: string;
@@ -357,6 +375,7 @@ export interface ProductFormState {
   canonicalBaseUnitCode?: string;
   isSellablePos: boolean;
   trackStock?: boolean;
+  defaultLocationId?: string;
   storageSublocation?: string;
   variants?: ProductVariantFormDraft[];
 }
@@ -367,6 +386,7 @@ export const EMPTY_PRODUCT_FORM: ProductFormState = {
   name: '',
   category: '',
   price: '',
+  costPrice: '',
   description: '',
   productType: '',
   productKind: 'STANDARD',
@@ -374,6 +394,7 @@ export const EMPTY_PRODUCT_FORM: ProductFormState = {
   canonicalBaseUnitCode: '',
   isSellablePos: true,
   trackStock: false,
+  defaultLocationId: '',
   storageSublocation: '',
   variants: [],
 };
@@ -423,6 +444,8 @@ export const PRODUCT_TYPE_TABS: Array<{ key: ProductTypeFilter; label: string }>
   { key: 'SEMI_FINISHED', label: 'Setengah Jadi' },
   { key: 'RAW_MATERIAL', label: 'Bahan Baku' },
   { key: 'OPERATIONAL_ITEM', label: 'Item Operasional' },
+  { key: 'MINI_ZOO', label: 'Mini Zoo' },
+  { key: 'GARDEN', label: 'Garden' },
 ];
 
 export const PRODUCT_TYPE_CHOICES: Array<{ value: ProductTypeCode; label: string; hint: string }> = [
@@ -430,6 +453,8 @@ export const PRODUCT_TYPE_CHOICES: Array<{ value: ProductTypeCode; label: string
   { value: 'SEMI_FINISHED', label: 'Setengah Jadi', hint: 'Olahan antara / prep' },
   { value: 'RAW_MATERIAL', label: 'Bahan Baku', hint: 'Bahan mentah / stok F&B' },
   { value: 'OPERATIONAL_ITEM', label: 'Item Operasional', hint: 'Linen, handuk & amenities HK' },
+  { value: 'MINI_ZOO', label: 'Mini Zoo', hint: 'Pakan, vitamin & kebutuhan satwa' },
+  { value: 'GARDEN', label: 'Garden', hint: 'Pupuk, tanaman & perlengkapan taman' },
 ];
 
 const COMMON_BASE_UNITS = ['Porsi', 'Pcs', 'Gelas', 'Botol', 'Kaleng', 'Cup', 'Pack', 'Box', 'Kg', 'Gram', 'Liter', 'Ml'];
@@ -461,7 +486,9 @@ export function resolveInitialProductTypeFromTab(tab: ProductTypeFilter): string
     tab === 'FINISHED_GOOD' ||
     tab === 'SEMI_FINISHED' ||
     tab === 'RAW_MATERIAL' ||
-    tab === 'OPERATIONAL_ITEM'
+    tab === 'OPERATIONAL_ITEM' ||
+    tab === 'MINI_ZOO' ||
+    tab === 'GARDEN'
   ) {
     return tab;
   }
@@ -470,14 +497,20 @@ export function resolveInitialProductTypeFromTab(tab: ProductTypeFilter): string
 
 export function createInitialAddProductForm(tab: ProductTypeFilter): ProductFormState {
   const initialType = resolveInitialProductTypeFromTab(tab);
+  const isNonPosInternal =
+    initialType === 'OPERATIONAL_ITEM' ||
+    initialType === 'MINI_ZOO' ||
+    initialType === 'GARDEN';
   return {
     ...EMPTY_PRODUCT_FORM,
     productType: initialType,
-    isSellablePos: initialType === 'OPERATIONAL_ITEM' ? false : EMPTY_PRODUCT_FORM.isSellablePos,
+    isSellablePos: isNonPosInternal ? false : EMPTY_PRODUCT_FORM.isSellablePos,
     trackStock:
       initialType === 'RAW_MATERIAL' ||
       initialType === 'SEMI_FINISHED' ||
-      initialType === 'OPERATIONAL_ITEM',
+      initialType === 'OPERATIONAL_ITEM' ||
+      initialType === 'MINI_ZOO' ||
+      initialType === 'GARDEN',
   };
 }
 
@@ -486,11 +519,17 @@ export function applyProductTypeChange(form: ProductFormState, nextType: string)
   const nextTrackStock =
     upperNext === 'RAW_MATERIAL' ||
     upperNext === 'SEMI_FINISHED' ||
-    upperNext === 'OPERATIONAL_ITEM'
+    upperNext === 'OPERATIONAL_ITEM' ||
+    upperNext === 'MINI_ZOO' ||
+    upperNext === 'GARDEN'
       ? true
       : Boolean(form.trackStock);
   const nextIsSellablePos =
-    upperNext === 'OPERATIONAL_ITEM' ? false : Boolean(form.isSellablePos);
+    upperNext === 'OPERATIONAL_ITEM' ||
+    upperNext === 'MINI_ZOO' ||
+    upperNext === 'GARDEN'
+      ? false
+      : Boolean(form.isSellablePos);
   return {
     ...form,
     productType: nextType,
@@ -564,7 +603,9 @@ export function isStockTrackedCanonical(item: {
     return (
       rawType === 'RAW_MATERIAL' ||
       rawType === 'SEMI_FINISHED' ||
-      rawType === 'OPERATIONAL_ITEM'
+      rawType === 'OPERATIONAL_ITEM' ||
+      rawType === 'MINI_ZOO' ||
+      rawType === 'GARDEN'
     );
   }
   // Tepat satu flag tersedia (kompatibilitas record parsial/legacy):
@@ -581,7 +622,9 @@ export function buildEditProductForm(item: ProductItem): ProductFormState {
   const defaultTracked =
     rawType === 'RAW_MATERIAL' ||
     rawType === 'SEMI_FINISHED' ||
-    rawType === 'OPERATIONAL_ITEM';
+    rawType === 'OPERATIONAL_ITEM' ||
+    rawType === 'MINI_ZOO' ||
+    rawType === 'GARDEN';
   const effectiveTrackStock =
     typeof item.track_stock === 'boolean'
       ? item.track_inventory === false
@@ -597,6 +640,14 @@ export function buildEditProductForm(item: ProductItem): ProductFormState {
     category: item.category_id != null ? String(item.category_id) : '',
     // Simpan harga sebagai string agar 0 tampil "0", sedangkan null tampil "".
     price: item.price === 0 ? '0' : item.price != null ? String(item.price) : '',
+    costPrice:
+      item.cost_price != null && Number(item.cost_price) > 0
+        ? String(Math.round(Number(item.cost_price)))
+        : item.last_cost != null && Number(item.last_cost) > 0
+        ? String(Math.round(Number(item.last_cost)))
+        : item.average_cost != null && Number(item.average_cost) > 0
+        ? String(Math.round(Number(item.average_cost)))
+        : '',
     description: item.description || '',
     productType: item.product_type || '',
     productKind: item.product_kind || '',
@@ -604,6 +655,7 @@ export function buildEditProductForm(item: ProductItem): ProductFormState {
     canonicalBaseUnitCode: item.canonical_base_unit_code || '',
     isSellablePos: item.is_sellable_pos !== false,
     trackStock: effectiveTrackStock,
+    defaultLocationId: item.default_location_id != null ? String(item.default_location_id) : '',
     storageSublocation: typeof item.storage_sublocation === 'string' ? item.storage_sublocation : '',
     variants: Array.isArray(item.variants)
       ? item.variants.map((v) => ({
@@ -639,6 +691,10 @@ export function formatProductTypeLabel(productType?: string | null): string {
       return 'Bahan Baku';
     case 'OPERATIONAL_ITEM':
       return 'Item Operasional';
+    case 'MINI_ZOO':
+      return 'Mini Zoo';
+    case 'GARDEN':
+      return 'Garden';
     default:
       return 'Belum diatur';
   }
@@ -710,6 +766,8 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
   const [stockFilter, setStockFilter] = useState<StockFilter>('all');
   // MPUI-F03: kontrol urutan (stabil, tanpa mutasi items/props)
   const [sortKey, setSortKey] = useState<'default' | 'name_asc' | 'name_desc'>('default');
+  const [pageSize, setPageSize] = useState<'30' | '50' | '100' | 'ALL'>('30');
+  const [currentPage, setCurrentPage] = useState<number>(1);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
   const [showAddModal, setShowAddModal] = useState(false);
   const [showAddOptional, setShowAddOptional] = useState(false);
@@ -795,8 +853,377 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
     baseUnitCode: string;
   } | null>(null);
 
+  // ── Inline Quick Packaging & Cost Calculator inside Edit Produk ──
+  const [inlinePkgCode, setInlinePkgCode] = useState<string>('PAK');
+  const [inlinePkgFactor, setInlinePkgFactor] = useState<string>('');
+  const [inlinePkgBuyPrice, setInlinePkgBuyPrice] = useState<string>('');
+  const [inlinePkgSaving, setInlinePkgSaving] = useState<boolean>(false);
+  const [inlinePkgMessage, setInlinePkgMessage] = useState<string | null>(null);
+
   // ── MP-03C: State Kelola Lokasi Stok & Minibar Kamar ──
   const [canonicalUnitsCatalog, setCanonicalUnitsCatalog] = useState<readonly CanonicalUnitOption[]>(SYSTEM_CANONICAL_UNITS);
+  const [showUnitManager, setShowUnitManager] = useState<boolean>(false);
+  const [editingUnitIdx, setEditingUnitIdx] = useState<number | null>(null);
+  const [editUnitCodeDraft, setEditUnitCodeDraft] = useState<string>('');
+  const [editUnitLabelDraft, setEditUnitLabelDraft] = useState<string>('');
+  const [editUnitAllowDecimalDraft, setEditUnitAllowDecimalDraft] = useState<boolean>(false);
+  const [newUnitCodeDraft, setNewUnitCodeDraft] = useState<string>('');
+  const [newUnitLabelDraft, setNewUnitLabelDraft] = useState<string>('');
+  const [newUnitAllowDecimalDraft, setNewUnitAllowDecimalDraft] = useState<boolean>(false);
+  const [unitManagerSaving, setUnitManagerSaving] = useState<boolean>(false);
+  const [unitManagerNotice, setUnitManagerNotice] = useState<string | null>(null);
+
+  const persistCustomUnits = useCallback(
+    async (nextUnits: CanonicalUnitOption[], noticeText?: string): Promise<boolean> => {
+      if (nextUnits.length === 0) {
+        setErrorMsg('Minimal harus ada 1 satuan dasar yang aktif.');
+        return false;
+      }
+      setCanonicalUnitsCatalog(nextUnits);
+      if (propertyId) {
+        try {
+          localStorage.setItem(`oak_pos_custom_units_${propertyId}`, JSON.stringify(nextUnits));
+        } catch {
+          // ignore
+        }
+      }
+      if (!propertyId) return true;
+      setUnitManagerSaving(true);
+      try {
+        const res = await authenticatedFetch(`/api/pos/custom-units?property_id=${propertyId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            property_id: propertyId,
+            units: nextUnits,
+          }),
+        });
+        const json = await res.json().catch(() => null);
+        if (res.ok && Array.isArray((json as any)?.data) && (json as any).data.length > 0) {
+          setCanonicalUnitsCatalog((json as any).data);
+          try {
+            localStorage.setItem(`oak_pos_custom_units_${propertyId}`, JSON.stringify((json as any).data));
+          } catch {
+            // ignore
+          }
+        }
+        if (noticeText) {
+          setUnitManagerNotice(noticeText);
+          window.setTimeout(() => setUnitManagerNotice(null), 3000);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        setUnitManagerSaving(false);
+      }
+    },
+    [propertyId]
+  );
+
+  const handleSaveEditedUnit = async (idx: number) => {
+    const target = canonicalUnitsCatalog[idx];
+    if (!target) return;
+    const cleanCode = editUnitCodeDraft
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 20);
+    const cleanLabel = editUnitLabelDraft.trim().slice(0, 50);
+    if (!cleanCode || !cleanLabel) {
+      setErrorMsg('Kode dan Nama Label satuan wajib diisi.');
+      return;
+    }
+    if (canonicalUnitsCatalog.some((u, i) => i !== idx && u.code === cleanCode)) {
+      setErrorMsg(`Kode satuan "${cleanCode}" sudah digunakan.`);
+      return;
+    }
+    const nextUnits = canonicalUnitsCatalog.map((u, i) =>
+      i === idx
+        ? {
+            ...u,
+            code: cleanCode,
+            label_id: cleanLabel,
+            dimension: (editUnitAllowDecimalDraft ? 'WEIGHT' : 'COUNT') as UnitDimension,
+            allow_decimal: editUnitAllowDecimalDraft,
+            display_scale: (editUnitAllowDecimalDraft ? 3 : 0) as 0 | 3,
+            aliases: Array.from(new Set([...u.aliases, cleanCode.toLowerCase(), cleanLabel.toLowerCase()])),
+          }
+        : u
+    );
+    await persistCustomUnits(nextUnits, `Satuan "${cleanCode} — ${cleanLabel}" berhasil diperbarui.`);
+    if (newProduct.canonicalBaseUnitCode === target.code) {
+      setNewProduct((prev) => ({ ...prev, canonicalBaseUnitCode: cleanCode, baseUnit: cleanLabel }));
+    }
+    if (editProduct.canonicalBaseUnitCode === target.code) {
+      setEditProduct((prev) => ({ ...prev, canonicalBaseUnitCode: cleanCode, baseUnit: cleanLabel }));
+    }
+    setEditingUnitIdx(null);
+  };
+
+  const handleDeleteUnitOption = async (idx: number) => {
+    if (canonicalUnitsCatalog.length <= 1) {
+      setErrorMsg('Minimal harus menyisakan 1 satuan dasar.');
+      return;
+    }
+    const removed = canonicalUnitsCatalog[idx];
+    if (!removed) return;
+    const nextUnits = canonicalUnitsCatalog.filter((_, i) => i !== idx);
+    await persistCustomUnits(nextUnits, `Satuan "${removed.code}" dihapus dari daftar pilihan.`);
+    if (editingUnitIdx === idx) setEditingUnitIdx(null);
+  };
+
+  const handleAddNewUnitOption = async () => {
+    const rawLabel = newUnitLabelDraft.trim().slice(0, 50);
+    const rawCode = (newUnitCodeDraft.trim() || rawLabel)
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 20);
+    if (!rawCode || !rawLabel) {
+      setErrorMsg('Isi Kode atau Nama Satuan baru terlebih dahulu (contoh: IKAT / Karung / Sak).');
+      return;
+    }
+    if (canonicalUnitsCatalog.some((u) => u.code === rawCode)) {
+      setErrorMsg(`Kode satuan "${rawCode}" sudah ada di daftar.`);
+      return;
+    }
+    const newUnit: CanonicalUnitOption = {
+      code: rawCode,
+      dimension: newUnitAllowDecimalDraft ? 'WEIGHT' : 'COUNT',
+      label_id: rawLabel,
+      aliases: [rawCode.toLowerCase(), rawLabel.toLowerCase()],
+      allow_decimal: newUnitAllowDecimalDraft,
+      display_scale: newUnitAllowDecimalDraft ? 3 : 0,
+    };
+    const nextUnits = [...canonicalUnitsCatalog, newUnit];
+    await persistCustomUnits(nextUnits, `Satuan baru "${rawCode} — ${rawLabel}" berhasil ditambahkan.`);
+    if (showAddModal) {
+      setNewProduct((prev) => ({ ...prev, canonicalBaseUnitCode: newUnit.code, baseUnit: newUnit.label_id }));
+    }
+    if (editingItem && propertyId) {
+      setEditProduct((prev) => ({ ...prev, canonicalBaseUnitCode: newUnit.code, baseUnit: newUnit.label_id }));
+      try {
+        const patchRes = await authenticatedFetch(`/api/pos/menu/items/${editingItem.id}?property_id=${propertyId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            property_id: propertyId,
+            canonical_base_unit_code: newUnit.code,
+            base_unit: newUnit.label_id,
+            force_unlock_base_unit: true,
+            allow_custom_unit: true,
+          }),
+        });
+        const patchJson = await patchRes.json().catch(() => null);
+        if (patchRes.ok && (patchJson as any)?.data) {
+          const updatedItem = (patchJson as any).data as ProductItem;
+          setEditingItem((prev) => (prev ? { ...prev, ...updatedItem } : prev));
+          setInternalItems((prev) => prev.map((it) => (it.id === editingItem.id ? { ...it, ...updatedItem } : it)));
+        }
+      } catch {
+        // Akan tersimpan saat klik Simpan Perubahan
+      }
+    }
+    setNewUnitCodeDraft('');
+    setNewUnitLabelDraft('');
+    setNewUnitAllowDecimalDraft(false);
+  };
+
+  const handleResetDefaultUnits = async () => {
+    await persistCustomUnits([...SYSTEM_CANONICAL_UNITS], 'Daftar satuan dasar dikembalikan ke standar sistem.');
+    setEditingUnitIdx(null);
+  };
+
+  const renderUnitManagerPanel = () => {
+    if (!showUnitManager) return null;
+    return (
+      <div className="mt-2 p-3 rounded-xl bg-gray-50/90 border border-gray-200 space-y-2.5">
+        <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-gray-200">
+          <div>
+            <span className="text-[11px] font-bold text-gray-800 uppercase tracking-wide block">
+              Kelola Daftar Satuan Dasar
+            </span>
+            <span className="text-[10px] text-gray-500">
+              Tambah, ubah nama label, atau hapus satuan dasar produk properti.
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={unitManagerSaving}
+              onClick={() => void handleResetDefaultUnits()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-gray-600 hover:text-emerald-800 hover:bg-gray-100 cursor-pointer disabled:opacity-50"
+              title="Kembalikan daftar satuan standar"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset Default</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowUnitManager(false);
+                setEditingUnitIdx(null);
+              }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-gray-300 text-[11px] font-semibold text-gray-700 hover:bg-gray-100 hover:text-gray-900 cursor-pointer"
+              title="Tutup panel kelola satuan"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Tutup</span>
+            </button>
+          </div>
+        </div>
+
+        {unitManagerNotice && (
+          <div className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-medium">
+            {unitManagerNotice}
+          </div>
+        )}
+
+        <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+          {canonicalUnitsCatalog.map((u, idx) => (
+            <div
+              key={`${u.code}-${idx}`}
+              className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-gray-200 text-xs"
+            >
+              {editingUnitIdx === idx ? (
+                <div className="flex flex-wrap items-center gap-1.5 flex-1">
+                  <input
+                    type="text"
+                    value={editUnitCodeDraft}
+                    onChange={(e) => setEditUnitCodeDraft(e.target.value.toUpperCase())}
+                    placeholder="KODE"
+                    className="w-20 px-2 py-1 text-xs font-mono font-bold border border-emerald-400 rounded-md focus:outline-hidden"
+                  />
+                  <input
+                    type="text"
+                    value={editUnitLabelDraft}
+                    onChange={(e) => setEditUnitLabelDraft(e.target.value)}
+                    placeholder="Label satuan"
+                    className="flex-1 min-w-[100px] px-2 py-1 text-xs border border-emerald-400 rounded-md focus:outline-hidden"
+                    autoFocus
+                  />
+                  <select
+                    value={editUnitAllowDecimalDraft ? 'DECIMAL' : 'INTEGER'}
+                    onChange={(e) => setEditUnitAllowDecimalDraft(e.target.value === 'DECIMAL')}
+                    className="px-1.5 py-1 text-[11px] border border-emerald-400 rounded-md bg-white"
+                  >
+                    <option value="INTEGER">Bulat</option>
+                    <option value="DECIMAL">Desimal</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={unitManagerSaving}
+                    onClick={() => void handleSaveEditedUnit(idx)}
+                    className="p-1 text-emerald-700 hover:bg-emerald-50 rounded cursor-pointer"
+                    title="Simpan perubahan satuan"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingUnitIdx(null)}
+                    className="p-1 text-gray-500 hover:bg-gray-100 rounded cursor-pointer"
+                    title="Batal"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center gap-1.5 truncate pr-2">
+                    <span className="font-mono font-bold text-emerald-900">{u.code}</span>
+                    <span className="text-gray-400">—</span>
+                    <span className="text-gray-800 font-medium truncate">{u.label_id}</span>
+                    <span className="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-gray-100 text-gray-600 border border-gray-200">
+                      {u.allow_decimal ? 'Desimal' : 'Bulat'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={unitManagerSaving}
+                      onClick={() => {
+                        setEditingUnitIdx(idx);
+                        setEditUnitCodeDraft(u.code);
+                        setEditUnitLabelDraft(u.label_id);
+                        setEditUnitAllowDecimalDraft(Boolean(u.allow_decimal));
+                      }}
+                      className="p-1 text-slate-600 hover:text-emerald-700 hover:bg-emerald-50 rounded cursor-pointer"
+                      title="Ganti / Edit satuan"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={unitManagerSaving || canonicalUnitsCatalog.length <= 1}
+                      onClick={() => void handleDeleteUnitOption(idx)}
+                      className="p-1 text-slate-600 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer disabled:opacity-30"
+                      title="Hapus satuan"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="pt-1.5 border-t border-gray-200 flex flex-wrap items-center gap-1.5">
+          <input
+            type="text"
+            value={newUnitCodeDraft}
+            onChange={(e) => setNewUnitCodeDraft(e.target.value.toUpperCase())}
+            placeholder="Kode (cth: IKAT)"
+            className="w-28 px-2.5 py-1.5 text-xs font-mono bg-white border border-gray-300 rounded-lg focus:outline-hidden focus:border-emerald-600"
+          />
+          <input
+            type="text"
+            value={newUnitLabelDraft}
+            onChange={(e) => setNewUnitLabelDraft(e.target.value)}
+            placeholder="Nama label (cth: Ikat / Karung / Sak)"
+            className="flex-1 min-w-[140px] px-2.5 py-1.5 text-xs bg-white border border-gray-300 rounded-lg focus:outline-hidden focus:border-emerald-600"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void handleAddNewUnitOption();
+              }
+            }}
+          />
+          <select
+            value={newUnitAllowDecimalDraft ? 'DECIMAL' : 'INTEGER'}
+            onChange={(e) => setNewUnitAllowDecimalDraft(e.target.value === 'DECIMAL')}
+            className="px-2 py-1.5 text-xs bg-white border border-gray-300 rounded-lg"
+          >
+            <option value="INTEGER">Bulat</option>
+            <option value="DECIMAL">Desimal</option>
+          </select>
+          <button
+            type="button"
+            disabled={unitManagerSaving}
+            onClick={() => void handleAddNewUnitOption()}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-800 text-white text-xs font-semibold hover:bg-emerald-900 cursor-pointer shrink-0 disabled:opacity-50"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Tambah</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowUnitManager(false);
+              setEditingUnitIdx(null);
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-gray-300 text-gray-700 text-xs font-semibold hover:bg-gray-100 cursor-pointer shrink-0 ml-auto"
+          >
+            <Check className="w-3.5 h-3.5 text-emerald-700" />
+            <span>Selesai / Tutup</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
   const [showStockLocationsModal, setShowStockLocationsModal] = useState<boolean>(false);
   const [stockLocations, setStockLocations] = useState<StockLocationItem[]>([]);
   const [roomCandidates, setRoomCandidates] = useState<RoomMinibarCandidate[]>([]);
@@ -821,6 +1248,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
 
   // ── MP-04C: State Formula Resep / Bill of Materials (BOM) ──
   const [recipeModalItem, setRecipeModalItem] = useState<ProductItem | null>(null);
+  const [selectedProductIds, setSelectedProductIds] = useState<number[]>([]);
 
   const openRecipeModal = (item: ProductItem) => {
     setRecipeModalItem(item);
@@ -963,6 +1391,61 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
   // oleh effect [statusFilter, propertyId] & [propertyId], TIDAK dibaca dari
   // closure handler submit. Handler mutasi membaca ref ini SETELAH guard.
   const ctxRef = useRef<{ propertyId: number | null; statusFilter: StatusFilter }>({ propertyId: null, statusFilter: 'active' });
+  const [breakfastCatalogMap, setBreakfastCatalogMap] = useState<
+    Record<number, { is_breakfast_package_option: boolean; breakfast_option_role: string }>
+  >({});
+
+  const loadBreakfastOptionsMap = useCallback(async (pid?: number | null) => {
+    const targetPid = pid ?? propertyId;
+    if (!targetPid) return;
+    try {
+      const res = await authenticatedFetch(`/api/reservations/breakfast-catalog?property_id=${targetPid}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const list = Array.isArray(data?.data) ? data.data : Array.isArray(data?.items) ? data.items : [];
+      const nextMap: Record<number, { is_breakfast_package_option: boolean; breakfast_option_role: string }> = {};
+      for (const it of list) {
+        const idNum = Number(it.product_id || it.id);
+        if (idNum > 0) {
+          nextMap[idNum] = {
+            is_breakfast_package_option: Boolean(it.is_breakfast_package_option),
+            breakfast_option_role: String(it.breakfast_option_role || 'MAIN'),
+          };
+        }
+      }
+      setBreakfastCatalogMap(nextMap);
+    } catch {
+      // non-blocking
+    }
+  }, [propertyId]);
+
+  const handleToggleBreakfastOption = async (
+    productId: number,
+    nextOn?: boolean,
+    nextRole?: string
+  ) => {
+    if (!propertyId) return;
+    try {
+      const res = await authenticatedFetch(
+        `/api/reservations/breakfast-catalog/${productId}/toggle`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            property_id: propertyId,
+            is_breakfast_package_option: nextOn,
+            breakfast_option_role: nextRole,
+          }),
+        }
+      );
+      if (res.ok) {
+        invalidateBreakfastCatalogCache(propertyId);
+        await loadBreakfastOptionsMap(propertyId);
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   const loadProducts = useCallback(async (
     status: StatusFilter = statusFilter,
@@ -993,6 +1476,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
       if (Array.isArray(rawCanonicalUnits) && rawCanonicalUnits.length > 0) {
         setCanonicalUnitsCatalog(rawCanonicalUnits);
       }
+      void loadBreakfastOptionsMap(pid);
       return 'ok';
     } catch (err: any) {
       if (isStaleFetch()) return 'stale';
@@ -1045,10 +1529,11 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
       setShowEditOptional(false);
       setShowCategoryModal(false);
       setSelectedCategory('ALL');
-      setProductTypeFilter('ALL');
+      setProductTypeFilter('FINISHED_GOOD');
       setSellableFilter('all');
       setStockFilter('all');
       setSearchQuery('');
+      setCurrentPage(1);
       setErrorMsg(null);
       setSuccessMsg(null);
       setLoading(false);
@@ -1062,15 +1547,16 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
     setShowEditOptional(false);
     setShowCategoryModal(false);
     setSelectedCategory('ALL');
-    setProductTypeFilter('ALL');
+    setProductTypeFilter('FINISHED_GOOD');
     setSellableFilter('all');
     setStockFilter('all');
     setSearchQuery('');
+    setCurrentPage(1);
     setErrorMsg(null);
     setSuccessMsg(null);
     setLoading(true);
-    void loadProducts('active', propertyId);
-  }, [propertyId]); // sengaja hanya propertyId; loadProducts di deps karena useMemo
+    void loadStockLocationsAndCandidates(propertyId);
+  }, [propertyId]); // loadProducts dipanggil satu kali oleh useEffect([statusFilter, propertyId]) di bawah
 
   // Fokus otomatis ke input Nama Produk saat modal tambah dibuka.
   useEffect(() => {
@@ -1240,6 +1726,8 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
     const semiCount = items.filter((i) => i.product_type === 'SEMI_FINISHED').length;
     const rawCount = items.filter((i) => i.product_type === 'RAW_MATERIAL').length;
     const operationalCount = items.filter((i) => i.product_type === 'OPERATIONAL_ITEM').length;
+    const miniZooCount = items.filter((i) => i.product_type === 'MINI_ZOO').length;
+    const gardenCount = items.filter((i) => i.product_type === 'GARDEN').length;
     const unsetTypeCount = items.filter((i) => !i.product_type).length;
     const stockTrackedCount = items.filter((i) => isStockTrackedCanonical(i)).length;
     return {
@@ -1251,6 +1739,8 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
       semiCount,
       rawCount,
       operationalCount,
+      miniZooCount,
+      gardenCount,
       unsetTypeCount,
       stockTrackedCount,
       categories: categories.length,
@@ -1263,6 +1753,8 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
     SEMI_FINISHED: stats.semiCount,
     RAW_MATERIAL: stats.rawCount,
     OPERATIONAL_ITEM: stats.operationalCount,
+    MINI_ZOO: stats.miniZooCount,
+    GARDEN: stats.gardenCount,
   }), [stats]);
 
   const filteredItems = useMemo(() => {
@@ -1299,6 +1791,19 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
     }
     return list;
   }, [items, searchQuery, selectedCategory, productTypeFilter, sellableFilter, stockFilter, statusFilter, sortKey]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, selectedCategory, productTypeFilter, sellableFilter, stockFilter, statusFilter, sortKey, pageSize]);
+
+  const numericPageSize = pageSize === 'ALL' ? Math.max(1, filteredItems.length) : Number(pageSize) || 30;
+  const totalPages = pageSize === 'ALL' ? 1 : Math.max(1, Math.ceil(filteredItems.length / numericPageSize));
+  const safeCurrentPage = Math.min(Math.max(1, currentPage), totalPages);
+  const paginatedItems = useMemo(() => {
+    if (pageSize === 'ALL') return filteredItems;
+    const start = (safeCurrentPage - 1) * numericPageSize;
+    return filteredItems.slice(start, start + numericPageSize);
+  }, [filteredItems, pageSize, safeCurrentPage, numericPageSize]);
 
   const handleRefresh = async () => {
     const { propertyId: pid, statusFilter: sf } = ctxRef.current;
@@ -1466,10 +1971,26 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
       };
       if (canonicalCodeClean !== '') {
         productPayload.canonical_base_unit_code = canonicalCodeClean;
+        const sysMatch = SYSTEM_CANONICAL_UNITS.find((u) => u.code === canonicalCodeClean);
+        if (!sysMatch || (baseUnitClean !== '' && baseUnitClean.toLowerCase() !== sysMatch.label_id.toLowerCase())) {
+          productPayload.allow_custom_unit = true;
+        }
       }
       const addSublocationClean = (newProduct.storageSublocation || '').trim();
       if (addSublocationClean !== '') {
         productPayload.storage_sublocation = addSublocationClean;
+      }
+      if (newProduct.defaultLocationId && newProduct.defaultLocationId.trim() !== '') {
+        const dlId = Number(newProduct.defaultLocationId);
+        if (Number.isInteger(dlId) && dlId > 0) {
+          productPayload.default_location_id = dlId;
+        }
+      }
+      if (newProduct.costPrice !== undefined && newProduct.costPrice.trim() !== '') {
+        const cVal = Number(newProduct.costPrice.trim());
+        if (Number.isFinite(cVal) && cVal >= 0) {
+          productPayload.cost_price = Math.round(cVal);
+        }
       }
       if (newProduct.productType === 'FINISHED_GOOD' && Array.isArray(newProduct.variants)) {
         productPayload.variants = newProduct.variants
@@ -1512,6 +2033,10 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
         }
         targetItemId = createdId;
         setUnconfirmedCreate(false);
+        const selCatObj = categories.find((c) => String(c.id) === String(newProduct.category));
+        if (selCatObj && String(selCatObj.name || '').trim().toUpperCase() === 'BREAKFAST') {
+          await handleToggleBreakfastOption(createdId, true, 'MAIN');
+        }
         if (addPhotoFile) {
           setPendingCreatedItem({ id: createdId, name: newProduct.name.trim() });
         }
@@ -1651,6 +2176,11 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
       if (nextSublocation !== origSublocation || nextSublocation !== '') {
         patch.storage_sublocation = nextSublocation === '' ? null : nextSublocation;
       }
+      const origDefaultLoc = editingItem.default_location_id != null ? String(editingItem.default_location_id) : '';
+      const nextDefaultLoc = (editProduct.defaultLocationId || '').trim();
+      if (nextDefaultLoc !== origDefaultLoc) {
+        patch.default_location_id = nextDefaultLoc === '' ? null : Number(nextDefaultLoc) || null;
+      }
       if (editProduct.productType === 'FINISHED_GOOD' && Array.isArray(editProduct.variants)) {
         patch.variants = editProduct.variants
           .filter((v) => v.name.trim() !== '')
@@ -1679,16 +2209,21 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
           baseUnitClean === ''
             ? getCanonicalUnitByCode(canonicalCodeClean, canonicalUnitsCatalog)?.label_id || canonicalCodeClean
             : baseUnitClean;
+        patch.force_unlock_base_unit = true;
+        patch.allow_custom_unit = true;
       } else if (baseUnitClean === '') {
         // "Belum diatur": kedua field dikosongkan secara eksplisit.
         patch.base_unit = null;
         patch.canonical_base_unit_code = null;
+        patch.force_unlock_base_unit = true;
       } else {
         // Satuan beralih ke teks legacy nonkosong (mis. BOTOL -> "ikat"):
         // kirim base_unit saja dan HILANGKAN canonical_base_unit_code dari
         // payload. Mengirim null bersamaan dengan teks legacy ditolak backend
         // sebagai CONFLICTING_BASE_UNIT_FIELDS.
         patch.base_unit = baseUnitClean;
+        patch.force_unlock_base_unit = true;
+        patch.allow_custom_unit = true;
       }
       // Harga:
       // - Bila diisi angka valid (termasuk 0), kirim angka tersebut.
@@ -1699,6 +2234,20 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
         patch.price = priceVal;
       } else if (!editProduct.isSellablePos) {
         patch.price = null;
+      }
+      if (editProduct.costPrice !== undefined) {
+        const rawCostStr = editProduct.costPrice.trim();
+        if (rawCostStr !== '') {
+          const cVal = Number(rawCostStr);
+          if (Number.isFinite(cVal) && cVal >= 0) {
+            patch.cost_price = Math.round(cVal);
+          }
+        } else {
+          const prevCost = Number(editingItem.cost_price ?? editingItem.last_cost ?? editingItem.average_cost ?? 0);
+          if (prevCost > 0) {
+            patch.cost_price = 0;
+          }
+        }
       }
       const res = await authenticatedFetch(`/api/pos/menu/items/${editingItem.id}?property_id=${targetPropertyId}`, {
         method: 'PATCH',
@@ -1840,6 +2389,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
         throw new Error((json as any)?.message || 'Gagal menghapus produk');
       }
       setSuccessMsg(`Produk "${item.name}" berhasil dihapus.`);
+      setSelectedProductIds((prev) => prev.filter((id) => id !== item.id));
       const { propertyId: curPid, statusFilter: curSf } = ctxRef.current;
       await loadProducts(curSf, curPid);
       if (stale()) return;
@@ -1851,12 +2401,60 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
     }
   };
 
+  const handleBulkDeleteProducts = async () => {
+    if (!capabilities.canEdit && !capabilities.canToggleStatus) return;
+    if (!propertyId || selectedProductIds.length === 0) return;
+    const count = selectedProductIds.length;
+    if (
+      !window.confirm(
+        `Hapus ${count} produk yang dipilih?\n\nSeluruh produk terpilih akan dihapus dari daftar Master Barang & Produk, namun riwayat penjualan POS tetap tersimpan utuh.`
+      )
+    ) {
+      return;
+    }
+    const targetPropertyId = propertyId;
+    const idsToDelete = [...selectedProductIds];
+    const ctx = { pid: targetPropertyId, propGen: propGenRef.current, mutGen: ++savingMutGen.current };
+    const stale = () => isMutationStale(ctx);
+    try {
+      setSaving(true);
+      setErrorMsg(null);
+      const res = await authenticatedFetch('/api/pos/menu/items/bulk-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          property_id: targetPropertyId,
+          item_ids: idsToDelete,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (stale()) return;
+      if (!res.ok) {
+        throw new Error((json as any)?.message || 'Gagal menghapus produk terpilih');
+      }
+      setSelectedProductIds([]);
+      setSuccessMsg(
+        (json as any)?.message || `${count} produk berhasil dihapus dari Master Barang & Produk.`
+      );
+      const { propertyId: curPid, statusFilter: curSf } = ctxRef.current;
+      await loadProducts(curSf, curPid);
+      if (stale()) return;
+      onRefresh?.();
+    } catch (err: any) {
+      if (!stale()) setErrorMsg(err?.message || 'Gagal menghapus produk terpilih');
+    } finally {
+      if (!stale() && ctx.mutGen === savingMutGen.current) setSaving(false);
+    }
+  };
+
   const openAddModal = () => {
     if (!capabilities.canCreate) return;
     setErrorMsg(null);
     clearAddPhoto();
     setPendingCreatedItem(null);
     setUnconfirmedCreate(false);
+    setShowUnitManager(false);
+    setEditingUnitIdx(null);
     setNewProduct(createInitialAddProductForm(productTypeFilter));
     setShowAddOptional(false);
     setShowAddModal(true);
@@ -1868,6 +2466,8 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
     clearAddPhoto();
     setPendingCreatedItem(null);
     setUnconfirmedCreate(false);
+    setShowUnitManager(false);
+    setEditingUnitIdx(null);
     setShowAddModal(false);
     setErrorMsg(null);
     if (shouldRefreshCatalog) {
@@ -1919,16 +2519,125 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
     setErrorMsg(null);
     clearEditDraftPhoto();
     setEditRemovePhoto(false);
+    setShowUnitManager(false);
+    setEditingUnitIdx(null);
     const nextEditForm = buildEditProductForm(item);
     setEditProduct(nextEditForm);
     setShowEditOptional(Boolean(nextEditForm.code.trim() || nextEditForm.description.trim()));
     setEditingItem(item);
+
+    // Pre-populate inline packaging calculator if item has packaging conversions
+    setInlinePkgMessage(null);
+    const pkgs = Array.isArray(item.packaging_conversions) ? item.packaging_conversions.filter((p) => p.is_active) : [];
+    const defPkg = pkgs.find((p) => p.is_default_purchase) || pkgs[0];
+    const baseCostNum = Number(item.cost_price ?? item.last_cost ?? item.average_cost ?? 0);
+    if (defPkg) {
+      const fNum = parseFloat(defPkg.to_base_factor) || 0;
+      setInlinePkgCode(defPkg.packaging_code || 'PAK');
+      setInlinePkgFactor(fNum > 0 ? String(fNum) : '');
+      setInlinePkgBuyPrice(
+        fNum > 0 && baseCostNum > 0 ? String(Math.round(baseCostNum * fNum)) : ''
+      );
+    } else {
+      setInlinePkgCode('PAK');
+      setInlinePkgFactor('');
+      setInlinePkgBuyPrice('');
+    }
+    if (propertyId) {
+      void loadPackagingsForItem(item.id, propertyId).then((res) => {
+        if (res.status === 'ok' && res.items.length > 0) {
+          const activePkgs = res.items.filter((p) => p.is_active);
+          const p0 = activePkgs.find((p) => p.is_default_purchase) || activePkgs[0];
+          if (p0) {
+            const fNum = parseFloat(p0.to_base_factor) || 0;
+            setInlinePkgCode(p0.packaging_code || 'PAK');
+            setInlinePkgFactor(fNum > 0 ? String(fNum) : '');
+            if (fNum > 0 && baseCostNum > 0) {
+              setInlinePkgBuyPrice(String(Math.round(baseCostNum * fNum)));
+            }
+          }
+        }
+      });
+    }
+  };
+
+  const handleSaveInlinePackagingInEdit = async () => {
+    if (!editingItem || !propertyId) return;
+    const baseUnitCode = (editProduct.canonicalBaseUnitCode || editingItem.canonical_base_unit_code || 'GRAM')
+      .trim()
+      .toUpperCase();
+    const pkgCode = (inlinePkgCode || 'PAK').trim().toUpperCase();
+    const factorNum = parseFloat(inlinePkgFactor);
+    if (!Number.isFinite(factorNum) || factorNum <= 0) {
+      setErrorMsg('Isi per 1 kemasan harus berupa angka lebih dari 0 (contoh: 200)');
+      return;
+    }
+    const pkgLabel = `Kemasan ${factorNum} ${baseUnitCode}`;
+    try {
+      setInlinePkgSaving(true);
+      setInlinePkgMessage(null);
+      setErrorMsg(null);
+      const existingPkg = packagingItems.find(
+        (p) => p.packaging_code.toUpperCase() === pkgCode && p.is_active
+      );
+      if (existingPkg) {
+        const res = await authenticatedFetch(
+          `/api/pos/menu/items/${editingItem.id}/packagings/${existingPkg.id}?property_id=${propertyId}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              property_id: propertyId,
+              packaging_label: pkgLabel,
+              to_base_factor: String(factorNum),
+              is_default_purchase: true,
+            }),
+          }
+        );
+        if (!res.ok) {
+          const j = await res.json().catch(() => null);
+          throw new Error((j as any)?.message || 'Gagal memperbarui konversi kemasan');
+        }
+      } else {
+        const res = await authenticatedFetch(
+          `/api/pos/menu/items/${editingItem.id}/packagings?property_id=${propertyId}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              property_id: propertyId,
+              idempotency_key: createPackagingIdempotencyKey(propertyId, editingItem.id),
+              packaging_code: pkgCode,
+              packaging_label: pkgLabel,
+              base_unit_code: baseUnitCode,
+              to_base_factor: String(factorNum),
+              is_default_purchase: true,
+            }),
+          }
+        );
+        if (!res.ok) {
+          const j = await res.json().catch(() => null);
+          throw new Error((j as any)?.message || 'Gagal menyimpan konversi kemasan');
+        }
+      }
+      await loadPackagingsForItem(editingItem.id, propertyId);
+      await loadProducts(statusFilter, propertyId);
+      setInlinePkgMessage(
+        `Tersimpan: 1 ${pkgCode} = ${factorNum.toLocaleString('id-ID')} ${baseUnitCode} (Kemasan Beli Default)`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Gagal menyimpan kemasan');
+    } finally {
+      setInlinePkgSaving(false);
+    }
   };
 
   const closeEditModal = () => {
     if (saving) return;
     clearEditDraftPhoto();
     setEditRemovePhoto(false);
+    setShowUnitManager(false);
+    setEditingUnitIdx(null);
     setEditingItem(null);
     setErrorMsg(null);
   };
@@ -2730,16 +3439,22 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
       setStockLocationErrorMsg('Kamar fisik wajib dipilih untuk lokasi bertipe Minibar Kamar');
       return;
     }
-    if (isRoomMinibar && stockLocationForm.mode === 'add' && roomIdVal != null) {
+    if (isRoomMinibar && roomIdVal != null) {
       const selectedCandidate = roomCandidates.find((r) => Number(r.room_id) === roomIdVal);
       const existingLocId =
         selectedCandidate?.existing_stock_location_id ?? selectedCandidate?.existing_location_id ?? null;
       const existingLocCode =
         selectedCandidate?.existing_stock_location_code ?? selectedCandidate?.existing_location_code ?? null;
+      const isSameEditedLocation =
+        stockLocationForm.mode === 'edit' &&
+        stockLocationForm.id != null &&
+        existingLocId != null &&
+        Number(existingLocId) === Number(stockLocationForm.id);
       if (
-        existingLocId != null ||
-        Boolean(existingLocCode) ||
-        selectedCandidate?.is_available_for_minibar === false
+        !isSameEditedLocation &&
+        (existingLocId != null ||
+          Boolean(existingLocCode) ||
+          selectedCandidate?.is_available_for_minibar === false)
       ) {
         setStockLocationErrorMsg(
           `Kamar ${selectedCandidate?.room_number || roomIdVal} sudah memiliki lokasi minibar (${existingLocCode || existingLocId})`
@@ -2754,22 +3469,14 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
     try {
       setSaving(true);
       setStockLocationErrorMsg(null);
-      const payload =
-        stockLocationForm.mode === 'add'
-          ? {
-              property_id: targetPropertyId,
-              code: codeClean,
-              name: nameClean,
-              location_type: stockLocationForm.locationType,
-              room_id: isRoomMinibar ? roomIdVal : null,
-              notes: stockLocationForm.notes.trim() === '' ? null : stockLocationForm.notes.trim(),
-            }
-          : {
-              property_id: targetPropertyId,
-              code: codeClean,
-              name: nameClean,
-              notes: stockLocationForm.notes.trim() === '' ? null : stockLocationForm.notes.trim(),
-            };
+      const payload = {
+        property_id: targetPropertyId,
+        code: codeClean,
+        name: nameClean,
+        location_type: stockLocationForm.locationType,
+        room_id: isRoomMinibar ? roomIdVal : null,
+        notes: stockLocationForm.notes.trim() === '' ? null : stockLocationForm.notes.trim(),
+      };
       const url =
         stockLocationForm.mode === 'add'
           ? `/api/pos/stock-locations?property_id=${targetPropertyId}`
@@ -2850,6 +3557,10 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
         return 'bg-sky-50 text-sky-800 border-sky-200';
       case 'OPERATIONAL_ITEM':
         return 'bg-purple-50 text-purple-800 border-purple-200';
+      case 'MINI_ZOO':
+        return 'bg-orange-50 text-orange-800 border-orange-200';
+      case 'GARDEN':
+        return 'bg-lime-50 text-lime-800 border-lime-200';
       default:
         return 'bg-gray-50 text-gray-500 border-gray-200';
     }
@@ -2864,19 +3575,19 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
       </datalist>
 
       {/* Header Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-gray-200/80 shadow-xs">
-        <div>
-          <div className="flex items-center gap-2 mb-1">
-            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-wider bg-emerald-50 text-emerald-800 border border-emerald-200/60 uppercase">
-              Manajemen Persediaan
-            </span>
-            <span className="text-xs text-gray-400">•</span>
-            <span className="text-xs text-gray-500">Property #{propertyId || 1}</span>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-gray-200/80 shadow-xs">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+            </svg>
           </div>
-          <h1 className="text-2xl font-black text-gray-900 tracking-tight">Master Barang &amp; Produk</h1>
-          <p className="text-xs sm:text-sm text-gray-500 mt-1">
-            Katalog barang operasional hotel, bahan baku, dan produk/menu POS beserta satuan dasar serta pengaturan visibilitas katalog POS.
-          </p>
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 leading-tight">Master Barang &amp; Produk</h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Katalog barang operasional hotel, bahan baku, dan produk/menu POS beserta satuan dasar serta pengaturan visibilitas katalog POS.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -3184,19 +3895,40 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
 
         </div>
 
-        {/* MPUI-F03: kontrol urutan nama */}
-        <div className="flex items-center gap-2 w-full sm:w-auto">
-          <label className="text-xs text-gray-400 font-medium shrink-0" htmlFor="product-sort-select">Urutkan:</label>
-          <select
-            id="product-sort-select"
-            value={sortKey}
-            onChange={(e) => setSortKey(e.target.value as 'default' | 'name_asc' | 'name_desc')}
-            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 text-gray-700 border border-gray-200 cursor-pointer focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
-          >
-            <option value="default">Default (ID)</option>
-            <option value="name_asc">Nama A–Z</option>
-            <option value="name_desc">Nama Z–A</option>
-          </select>
+        {/* MPUI-F03: kontrol urutan nama + Baris per halaman */}
+        <div className="flex flex-wrap items-center justify-between gap-3 w-full">
+          <div className="flex items-center gap-2">
+            <label className="text-xs text-gray-400 font-medium shrink-0" htmlFor="product-sort-select">Urutkan:</label>
+            <select
+              id="product-sort-select"
+              value={sortKey}
+              onChange={(e) => setSortKey(e.target.value as 'default' | 'name_asc' | 'name_desc')}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 text-gray-700 border border-gray-200 cursor-pointer focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+            >
+              <option value="default">Default (ID)</option>
+              <option value="name_asc">Nama A–Z</option>
+              <option value="name_desc">Nama Z–A</option>
+            </select>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <label className="text-xs text-gray-500 font-medium shrink-0" htmlFor="product-page-size-select">Baris</label>
+            <select
+              id="product-page-size-select"
+              aria-label="Baris per halaman"
+              value={pageSize}
+              onChange={(e) => {
+                setPageSize(e.target.value as '30' | '50' | '100' | 'ALL');
+                setCurrentPage(1);
+              }}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-gray-800 border border-emerald-500/70 cursor-pointer focus:ring-2 focus:ring-emerald-500 focus:outline-hidden shadow-2xs"
+            >
+              <option value="30">30</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="ALL">Semua</option>
+            </select>
+          </div>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex items-center gap-2">
@@ -3285,36 +4017,116 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
         </div>
       ) : (
         <div className="bg-white border border-gray-200 rounded-2xl overflow-hidden shadow-xs">
+          {selectedProductIds.length > 0 && (
+            <div className="px-4 py-2.5 bg-blue-50/90 border-b border-blue-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 font-bold text-blue-900">
+                <span className="inline-flex items-center justify-center px-2 py-0.5 rounded-full bg-blue-600 text-white text-[11px] font-extrabold">
+                  {selectedProductIds.length}
+                </span>
+                <span>produk dipilih</span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedProductIds([])}
+                  disabled={saving}
+                  className="ml-2 text-blue-700 hover:text-blue-950 underline font-semibold cursor-pointer"
+                >
+                  Batal Pilih
+                </button>
+              </div>
+              {(capabilities.canEdit || capabilities.canToggleStatus) && (
+                <button
+                  type="button"
+                  onClick={() => void handleBulkDeleteProducts()}
+                  disabled={saving}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs shadow-2xs transition cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Hapus {selectedProductIds.length} Produk Terpilih</span>
+                </button>
+              )}
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs sm:text-sm">
               <thead className="bg-gray-50/80 border-b border-gray-200 text-gray-600 font-semibold uppercase text-[11px] tracking-wider">
                 <tr>
-                  <th className="py-3 px-4">Produk</th>
+                  <th className="py-3 pl-4 pr-2 w-10">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua produk yang tampil"
+                      checked={
+                        paginatedItems.length > 0 &&
+                        paginatedItems.every((fi) => selectedProductIds.includes(fi.id))
+                      }
+                      onChange={(e) => {
+                        if (e.target.checked) {
+                          const visibleIds = paginatedItems.map((fi) => fi.id);
+                          setSelectedProductIds((prev) =>
+                            Array.from(new Set([...prev, ...visibleIds]))
+                          );
+                        } else {
+                          const visibleSet = new Set(paginatedItems.map((fi) => fi.id));
+                          setSelectedProductIds((prev) =>
+                            prev.filter((id) => !visibleSet.has(id))
+                          );
+                        }
+                      }}
+                      className="w-4 h-4 rounded border-gray-300 accent-blue-600 cursor-pointer"
+                    />
+                  </th>
+                  <th className="py-3 px-4">Produk ↑</th>
                   <th className="py-3 px-4">Tipe</th>
                   <th className="py-3 px-4">Kategori</th>
                   <th className="py-3 px-4">Satuan</th>
+                  <th className="py-3 px-4 text-right">Harga Beli / HPP</th>
                   <th className="py-3 px-4 text-right">Harga Jual</th>
                   <th className="py-3 px-4 text-center">Status</th>
                   <th className="py-3 px-4 text-right">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {filteredItems.length === 0 ? (
+                {paginatedItems.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="py-12 text-center text-gray-400">
+                    <td colSpan={9} className="py-12 text-center text-gray-400">
                       Tidak ada produk yang cocok dengan filter pencarian.
                     </td>
                   </tr>
                 ) : (
-                  filteredItems.map((item) => {
+                  paginatedItems.map((item) => {
                     const isSellable = item.is_sellable_pos !== false;
                     const priceDisplay = formatSellingPriceDisplay(item.price, isSellable);
                     const typeLabel = item.product_type_label || formatProductTypeLabel(item.product_type);
                     const unitLabel = formatBaseUnitLabel(item.base_unit);
                     const isStockTracked = isStockTrackedCanonical(item);
                     const isActive = item.is_active !== false;
+                    const isChecked = selectedProductIds.includes(item.id);
                     return (
-                      <tr key={item.id} className="hover:bg-gray-50/60 transition-colors">
+                      <tr
+                        key={item.id}
+                        className={`hover:bg-gray-50/60 transition-colors ${
+                          isChecked ? 'bg-blue-50/30' : ''
+                        }`}
+                      >
+                        {/* Kolom Checklist */}
+                        <td className="py-3 pl-4 pr-2 w-10">
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih produk ${item.name}`}
+                            checked={isChecked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedProductIds((prev) =>
+                                  prev.includes(item.id) ? prev : [...prev, item.id]
+                                );
+                              } else {
+                                setSelectedProductIds((prev) =>
+                                  prev.filter((id) => id !== item.id)
+                                );
+                              }
+                            }}
+                            className="w-4 h-4 rounded border-gray-300 accent-blue-600 cursor-pointer"
+                          />
+                        </td>
                         {/* Kolom Produk: foto + nama + ikon POS/stok + SKU */}
                         <td className="py-3 px-4">
                           <div className="flex items-center gap-3 min-w-0">
@@ -3358,6 +4170,42 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                                     <span>📍 {item.storage_sublocation}</span>
                                   </span>
                                 )}
+                                {(String((item as any).category || (item as any).category_name || '').toUpperCase() === 'BREAKFAST' ||
+                                  /^BF\b|BREAKFAST/i.test(String(item.name || '')) ||
+                                  /^KCH\.BF\./i.test(String(item.item_code || ''))) && (() => {
+                                  const isRateCardItem =
+                                    String(item.name || '').trim().toUpperCase() === 'BREAKFAST' ||
+                                    String(item.item_code || '').trim().toUpperCase() === 'KCH.BF.000';
+                                  if (isRateCardItem) {
+                                    return (
+                                      <span
+                                        title="Tarif Extra Breakfast Berbayar"
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-300 text-[10px] font-bold"
+                                      >
+                                        <span>💳 Tarif Extra BF</span>
+                                      </span>
+                                    );
+                                  }
+                                  const bfMeta = breakfastCatalogMap[item.id];
+                                  const isOn = bfMeta
+                                    ? bfMeta.is_breakfast_package_option
+                                    : /^BF\s+/i.test(String(item.name || ''));
+                                  const role = bfMeta?.breakfast_option_role || 'MAIN';
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleBreakfastOption(item.id, !isOn, role)}
+                                      title="Klik untuk mengaktifkan (ON) atau menonaktifkan (OFF) di pilihan Menu Breakfast"
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
+                                        isOn
+                                          ? 'bg-emerald-700 text-white border-emerald-800 hover:bg-emerald-800'
+                                          : 'bg-stone-100 text-stone-600 border-stone-300 hover:bg-stone-200'
+                                      }`}
+                                    >
+                                      <span>{isOn ? '☑️ Paket BF: ON' : '⬜ Paket BF: OFF'}</span>
+                                    </button>
+                                  );
+                                })()}
                               </div>
                               {Array.isArray(item.variants) && item.variants.length > 0 && (
                                 <div className="flex flex-wrap items-center gap-1 mt-1">
@@ -3396,17 +4244,63 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                         </td>
                         {/* Kolom Satuan */}
                         <td className="py-3 px-4 text-gray-700 text-xs">
-                          <span className={item.base_unit ? 'font-medium text-gray-800' : 'text-gray-400 italic'}>
-                            {unitLabel}
-                          </span>
-                          {/* MPUI-F02: kode canonical hanya ditampilkan bila benar berbeda dari label,
-                              agar tidak muncul pengulangan "BOTOL BOTOL"; aturan/kode tetap ada di detail */}
-                          {item.canonical_base_unit_code &&
-                            item.canonical_base_unit_code.toUpperCase() !== String(unitLabel).trim().toUpperCase() && (
-                              <span className="ml-1.5 inline-flex items-center px-1 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                {item.canonical_base_unit_code}
-                              </span>
+                          <div>
+                            <span className={item.base_unit ? 'font-medium text-gray-800' : 'text-gray-400 italic'}>
+                              {unitLabel}
+                            </span>
+                            {item.canonical_base_unit_code &&
+                              item.canonical_base_unit_code.toUpperCase() !== String(unitLabel).trim().toUpperCase() && (
+                                <span className="ml-1.5 inline-flex items-center px-1 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                  {item.canonical_base_unit_code}
+                                </span>
+                              )}
+                          </div>
+                          {Array.isArray(item.packaging_conversions) &&
+                            item.packaging_conversions.filter((p) => p.is_active).length > 0 && (
+                              <div className="mt-0.5">
+                                {item.packaging_conversions
+                                  .filter((p) => p.is_active)
+                                  .slice(0, 1)
+                                  .map((pkg) => (
+                                    <span
+                                      key={pkg.id}
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-sky-50 text-sky-800 border border-sky-200"
+                                    >
+                                      📦 1 {pkg.packaging_code} ={' '}
+                                      {parseFloat(pkg.to_base_factor).toLocaleString('id-ID')}{' '}
+                                      {pkg.base_unit_code}
+                                    </span>
+                                  ))}
+                              </div>
                             )}
+                        </td>
+                        {/* Kolom Harga Beli / HPP */}
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          {(() => {
+                            const cVal = Number(item.cost_price ?? item.last_cost ?? item.average_cost ?? 0);
+                            const activePkg = Array.isArray(item.packaging_conversions)
+                              ? item.packaging_conversions.find((p) => p.is_active && p.is_default_purchase) ||
+                                item.packaging_conversions.find((p) => p.is_active)
+                              : null;
+                            const pkgFactor = activePkg ? parseFloat(activePkg.to_base_factor) || 0 : 0;
+                            return cVal > 0 ? (
+                              <div>
+                                <div className="font-semibold text-slate-700 font-mono text-xs">
+                                  {formatIDR(cVal)}{' '}
+                                  <span className="text-[10px] font-sans text-gray-400">
+                                    /{unitLabel}
+                                  </span>
+                                </div>
+                                {activePkg && pkgFactor > 1 && (
+                                  <div className="text-[10px] text-sky-700 font-medium mt-0.5">
+                                    ≈ {formatIDR(Math.round(cVal * pkgFactor))} / {activePkg.packaging_code}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-gray-400 italic">—</span>
+                            );
+                          })()}
                         </td>
                         {/* Kolom Harga Jual */}
                         <td className="py-3 px-4 text-right">
@@ -3484,6 +4378,43 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
               </tbody>
             </table>
           </div>
+          {filteredItems.length > 0 && (
+            <div className="px-4 py-3 border-t border-gray-100 bg-gray-50/50 flex flex-wrap items-center justify-between gap-2 text-xs text-gray-500">
+              <div>
+                Menampilkan{' '}
+                <strong className="text-gray-700">
+                  {pageSize === 'ALL' ? 1 : (safeCurrentPage - 1) * numericPageSize + 1}–
+                  {pageSize === 'ALL'
+                    ? filteredItems.length
+                    : Math.min(safeCurrentPage * numericPageSize, filteredItems.length)}
+                </strong>{' '}
+                dari <strong className="text-gray-700">{filteredItems.length}</strong> produk
+              </div>
+              {pageSize !== 'ALL' && totalPages > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeCurrentPage <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-gray-700 hover:bg-gray-100 font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    Sebelumnya
+                  </button>
+                  <span className="px-2 py-1 text-gray-600 font-semibold">
+                    Hal {safeCurrentPage} / {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeCurrentPage >= totalPages}
+                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                    className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-gray-700 hover:bg-gray-100 font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    Berikutnya
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -3711,9 +4642,27 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                 {/* 3. Satuan & Harga */}
                 <div className="space-y-3 pt-1 border-t border-gray-100">
                   <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs font-semibold text-gray-700">Satuan Dasar (Kanonik)</label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowUnitManager((prev) => !prev);
+                          setEditingUnitIdx(null);
+                        }}
+                        title="Kelola Satuan Dasar (Tambah, Ganti, atau Hapus)"
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                          showUnitManager
+                            ? 'bg-emerald-800 text-white border-emerald-800'
+                            : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 hover:text-gray-900'
+                        }`}
+                      >
+                        <Settings className="w-3.5 h-3.5" />
+                        <span>{showUnitManager ? 'Tutup Satuan' : 'Kelola Satuan'}</span>
+                      </button>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-xs font-semibold text-gray-700 mb-1">Satuan Dasar (Kanonik)</label>
                         <select
                           aria-label="Pilih satuan dasar kanonik"
                           value={newProduct.canonicalBaseUnitCode || ''}
@@ -3729,7 +4678,6 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-gray-700 mb-1">Label Satuan Dasar</label>
                         <input
                           type="text"
                           list="oak-product-base-units"
@@ -3741,6 +4689,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                         />
                       </div>
                     </div>
+                    {renderUnitManagerPanel()}
                     <div className="text-[11px] text-gray-500">
                       {newProduct.canonicalBaseUnitCode ? (
                         <span className="text-emerald-800 font-medium">
@@ -3756,7 +4705,25 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        Harga Beli / Modal per {newProduct.canonicalBaseUnitCode || newProduct.baseUnit || 'Satuan Dasar'} (IDR)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        placeholder="Contoh: 15000 (Opsional)"
+                        value={newProduct.costPrice || ''}
+                        onChange={(e) => setNewProduct({ ...newProduct, costPrice: e.target.value })}
+                        className="w-full text-xs sm:text-sm bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 font-mono"
+                      />
+                      <div className="text-[10px] text-gray-400 mt-0.5">
+                        Harga beli awal / HPP per satuan dasar.
+                      </div>
+                    </div>
+
                     <div>
                       <label className="block text-xs font-semibold text-gray-700 mb-1">
                         Harga Jual (IDR) {newProduct.isSellablePos ? '*' : '(Opsional)'}
@@ -3796,21 +4763,47 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Tempat Penyimpanan (Sub-Lokasi Gudang / Outlet)
-                    </label>
-                    <input
-                      type="text"
-                      list="oak-storage-sublocations"
-                      maxLength={100}
-                      placeholder="Contoh: Showcase, Chiller, Freezer, Rak Kering, Lemari Linen"
-                      value={newProduct.storageSublocation || ''}
-                      onChange={(e) => setNewProduct({ ...newProduct, storageSublocation: e.target.value })}
-                      className="w-full text-xs sm:text-sm bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
-                    />
-                    <div className="text-[10px] text-gray-400 mt-0.5">
-                      Ditampilkan di samping Lokasi pada Saldo &amp; Valuasi, Riwayat Mutasi, serta Laporan Mutasi Barang.
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        Lokasi Gudang / Outlet Default
+                      </label>
+                      <select
+                        aria-label="Pilih lokasi gudang default produk"
+                        value={newProduct.defaultLocationId || ''}
+                        onChange={(e) => setNewProduct({ ...newProduct, defaultLocationId: e.target.value })}
+                        className="w-full text-xs sm:text-sm bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+                      >
+                        <option value="">— Otomatis (Sesuai Resep / SKU / Tipe) —</option>
+                        {stockLocations
+                          .filter((loc) => loc.is_active && loc.location_type !== 'ROOM_MINIBAR')
+                          .map((loc) => (
+                            <option key={loc.id} value={String(loc.id)}>
+                              {loc.code} — {loc.name} ({loc.location_type})
+                            </option>
+                          ))}
+                      </select>
+                      <div className="text-[10px] text-gray-400 mt-0.5">
+                        Titik potong stok POS otomatis (cth: KCH Dapur, RCP Toko 1, CCR Coffee Corner).
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        Tempat Penyimpanan (Sub-Lokasi)
+                      </label>
+                      <input
+                        type="text"
+                        list="oak-storage-sublocations"
+                        maxLength={100}
+                        placeholder="Contoh: Showcase, Chiller, Freezer, Rak Kering"
+                        value={newProduct.storageSublocation || ''}
+                        onChange={(e) => setNewProduct({ ...newProduct, storageSublocation: e.target.value })}
+                        className="w-full text-xs sm:text-sm bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+                      />
+                      <div className="text-[10px] text-gray-400 mt-0.5">
+                        Ditampilkan di samping Lokasi pada Saldo &amp; Valuasi serta Riwayat Mutasi.
+                      </div>
                     </div>
                   </div>
 
@@ -4260,9 +5253,26 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                 {/* 3. Satuan & Harga */}
                 <div className="space-y-3 pt-1 border-t border-gray-100">
                   <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <label className="block text-xs font-semibold text-gray-700">Satuan Dasar</label>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => {
+                            setShowUnitManager((prev) => !prev);
+                            setEditingUnitIdx(null);
+                          }}
+                          title="Kelola Satuan Dasar (Tambah, Ganti, atau Hapus)"
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold border transition cursor-pointer disabled:opacity-50 ${
+                            showUnitManager
+                              ? 'bg-emerald-800 text-white border-emerald-800'
+                              : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                          }`}
+                        >
+                          <Settings className="w-3.5 h-3.5" />
+                          <span>{showUnitManager ? 'Tutup Satuan' : 'Kelola Satuan'}</span>
+                        </button>
                         {(editProduct.productType === 'FINISHED_GOOD' || editProduct.productType === 'SEMI_FINISHED') && (
                           <button
                             type="button"
@@ -4289,7 +5299,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <select
                         aria-label="Pilih satuan dasar kanonik"
-                        disabled={saving || Boolean(editingItem.is_base_unit_locked)}
+                        disabled={saving}
                         value={editProduct.canonicalBaseUnitCode || ''}
                         onChange={(e) => setEditProduct(applyCanonicalUnitSelection(editProduct, e.target.value, canonicalUnitsCatalog))}
                         className="w-full text-xs sm:text-sm bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 disabled:opacity-60 disabled:cursor-not-allowed"
@@ -4305,7 +5315,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                         type="text"
                         list="oak-product-base-units"
                         maxLength={50}
-                        disabled={saving || Boolean(editingItem.is_base_unit_locked)}
+                        disabled={saving}
                         placeholder="Label satuan (contoh: Porsi, Pcs, Kg)"
                         value={editProduct.baseUnit}
                         onChange={(e) => setEditProduct(applyBaseUnitTextChange(editProduct, e.target.value, canonicalUnitsCatalog))}
@@ -4313,28 +5323,196 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                       />
                     </div>
 
-                    {editingItem.is_base_unit_locked ? (
-                      <div className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px]">
-                        Satuan dasar terkunci (<strong>{editingItem.canonical_base_unit_code || editingItem.base_unit}</strong>) karena produk sudah memiliki konversi kemasan atau pergerakan stok.
-                      </div>
-                    ) : (
-                      <div className="text-[11px] text-gray-500">
-                        {editProduct.canonicalBaseUnitCode ? (
-                          <span className="text-emerald-800 font-medium">
-                            Terpetakan ke satuan kanonik: <strong>{editProduct.canonicalBaseUnitCode}</strong>
-                          </span>
-                        ) : editProduct.baseUnit.trim() !== '' ? (
-                          <span className="text-amber-700">
-                            Teks satuan bebas (belum dipetakan ke kode satuan kanonik).
-                          </span>
-                        ) : (
-                          <span>Pilih satuan kanonik atau ketik label satuan dasar produk.</span>
-                        )}
-                      </div>
-                    )}
+                    {renderUnitManagerPanel()}
+
+                    <div className="text-[11px] text-gray-500">
+                      {editProduct.canonicalBaseUnitCode ? (
+                        <span className="text-emerald-800 font-medium">
+                          Terpetakan ke satuan kanonik: <strong>{editProduct.canonicalBaseUnitCode}</strong>
+                        </span>
+                      ) : editProduct.baseUnit.trim() !== '' ? (
+                        <span className="text-amber-700">
+                          Teks satuan bebas (belum dipetakan ke kode satuan kanonik).
+                        </span>
+                      ) : (
+                        <span>Pilih satuan kanonik atau ketik label satuan dasar produk.</span>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Pemetaan Kemasan Beli & Kalkulator Harga Modal (Contoh: Beli 1 Pack isi 200 Gram) */}
+                  <div className="p-3.5 rounded-xl bg-sky-50/60 border border-sky-200 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-sky-950 flex items-center gap-1.5">
+                          <span>📦</span>
+                          <span>Pemetaan Kemasan Beli &amp; Kalkulator Harga Modal</span>
+                        </div>
+                        <div className="text-[11px] text-sky-800/90 mt-0.5">
+                          Gunakan ini jika beli barang per <strong>Kemasan/Pack/Pouch</strong> (misal: beli <strong>1 Pack Kopi isi 200 Gram</strong>) namun dipotong di resep per <strong>{editProduct.canonicalBaseUnitCode || editProduct.baseUnit || 'Gram'}</strong>.
+                        </div>
+                      </div>
+                      {packagingItems.filter((p) => p.is_active).length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {packagingItems
+                            .filter((p) => p.is_active)
+                            .map((p) => (
+                              <span
+                                key={p.id}
+                                className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-300"
+                              >
+                                ✓ 1 {p.packaging_code} = {parseFloat(p.to_base_factor).toLocaleString('id-ID')} {p.base_unit_code}
+                              </span>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                          Satuan Kemasan Beli
+                        </label>
+                        <select
+                          value={inlinePkgCode}
+                          onChange={(e) => setInlinePkgCode(e.target.value)}
+                          className="w-full text-xs bg-white border border-sky-300 rounded-lg px-2.5 py-1.5 font-semibold text-gray-800"
+                        >
+                          <option value="PAK">PAK (Pack / Pouch)</option>
+                          <option value="BOX">BOX (Kotak / Dus)</option>
+                          <option value="BOTOL">BOTOL (Botol)</option>
+                          <option value="KALENG">KALENG (Kaleng)</option>
+                          <option value="GALON">GALON (Galon)</option>
+                          <option value="KARUNG">KARUNG (Karung / Sak)</option>
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                          Isi per 1 {inlinePkgCode} ({editProduct.canonicalBaseUnitCode || editProduct.baseUnit || 'GRAM'})
+                        </label>
+                        <input
+                          type="number"
+                          min="0.001"
+                          step="any"
+                          placeholder="Contoh: 200"
+                          value={inlinePkgFactor}
+                          onChange={(e) => {
+                            const fVal = e.target.value;
+                            setInlinePkgFactor(fVal);
+                            const fNum = parseFloat(fVal);
+                            const bNum = parseFloat(inlinePkgBuyPrice);
+                            if (fNum > 0 && bNum > 0) {
+                              const unitCost = Math.round(bNum / fNum);
+                              setEditProduct((prev) => ({ ...prev, costPrice: String(unitCost) }));
+                            }
+                          }}
+                          className="w-full text-xs bg-white border border-sky-300 rounded-lg px-2.5 py-1.5 font-mono text-gray-800"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                          Harga Beli 1 {inlinePkgCode} (IDR)
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          placeholder="Contoh: 90000"
+                          value={inlinePkgBuyPrice}
+                          onChange={(e) => {
+                            const bVal = e.target.value;
+                            setInlinePkgBuyPrice(bVal);
+                            const bNum = parseFloat(bVal);
+                            const fNum = parseFloat(inlinePkgFactor);
+                            if (fNum > 0 && bNum >= 0) {
+                              const unitCost = Math.round(bNum / fNum);
+                              setEditProduct((prev) => ({ ...prev, costPrice: String(unitCost) }));
+                            }
+                          }}
+                          className="w-full text-xs bg-white border border-sky-300 rounded-lg px-2.5 py-1.5 font-mono text-gray-800"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <button
+                          type="button"
+                          disabled={inlinePkgSaving || !inlinePkgFactor || parseFloat(inlinePkgFactor) <= 0}
+                          onClick={() => void handleSaveInlinePackagingInEdit()}
+                          className="w-full py-1.5 px-2.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {inlinePkgSaving ? 'Menyimpan...' : `Simpan 1 ${inlinePkgCode} = ${inlinePkgFactor || '...'} ${editProduct.canonicalBaseUnitCode || 'GRAM'}`}
+                        </button>
+                      </div>
+                    </div>
+
+                    {inlinePkgMessage && (
+                      <div className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                        ✅ {inlinePkgMessage}
+                      </div>
+                    )}
+
+                    {/* Simulasi Integrasi Stok & Resep Real-Time */}
+                    {(() => {
+                      const fNum = parseFloat(inlinePkgFactor) || 0;
+                      const bNum = parseFloat(inlinePkgBuyPrice) || 0;
+                      const unitLabel = editProduct.canonicalBaseUnitCode || editProduct.baseUnit || 'GRAM';
+                      const perUnitCost =
+                        fNum > 0 && bNum > 0
+                          ? Math.round(bNum / fNum)
+                          : Number(editProduct.costPrice) || 0;
+                      if (fNum <= 0) return null;
+                      const sampleRecipeUse = unitLabel === 'GRAM' || unitLabel === 'ML' ? Math.min(15, fNum) : 1;
+                      const remainingAfterOnePortion = Math.max(0, fNum - sampleRecipeUse);
+                      return (
+                        <div className="p-2.5 rounded-lg bg-white border border-sky-200/90 text-[11px] text-slate-700 space-y-1">
+                          <div className="font-bold text-emerald-900">
+                            🔄 Simulasi Alur Stok &amp; Pengurangan Pemakaian Resep:
+                          </div>
+                          <div>
+                            • <strong>Saat Beli / Terima Barang 1 {inlinePkgCode}:</strong> Stok Gudang otomatis tercatat{' '}
+                            <strong className="text-emerald-700">+{fNum.toLocaleString('id-ID')} {unitLabel}</strong>
+                          </div>
+                          {perUnitCost > 0 && (
+                            <div>
+                              • <strong>Harga Modal per {unitLabel} (Otomatis):</strong>{' '}
+                              {bNum > 0 ? `${formatIDR(bNum)} ÷ ${fNum.toLocaleString('id-ID')} ${unitLabel} = ` : ''}
+                              <strong className="text-emerald-700">{formatIDR(perUnitCost)} / {unitLabel}</strong>
+                            </div>
+                          )}
+                          <div>
+                            • <strong>Saat Dipakai Resep POS (cth: {sampleRecipeUse} {unitLabel}/porsi):</strong> Stok berkurang{' '}
+                            <strong className="text-rose-600">-{sampleRecipeUse} {unitLabel}</strong> → Sisa stok{' '}
+                            <strong className="text-slate-900">
+                              {remainingAfterOnePortion.toLocaleString('id-ID')} {unitLabel}
+                            </strong>{' '}
+                            (≈ {(remainingAfterOnePortion / fNum).toLocaleString('id-ID', { maximumFractionDigits: 2 })} {inlinePkgCode})
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        Harga Beli / Modal per {editProduct.canonicalBaseUnitCode || editProduct.baseUnit || 'Satuan Dasar'} (IDR)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        placeholder="Harga beli / HPP"
+                        value={editProduct.costPrice || ''}
+                        onChange={(e) => setEditProduct({ ...editProduct, costPrice: e.target.value })}
+                        className="w-full text-xs sm:text-sm bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 font-mono"
+                      />
+                      <div className="text-[10px] text-gray-400 mt-0.5">
+                        Memperbarui harga beli standar &amp; HPP produk.
+                      </div>
+                    </div>
+
                     <div>
                       <label className="block text-xs font-semibold text-gray-700 mb-1">
                         Harga Jual (IDR) {editProduct.isSellablePos ? '' : '(Opsional)'}
@@ -4373,21 +5551,47 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Tempat Penyimpanan (Sub-Lokasi Gudang / Outlet)
-                    </label>
-                    <input
-                      type="text"
-                      list="oak-storage-sublocations"
-                      maxLength={100}
-                      placeholder="Contoh: Showcase, Chiller, Freezer, Rak Kering, Lemari Linen"
-                      value={editProduct.storageSublocation || ''}
-                      onChange={(e) => setEditProduct({ ...editProduct, storageSublocation: e.target.value })}
-                      className="w-full text-xs sm:text-sm bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
-                    />
-                    <div className="text-[10px] text-gray-400 mt-0.5">
-                      Ditampilkan di samping Lokasi pada Saldo &amp; Valuasi, Riwayat Mutasi, serta Laporan Mutasi Barang.
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        Lokasi Gudang / Outlet Default
+                      </label>
+                      <select
+                        aria-label="Pilih lokasi gudang default edit produk"
+                        value={editProduct.defaultLocationId || ''}
+                        onChange={(e) => setEditProduct({ ...editProduct, defaultLocationId: e.target.value })}
+                        className="w-full text-xs sm:text-sm bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+                      >
+                        <option value="">— Otomatis (Sesuai Resep / SKU / Tipe) —</option>
+                        {stockLocations
+                          .filter((loc) => loc.is_active && loc.location_type !== 'ROOM_MINIBAR')
+                          .map((loc) => (
+                            <option key={loc.id} value={String(loc.id)}>
+                              {loc.code} — {loc.name} ({loc.location_type})
+                            </option>
+                          ))}
+                      </select>
+                      <div className="text-[10px] text-gray-400 mt-0.5">
+                        Titik potong stok POS otomatis (cth: KCH Dapur, RCP Toko 1, CCR Coffee Corner).
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        Tempat Penyimpanan (Sub-Lokasi)
+                      </label>
+                      <input
+                        type="text"
+                        list="oak-storage-sublocations"
+                        maxLength={100}
+                        placeholder="Contoh: Showcase, Chiller, Freezer, Rak Kering"
+                        value={editProduct.storageSublocation || ''}
+                        onChange={(e) => setEditProduct({ ...editProduct, storageSublocation: e.target.value })}
+                        className="w-full text-xs sm:text-sm bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+                      />
+                      <div className="text-[10px] text-gray-400 mt-0.5">
+                        Ditampilkan di samping Lokasi pada Saldo &amp; Valuasi serta Riwayat Mutasi.
+                      </div>
                     </div>
                   </div>
 
@@ -4599,6 +5803,32 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                       </label>
                     </div>
                   </div>
+
+                  {!editProduct.trackStock && editProduct.isSellablePos && editingItem && (
+                    <div className="p-3 rounded-xl bg-amber-50/90 border border-amber-200 text-[11px] text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-0.5 flex-1 min-w-[200px]">
+                        <div className="font-bold flex items-center gap-1.5">
+                          <span>🥗</span>
+                          <span>Mode Menu Racikan / Resep Dapur (Non-Stok Utuh)</span>
+                        </div>
+                        <div className="text-amber-800">
+                          Meskipun <strong>Lacak Stok &amp; GRN</strong> tidak dicentang, jika produk ini memiliki{' '}
+                          <strong>Formula Resep (BOM)</strong> maka sistem otomatis memotong stok bahan bakunya di gudang saat terjual di POS.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = editingItem;
+                          closeEditModal();
+                          setRecipeModalItem(target);
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-300 cursor-pointer shrink-0"
+                      >
+                        Lihat / Atur Resep (BOM)
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -4659,6 +5889,8 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                   <option value="SEMI_FINISHED">Produk Setengah Jadi (cth: Bumbu Olahan, Saus)</option>
                   <option value="RAW_MATERIAL">Bahan Baku (cth: Vegetarian, Fish Meal, Daging)</option>
                   <option value="OPERATIONAL_ITEM">Item Operasional (cth: Linen, Handuk, Amenities)</option>
+                  <option value="MINI_ZOO">Mini Zoo (cth: Pakan Satwa, Vitamin)</option>
+                  <option value="GARDEN">Garden (cth: Pupuk, Tanaman, Perlengkapan Taman)</option>
                   <option value="">Umum / Semua Tipe Produk</option>
                 </select>
               </div>
@@ -5162,7 +6394,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                       <label className="block text-xs font-semibold text-gray-700 mb-1">Tipe Lokasi *</label>
                       <select
                         aria-label="Pilih tipe lokasi stok"
-                        disabled={saving || stockLocationForm.mode === 'edit'}
+                        disabled={saving}
                         value={stockLocationForm.locationType}
                         onChange={(e) => {
                           const nextType = e.target.value as StockLocationTypeCode;
@@ -5187,7 +6419,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                         <label className="block text-xs font-semibold text-gray-700 mb-1">Kamar Fisik Minibar *</label>
                         <select
                           aria-label="Pilih kamar minibar"
-                          disabled={saving || stockLocationForm.mode === 'edit'}
+                          disabled={saving}
                           value={stockLocationForm.roomId}
                           onChange={(e) => {
                             const selectedRoomId = e.target.value;
@@ -5213,10 +6445,16 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                             const existingId = room.existing_stock_location_id ?? room.existing_location_id;
                             const existingActive =
                               room.existing_stock_location_is_active ?? room.existing_location_is_active;
+                            const isSelfEdited =
+                              stockLocationForm.mode === 'edit' &&
+                              stockLocationForm.id != null &&
+                              existingId != null &&
+                              Number(existingId) === Number(stockLocationForm.id);
                             const isTaken =
-                              existingId != null ||
-                              Boolean(existingCode) ||
-                              room.is_available_for_minibar === false;
+                              !isSelfEdited &&
+                              (existingId != null ||
+                                Boolean(existingCode) ||
+                                room.is_available_for_minibar === false);
                             return (
                               <option key={room.room_id} value={String(room.room_id)} disabled={isTaken}>
                                 Kamar {room.room_number} {room.room_type_name ? `(${room.room_type_name})` : ''}

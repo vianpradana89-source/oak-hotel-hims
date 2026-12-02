@@ -10,8 +10,9 @@ import { calculateFinancials } from './financialsService';
 import { getTransactions, settleTransactionPayment, addTransactionAttachment, executePurchaseLifecycle, executeExpenseLifecycle, hardDeleteTransaction } from '../transactions/transactionService';
 import { calculateHotelCollectibleBalance } from '../reservations/reservationFinancialCalculator';
 import { buildAccountingSubledgerData, ensureAccountingSchema, fetchAccountingPayablesOnly } from './accountingService';
-import { TRANSACTION_ATTACHMENT_UPLOAD_DIR } from '../transactions/transactionAttachmentAccess';
-import { verifyToken } from '../auth/authService';
+import { TRANSACTION_ATTACHMENT_UPLOAD_DIR, resolveSafeTransactionAttachmentPath } from '../transactions/transactionAttachmentAccess';
+import { verifyToken, isPlatformSuperAdmin } from '../auth/authService';
+import { getEvidenceFileBuffer } from '../payments/evidenceStorageService';
 
 const payablesStorage = multer.diskStorage({
   destination: (_req: any, _file: any, cb: (error: Error | null, destination: string) => void) => {
@@ -50,6 +51,188 @@ export function createReportsRouter(pool: Pool): Router {
   router.use((_req: Request, res: Response, next) => {
     res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
     next();
+  });
+
+  /**
+   * GET /api/reports/payment-proof-file
+   * Authenticated private stream for sales report receipt thumbnails & full previews.
+   */
+  router.get('/payment-proof-file', async (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({
+        status: 'ERROR',
+        code: 'UNAUTHORIZED',
+        message: 'Akses ditolak. Silakan login terlebih dahulu.'
+      });
+    }
+
+    let user: { id: number; property_id: number };
+    try {
+      user = verifyToken(authHeader.split(' ')[1]);
+    } catch {
+      return res.status(401).json({
+        status: 'ERROR',
+        code: 'INVALID_TOKEN',
+        message: 'Sesi login telah berakhir atau token tidak valid.'
+      });
+    }
+
+    const propertyId = parsePositiveInt(req.query.property_id ?? user.property_id);
+    if (!propertyId) {
+      return res.status(400).json({
+        status: 'ERROR',
+        code: 'VALIDATION_ERROR',
+        message: 'property_id wajib diisi.'
+      });
+    }
+
+    const isDownload = req.query.download === '1' || req.query.download === 'true';
+
+    try {
+      const isSuperAdmin = await isPlatformSuperAdmin(pool, user.id);
+      if (!isSuperAdmin && Number(user.property_id) !== propertyId) {
+        return res.status(403).json({
+          status: 'ERROR',
+          code: 'FORBIDDEN',
+          message: 'Akses lintas properti tidak diizinkan.'
+        });
+      }
+
+      const paymentEvidenceId = parsePositiveInt(req.query.payment_evidence_id);
+      const attachmentId = parsePositiveInt(req.query.attachment_id);
+      const reservationId = parsePositiveInt(req.query.reservation_id);
+
+      // 1. Try payment_evidences first
+      if (paymentEvidenceId) {
+        const peRes = await pool.query(
+          `SELECT storage_key, mime_type, original_filename
+             FROM payment_evidences
+            WHERE id = $1 AND property_id = $2 AND is_active = TRUE
+            LIMIT 1`,
+          [paymentEvidenceId, propertyId]
+        );
+        if ((peRes.rowCount ?? 0) > 0) {
+          const row = peRes.rows[0];
+          const buf = await getEvidenceFileBuffer(row.storage_key);
+          const mime = row.mime_type || 'image/jpeg';
+          const fname = encodeURIComponent(row.original_filename || `bukti-bayar-${paymentEvidenceId}.jpg`);
+          res.setHeader('Content-Type', mime);
+          res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${fname}"`);
+          res.setHeader('Content-Length', buf.length);
+          return res.send(buf);
+        }
+      }
+
+      // 2. Try transaction_attachments
+      if (attachmentId) {
+        const taRes = await pool.query(
+          `SELECT storage_path, file_data, mime_type, original_name, file_name
+             FROM transaction_attachments
+            WHERE id = $1 AND property_id = $2
+            LIMIT 1`,
+          [attachmentId, propertyId]
+        );
+        if ((taRes.rowCount ?? 0) > 0) {
+          const att = taRes.rows[0];
+          const mime = att.mime_type || 'image/jpeg';
+          const fname = encodeURIComponent(att.original_name || att.file_name || `lampiran-${attachmentId}.jpg`);
+          const safePath = resolveSafeTransactionAttachmentPath(
+            att.storage_path,
+            TRANSACTION_ATTACHMENT_UPLOAD_DIR
+          );
+          if (safePath && fs.existsSync(safePath)) {
+            res.setHeader('Content-Type', mime);
+            res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${fname}"`);
+            return res.sendFile(safePath);
+          }
+          if (att.file_data && Buffer.isBuffer(att.file_data)) {
+            res.setHeader('Content-Type', mime);
+            res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${fname}"`);
+            res.setHeader('Content-Length', att.file_data.length);
+            return res.send(att.file_data);
+          }
+        }
+      }
+
+      // 3. Fallback: reservation_id -> check payment_evidences, transaction_attachments, or bukti_bayar_path
+      if (reservationId) {
+        const resPe = await pool.query(
+          `SELECT pe.storage_key, pe.mime_type, pe.original_filename
+             FROM payment_evidences pe
+             JOIN reservations r ON r.id = $1
+            WHERE pe.property_id = $2
+              AND pe.is_active = TRUE
+              AND (
+                pe.reservation_id = r.id
+                OR pe.reservation_id IN (SELECT r_sib.id FROM reservations r_sib WHERE r_sib.booking_id = r.booking_id)
+              )
+            ORDER BY CASE WHEN pe.reservation_id = r.id THEN 0 ELSE 1 END, pe.uploaded_at DESC NULLS LAST, pe.id DESC
+            LIMIT 1`,
+          [reservationId, propertyId]
+        );
+        if ((resPe.rowCount ?? 0) > 0) {
+          const row = resPe.rows[0];
+          const buf = await getEvidenceFileBuffer(row.storage_key);
+          const mime = row.mime_type || 'image/jpeg';
+          const fname = encodeURIComponent(row.original_filename || `bukti-reservasi-${reservationId}.jpg`);
+          res.setHeader('Content-Type', mime);
+          res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${fname}"`);
+          res.setHeader('Content-Length', buf.length);
+          return res.send(buf);
+        }
+
+        const resPath = await pool.query(
+          `SELECT COALESCE(
+                    NULLIF(BTRIM(r.bukti_bayar_path), ''),
+                    (
+                      SELECT NULLIF(BTRIM(r_sib.bukti_bayar_path), '')
+                        FROM reservations r_sib
+                       WHERE r_sib.booking_id = r.booking_id
+                         AND NULLIF(BTRIM(r_sib.bukti_bayar_path), '') IS NOT NULL
+                       ORDER BY r_sib.id ASC
+                       LIMIT 1
+                    )
+                  ) AS bukti_path
+             FROM reservations r
+             JOIN bookings b ON b.id = r.booking_id
+            WHERE r.id = $1 AND b.property_id = $2
+            LIMIT 1`,
+          [reservationId, propertyId]
+        );
+        const rawBuktiPath = String(resPath.rows[0]?.bukti_path || '').trim();
+        if (rawBuktiPath && !rawBuktiPath.includes('..')) {
+          const cleanKey = rawBuktiPath.replace(/^\/+/, '');
+          try {
+            const buf = await getEvidenceFileBuffer(cleanKey);
+            const ext = path.extname(cleanKey).toLowerCase();
+            const mime =
+              ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.pdf' ? 'application/pdf' : 'image/jpeg';
+            res.setHeader('Content-Type', mime);
+            res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="bukti-${reservationId}${ext || '.jpg'}"`);
+            res.setHeader('Content-Length', buf.length);
+            return res.send(buf);
+          } catch {
+            const uploadsCandidate = path.resolve(__dirname, '..', '..', '..', cleanKey);
+            if (fs.existsSync(uploadsCandidate)) {
+              return res.sendFile(uploadsCandidate);
+            }
+          }
+        }
+      }
+
+      return res.status(404).json({
+        status: 'ERROR',
+        code: 'PROOF_NOT_FOUND',
+        message: 'File bukti pembayaran tidak ditemukan.'
+      });
+    } catch (err: any) {
+      return res.status(err?.statusCode || 500).json({
+        status: 'ERROR',
+        code: err?.code || 'INTERNAL_ERROR',
+        message: err?.message || 'Gagal memuat bukti pembayaran.'
+      });
+    }
   });
 
   /**
@@ -599,23 +782,81 @@ export function createReportsRouter(pool: Pool): Router {
               0,
               (LEAST(r.check_out::date, ($3::date + INTERVAL '1 day')::date) - GREATEST(r.check_in::date, $2::date))
             )::int AS period_nights,
-            COALESCE(
-              NULLIF(r.total_price, 0),
-              (
-                SELECT COALESCE(SUM(t.net_amount), 0)
-                FROM transactions t
-                WHERE t.property_id = b.property_id
-                  AND t.reservation_id = r.id
-                  AND t.transaction_type = 'SALE'
-                  AND t.deleted_at IS NULL
-                  AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
-              ),
-              0
+            GREATEST(
+              0,
+              COALESCE(
+                NULLIF(r.total_price, 0),
+                (
+                  SELECT COALESCE(SUM(t.net_amount), 0)
+                  FROM transactions t
+                  WHERE t.property_id = b.property_id
+                    AND t.reservation_id = r.id
+                    AND t.transaction_type = 'SALE'
+                    AND t.deleted_at IS NULL
+                    AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+                ),
+                0
+              ) - COALESCE(
+                (
+                  SELECT SUM(fe_ex.amount)
+                  FROM folio_entries fe_ex
+                  WHERE fe_ex.reservation_id = r.id
+                    AND fe_ex.property_id = b.property_id
+                    AND fe_ex.direction = 'DEBIT'
+                    AND COALESCE(fe_ex.is_voided, FALSE) = FALSE
+                    AND COALESCE(UPPER(fe_ex.status), 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+                    AND (
+                      UPPER(COALESCE(fe_ex.entry_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
+                      OR UPPER(COALESCE(fe_ex.source_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
+                      OR UPPER(COALESCE(fe_ex.revenue_category, '')) = 'MINIBAR_SALES'
+                    )
+                ),
+                0
+              ) - CASE
+                WHEN NOT ${isCompReservationSql}
+                 AND UPPER(COALESCE(r.stay_type, 'OVERNIGHT')) NOT IN ('DAY_USE', 'SHORT_TIME')
+                 AND rp.id IS NOT NULL
+                 AND (
+                   UPPER(COALESCE(rp.meal_plan, '')) IN ('WB', 'BB', 'HB', 'FB', 'AI')
+                   OR UPPER(COALESCE(rp.name, '')) LIKE '%- BF%'
+                   OR UPPER(COALESCE(rp.code, '')) LIKE '%-WB%'
+                 )
+                 AND r.breakfast_items_json IS NOT NULL
+                 AND jsonb_typeof(r.breakfast_items_json) = 'array'
+                 AND jsonb_array_length(r.breakfast_items_json) > 0
+                 AND NOT EXISTS (
+                   SELECT 1
+                   FROM pos_orders po_bf
+                   JOIN pos_order_items poi_bf ON poi_bf.order_id = po_bf.id
+                   JOIN pos_menu_items pmi_ex ON pmi_ex.id = poi_bf.menu_item_id
+                   WHERE po_bf.reservation_id = r.id
+                     AND UPPER(COALESCE(po_bf.status, '')) NOT IN ('CANCELLED', 'VOIDED')
+                     AND UPPER(COALESCE(pmi_ex.name, '')) LIKE '%BREAKFAST%'
+                 )
+                THEN GREATEST(1, (r.check_out::date - r.check_in::date)) * GREATEST(
+                  0,
+                  COALESCE(rp.base_rate, 0) - COALESCE(
+                    (
+                      SELECT MIN(rp_ro.base_rate)
+                      FROM rate_plans rp_ro
+                      WHERE rp_ro.property_id = b.property_id
+                        AND rp_ro.room_type_id = rp.room_type_id
+                        AND UPPER(COALESCE(rp_ro.meal_plan, '')) = 'RO'
+                        AND COALESCE(rp_ro.rate_type, 'OVERNIGHT') = 'OVERNIGHT'
+                        AND rp_ro.is_active = TRUE
+                        AND rp_ro.is_archived = FALSE
+                    ),
+                    GREATEST(0, COALESCE(rp.base_rate, 0) - 50000)
+                  )
+                )
+                ELSE 0
+              END
             )::numeric AS total_price,
             COALESCE(r.amount_paid, 0)::numeric AS amount_paid,
             ${isCompReservationSql} AS is_comp
           FROM reservations r
           JOIN bookings b ON b.id = r.booking_id
+          LEFT JOIN rate_plans rp ON rp.id = r.rate_plan_id AND rp.property_id = b.property_id
           WHERE b.property_id = $1
             AND r.status IN ('BOOKED', 'CHECKED_IN', 'CHECKED_OUT')
             AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
@@ -727,12 +968,66 @@ export function createReportsRouter(pool: Pool): Router {
             (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0))::numeric(14,2) AS line_total,
             (
               COALESCE(poi.quantity, 1) * COALESCE(
+                NULLIF(
+                  (
+                    SELECT SUM(
+                      (
+                        CASE
+                          WHEN (
+                            UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
+                            OR r_ing.quantity >= 5
+                          )
+                          AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
+                          THEN r_ing.quantity / 1000.0
+                          WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
+                          AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
+                          THEN r_ing.quantity / 10.0
+                          ELSE r_ing.quantity
+                        END
+                      ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
+                    )
+                    FROM pos_product_recipes r_ing
+                    JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
+                    LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
+                    WHERE r_ing.property_id = po.property_id AND r_ing.product_id = pmi.id
+                  ),
+                  0
+                ),
                 NULLIF(pmi.average_cost, 0),
                 NULLIF(pmi.last_cost, 0),
                 0
               )
             )::numeric(14,2) AS total_hpp,
-            COALESCE(NULLIF(pmi.average_cost, 0), NULLIF(pmi.last_cost, 0), 0)::numeric(14,2) AS unit_hpp,
+            COALESCE(
+              NULLIF(
+                (
+                  SELECT SUM(
+                    (
+                      CASE
+                        WHEN (
+                          UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
+                          OR r_ing.quantity >= 5
+                        )
+                        AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
+                        THEN r_ing.quantity / 1000.0
+                        WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
+                        AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
+                        THEN r_ing.quantity / 10.0
+                        ELSE r_ing.quantity
+                      END
+                    ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
+                  )
+                  FROM pos_product_recipes r_ing
+                  JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
+                  LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
+                  WHERE r_ing.property_id = po.property_id AND r_ing.product_id = pmi.id
+                ),
+                0
+              ),
+              NULLIF(pmi.average_cost, 0),
+              NULLIF(pmi.last_cost, 0),
+              0
+            )::numeric(14,2) AS unit_hpp,
             COALESCE(
               NULLIF(BTRIM(t.payment_method), ''),
               (
@@ -808,6 +1103,32 @@ export function createReportsRouter(pool: Pool): Router {
               ORDER BY CASE WHEN UPPER(COALESCE(ta.attachment_purpose, '')) = 'PAYMENT_PROOF' THEN 0 ELSE 1 END, ta.id DESC
               LIMIT 1
             ) AS attachment_id,
+            (
+              SELECT pe.id
+              FROM payment_evidences pe
+              WHERE pe.property_id = po.property_id
+                AND pe.is_active = TRUE
+                AND po.reservation_id IS NOT NULL
+                AND (
+                  pe.reservation_id = po.reservation_id
+                  OR (r.booking_id IS NOT NULL AND pe.reservation_id IN (SELECT r_sib.id FROM reservations r_sib WHERE r_sib.booking_id = r.booking_id))
+                )
+              ORDER BY CASE WHEN pe.reservation_id = po.reservation_id THEN 0 ELSE 1 END, pe.uploaded_at DESC NULLS LAST, pe.id DESC
+              LIMIT 1
+            ) AS payment_evidence_id,
+            COALESCE(
+              NULLIF(BTRIM(r.bukti_bayar_path), ''),
+              (
+                SELECT NULLIF(BTRIM(r_sib.bukti_bayar_path), '')
+                FROM reservations r_sib
+                WHERE r.booking_id IS NOT NULL
+                  AND r_sib.booking_id = r.booking_id
+                  AND NULLIF(BTRIM(r_sib.bukti_bayar_path), '') IS NOT NULL
+                ORDER BY r_sib.id ASC
+                LIMIT 1
+              )
+            ) AS bukti_bayar_path,
+            po.reservation_id AS reservation_id,
             (
               (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0)) = 0
               OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
@@ -926,6 +1247,9 @@ export function createReportsRouter(pool: Pool): Router {
               ORDER BY CASE WHEN UPPER(COALESCE(ta.attachment_purpose, '')) = 'PAYMENT_PROOF' THEN 0 ELSE 1 END, ta.id DESC
               LIMIT 1
             ) AS attachment_id,
+            NULL::bigint AS payment_evidence_id,
+            NULL::text AS bukti_bayar_path,
+            t.reservation_id AS reservation_id,
             (
               COALESCE(t.net_amount, 0) <= 0
               OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
@@ -1036,6 +1360,32 @@ export function createReportsRouter(pool: Pool): Router {
               LIMIT 1
             ) AS attachment_id,
             (
+              SELECT pe.id
+              FROM payment_evidences pe
+              WHERE pe.property_id = t.property_id
+                AND pe.is_active = TRUE
+                AND r.id IS NOT NULL
+                AND (
+                  pe.reservation_id = r.id
+                  OR (r.booking_id IS NOT NULL AND pe.reservation_id IN (SELECT r_sib.id FROM reservations r_sib WHERE r_sib.booking_id = r.booking_id))
+                )
+              ORDER BY CASE WHEN pe.reservation_id = r.id THEN 0 ELSE 1 END, pe.uploaded_at DESC NULLS LAST, pe.id DESC
+              LIMIT 1
+            ) AS payment_evidence_id,
+            COALESCE(
+              NULLIF(BTRIM(r.bukti_bayar_path), ''),
+              (
+                SELECT NULLIF(BTRIM(r_sib.bukti_bayar_path), '')
+                FROM reservations r_sib
+                WHERE r.booking_id IS NOT NULL
+                  AND r_sib.booking_id = r.booking_id
+                  AND NULLIF(BTRIM(r_sib.bukti_bayar_path), '') IS NOT NULL
+                ORDER BY r_sib.id ASC
+                LIMIT 1
+              )
+            ) AS bukti_bayar_path,
+            r.id AS reservation_id,
+            (
               COALESCE(mb_item.subtotal, t.net_amount, 0) <= 0
               OR UPPER(COALESCE(mb_item.item_role, '')) = 'COMPLIMENTARY'
               OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
@@ -1113,6 +1463,300 @@ export function createReportsRouter(pool: Pool): Router {
             )
             AND t.transaction_date >= $2::date
             AND t.transaction_date <= $3::date
+
+          UNION ALL
+
+          -- Included Room Breakfast Package (Rate Plan WB / BB / - BF)
+          SELECT
+            (r.id * 10000 + COALESCE(bf_item.item_idx, 1))::bigint AS order_item_id,
+            (900000 + r.id)::bigint AS order_id,
+            COALESCE(b.bid, r.booking_number, 'RES-' || r.id::text) AS booking_or_order_no,
+            to_char(r.check_in::date, 'YYYY-MM-DD') AS tx_date,
+            to_char(COALESCE(r.checked_in_at AT TIME ZONE 'Asia/Jakarta', (to_char(r.check_in::date, 'YYYY-MM-DD') || ' ' || COALESCE(to_char(r.start_at AT TIME ZONE 'Asia/Jakarta', 'HH24:MI'), '14:00'))::timestamp), 'YYYY-MM-DD HH24:MI') AS tx_datetime,
+            COALESCE(NULLIF(BTRIM(r.guest_name), ''), NULLIF(BTRIM(b.guest_name_snapshot), ''), 'Tamu Hotel') AS customer_name,
+            COALESCE(rm.room_number, '-') AS room_or_table,
+            CASE
+              WHEN bf_item.item_name IS NOT NULL THEN bf_item.item_name || ' (Paket Kamar)'
+              ELSE 'PAKET BREAKFAST KAMAR (' || COALESCE(rt.name, 'Kamar') || ')'
+            END AS item_name,
+            COALESCE(pmi_bf.item_code, 'KCH.BF.000') AS item_code,
+            'BREAKFAST'::text AS category_name,
+            bf_item.qty::numeric(12,3) AS quantity,
+            ROUND(
+              (
+                ROUND(
+                  bf_calc.bf_full_alloc * bf_calc.period_nights::numeric / GREATEST(1, bf_calc.total_stay_nights)::numeric,
+                  2
+                ) * bf_item.qty / GREATEST(1, bf_item.total_qty)
+              ) / GREATEST(1, bf_item.qty),
+              2
+            )::numeric(14,2) AS unit_price,
+            0::numeric(14,2) AS discount_amount,
+            CASE
+              WHEN bf_item.item_idx = bf_item.item_count THEN
+                GREATEST(
+                  0,
+                  ROUND(
+                    bf_calc.bf_full_alloc * bf_calc.period_nights::numeric / GREATEST(1, bf_calc.total_stay_nights)::numeric,
+                    2
+                  ) - ROUND(
+                    ROUND(
+                      bf_calc.bf_full_alloc * bf_calc.period_nights::numeric / GREATEST(1, bf_calc.total_stay_nights)::numeric,
+                      2
+                    ) * (bf_item.total_qty - bf_item.qty) / GREATEST(1, bf_item.total_qty),
+                    2
+                  )
+                )
+              ELSE
+                ROUND(
+                  ROUND(
+                    bf_calc.bf_full_alloc * bf_calc.period_nights::numeric / GREATEST(1, bf_calc.total_stay_nights)::numeric,
+                    2
+                  ) * bf_item.qty / GREATEST(1, bf_item.total_qty),
+                  2
+                )
+            END::numeric(14,2) AS line_total,
+            (
+              bf_item.qty * COALESCE(
+                NULLIF(
+                  (
+                    SELECT SUM(
+                      (
+                        CASE
+                          WHEN (
+                            UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
+                            OR r_ing.quantity >= 5
+                          )
+                          AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
+                          THEN r_ing.quantity / 1000.0
+                          WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
+                          AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
+                          THEN r_ing.quantity / 10.0
+                          ELSE r_ing.quantity
+                        END
+                      ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
+                    )
+                    FROM pos_product_recipes r_ing
+                    JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
+                    LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
+                    WHERE r_ing.property_id = b.property_id AND r_ing.product_id = pmi_bf.id
+                  ),
+                  0
+                ),
+                NULLIF(pmi_bf.average_cost, 0),
+                NULLIF(pmi_bf.last_cost, 0),
+                7500
+              )
+            )::numeric(14,2) AS total_hpp,
+            COALESCE(
+              NULLIF(
+                (
+                  SELECT SUM(
+                    (
+                      CASE
+                        WHEN (
+                          UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
+                          OR r_ing.quantity >= 5
+                        )
+                        AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
+                        THEN r_ing.quantity / 1000.0
+                        WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
+                        AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
+                        THEN r_ing.quantity / 10.0
+                        ELSE r_ing.quantity
+                      END
+                    ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
+                  )
+                  FROM pos_product_recipes r_ing
+                  JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
+                  LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
+                  WHERE r_ing.property_id = b.property_id AND r_ing.product_id = pmi_bf.id
+                ),
+                0
+              ),
+              NULLIF(pmi_bf.average_cost, 0),
+              NULLIF(pmi_bf.last_cost, 0),
+              7500
+            )::numeric(14,2) AS unit_hpp,
+            CASE
+              WHEN UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT' THEN 'OTA COLLECT'
+              ELSE COALESCE(
+                (
+                  SELECT NULLIF(BTRIM(pt.payment_method), '')
+                  FROM payment_transactions pt
+                  WHERE pt.reservation_id = r.id
+                    AND pt.status = 'SUCCESS'
+                    AND pt.transaction_type IN ('PAYMENT', 'CORRECTION_REPLACEMENT')
+                  ORDER BY pt.created_at DESC NULLS LAST, pt.id DESC
+                  LIMIT 1
+                ),
+                (
+                  SELECT NULLIF(BTRIM(pt.payment_method), '')
+                  FROM payment_allocations pa
+                  JOIN payment_transactions pt ON pt.id = pa.payment_transaction_id
+                  WHERE pa.booking_id = r.booking_id
+                    AND pa.status = 'ACTIVE'
+                    AND pt.status = 'SUCCESS'
+                  ORDER BY pt.created_at DESC NULLS LAST, pt.id DESC
+                  LIMIT 1
+                ),
+                (
+                  SELECT NULLIF(BTRIM(t_pm.payment_method), '')
+                  FROM transactions t_pm
+                  WHERE t_pm.property_id = b.property_id
+                    AND (t_pm.reservation_id = r.id OR t_pm.booking_id = r.booking_id)
+                    AND t_pm.transaction_type = 'SALE'
+                    AND t_pm.deleted_at IS NULL
+                    AND NULLIF(BTRIM(t_pm.payment_method), '') IS NOT NULL
+                  ORDER BY t_pm.id DESC
+                  LIMIT 1
+                ),
+                'BELUM BAYAR / PIUTANG'
+              )
+            END AS payment_method,
+            CASE
+              WHEN UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT' THEN 'PAID'
+              ELSE COALESCE(r.payment_status, 'PAID')
+            END AS payment_status,
+            r.id AS transaction_id,
+            0::numeric(14,2) AS tax_amount,
+            0::numeric(14,2) AS service_amount,
+            'Tamu Menginap'::text AS guest_segment,
+            (
+              SELECT ta.id
+              FROM transaction_attachments ta
+              JOIN transactions t_bf ON t_bf.id = ta.transaction_id
+              WHERE t_bf.property_id = b.property_id
+                AND (t_bf.reservation_id = r.id OR t_bf.booking_id = r.booking_id)
+                AND t_bf.deleted_at IS NULL
+              ORDER BY CASE WHEN UPPER(COALESCE(ta.attachment_purpose, '')) = 'PAYMENT_PROOF' THEN 0 ELSE 1 END, ta.id DESC
+              LIMIT 1
+            ) AS attachment_id,
+            (
+              SELECT pe.id
+              FROM payment_evidences pe
+              WHERE pe.property_id = b.property_id
+                AND pe.is_active = TRUE
+                AND (
+                  pe.reservation_id = r.id
+                  OR pe.reservation_id IN (SELECT r_sib.id FROM reservations r_sib WHERE r_sib.booking_id = r.booking_id)
+                )
+              ORDER BY CASE WHEN pe.reservation_id = r.id THEN 0 ELSE 1 END, pe.uploaded_at DESC NULLS LAST, pe.id DESC
+              LIMIT 1
+            ) AS payment_evidence_id,
+            COALESCE(
+              NULLIF(BTRIM(r.bukti_bayar_path), ''),
+              (
+                SELECT NULLIF(BTRIM(r_sib.bukti_bayar_path), '')
+                FROM reservations r_sib
+                WHERE r_sib.booking_id = r.booking_id
+                  AND NULLIF(BTRIM(r_sib.bukti_bayar_path), '') IS NOT NULL
+                ORDER BY r_sib.id ASC
+                LIMIT 1
+              )
+            ) AS bukti_bayar_path,
+            r.id AS reservation_id,
+            FALSE AS is_complimentary,
+            'POS'::text AS sale_source
+          FROM reservations r
+          JOIN bookings b ON b.id = r.booking_id
+          LEFT JOIN rooms rm ON rm.id = r.room_id AND rm.property_id = b.property_id
+          LEFT JOIN room_types rt ON rt.id = COALESCE(rm.room_type_id, r.booked_room_type_id_snapshot) AND rt.property_id = b.property_id
+          LEFT JOIN rate_plans rp ON rp.id = r.rate_plan_id AND rp.property_id = b.property_id
+          CROSS JOIN LATERAL (
+            SELECT
+              GREATEST(1, (r.check_out::date - r.check_in::date))::int AS total_stay_nights,
+              GREATEST(
+                1,
+                (LEAST(GREATEST(r.check_out::date, (r.check_in::date + INTERVAL '1 day')::date), ($3::date + INTERVAL '1 day')::date) - GREATEST(r.check_in::date, $2::date))
+              )::int AS period_nights,
+              (
+                CASE
+                  WHEN rp.id IS NOT NULL
+                   AND (
+                     UPPER(COALESCE(rp.meal_plan, '')) IN ('WB', 'BB', 'HB', 'FB', 'AI')
+                     OR UPPER(COALESCE(rp.name, '')) LIKE '%- BF%'
+                     OR UPPER(COALESCE(rp.code, '')) LIKE '%-WB%'
+                   )
+                   AND r.breakfast_items_json IS NOT NULL
+                   AND jsonb_typeof(r.breakfast_items_json) = 'array'
+                   AND jsonb_array_length(r.breakfast_items_json) > 0
+                  THEN LEAST(
+                    GREATEST(0, COALESCE(r.total_price, 0)),
+                    GREATEST(1, (r.check_out::date - r.check_in::date)) * GREATEST(
+                      0,
+                      COALESCE(rp.base_rate, 0) - COALESCE(
+                        (
+                          SELECT MIN(rp_ro.base_rate)
+                          FROM rate_plans rp_ro
+                          WHERE rp_ro.property_id = b.property_id
+                            AND rp_ro.room_type_id = rp.room_type_id
+                            AND UPPER(COALESCE(rp_ro.meal_plan, '')) = 'RO'
+                            AND COALESCE(rp_ro.rate_type, 'OVERNIGHT') = 'OVERNIGHT'
+                            AND rp_ro.is_active = TRUE
+                            AND rp_ro.is_archived = FALSE
+                        ),
+                        GREATEST(0, COALESCE(rp.base_rate, 0) - 50000)
+                      )
+                    )
+                  )
+                  ELSE 0
+                END
+                + COALESCE(
+                  (
+                    SELECT SUM(fe_eb.amount)
+                    FROM folio_entries fe_eb
+                    WHERE fe_eb.reservation_id = r.id
+                      AND fe_eb.property_id = b.property_id
+                      AND fe_eb.direction = 'DEBIT'
+                      AND COALESCE(fe_eb.is_voided, FALSE) = FALSE
+                      AND UPPER(COALESCE(fe_eb.entry_type, '')) = 'EXTRA_BREAKFAST'
+                  ),
+                  0
+                )
+              )::numeric(14,2) AS bf_full_alloc
+          ) bf_calc
+          CROSS JOIN LATERAL (
+            SELECT
+              (arr.ord)::int AS item_idx,
+              jsonb_array_length(r.breakfast_items_json)::int AS item_count,
+              NULLIF(BTRIM(arr.val->>'product_id'), '')::int AS product_id,
+              NULLIF(BTRIM(arr.val->>'name'), '') AS item_name,
+              GREATEST(1, COALESCE(NULLIF(BTRIM(arr.val->>'quantity'), '')::numeric, 1)) AS qty,
+              SUM(GREATEST(1, COALESCE(NULLIF(BTRIM(arr.val->>'quantity'), '')::numeric, 1))) OVER () AS total_qty
+            FROM jsonb_array_elements(
+              CASE
+                WHEN r.breakfast_items_json IS NOT NULL
+                 AND jsonb_typeof(r.breakfast_items_json) = 'array'
+                 AND jsonb_array_length(r.breakfast_items_json) > 0
+                THEN r.breakfast_items_json
+                ELSE '[]'::jsonb
+              END
+            ) WITH ORDINALITY AS arr(val, ord)
+          ) bf_item
+          LEFT JOIN pos_menu_items pmi_bf ON pmi_bf.id = bf_item.product_id AND pmi_bf.property_id = b.property_id
+          WHERE b.property_id = $1
+            AND r.status IN ('BOOKED', 'CHECKED_IN', 'CHECKED_OUT')
+            AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+            AND COALESCE(b.booking_status, '') != 'CANCELLED'
+            AND NOT ${isReservationTxVoidedSql}
+            AND NOT ${isCompReservationSql}
+            AND UPPER(COALESCE(r.stay_type, 'OVERNIGHT')) NOT IN ('DAY_USE', 'SHORT_TIME')
+            AND r.breakfast_items_json IS NOT NULL
+            AND jsonb_typeof(r.breakfast_items_json) = 'array'
+            AND jsonb_array_length(r.breakfast_items_json) > 0
+            AND bf_calc.bf_full_alloc > 0
+            AND NOT EXISTS (
+              SELECT 1
+              FROM pos_orders po_bf
+              JOIN pos_order_items poi_bf ON poi_bf.order_id = po_bf.id
+              JOIN pos_menu_items pmi_ex ON pmi_ex.id = poi_bf.menu_item_id
+              WHERE po_bf.reservation_id = r.id
+                AND UPPER(COALESCE(po_bf.status, '')) NOT IN ('CANCELLED', 'VOIDED')
+                AND UPPER(COALESCE(pmi_ex.name, '')) LIKE '%BREAKFAST%'
+            )
+            AND r.check_in::date <= $3::date
+            AND GREATEST(r.check_out::date, (r.check_in::date + INTERVAL '1 day')::date) > $2::date
         ) combined_pos
         ORDER BY tx_date DESC, order_id DESC, order_item_id ASC
         `,
@@ -1217,15 +1861,44 @@ export function createReportsRouter(pool: Pool): Router {
         ),
         daily_blocks AS (
           SELECT
-            d::date AS hotel_date,
-            COUNT(*)::int AS blocked_rooms
-          FROM room_operational_blocks b
-          CROSS JOIN LATERAL generate_series(b.start_date, b.end_date - INTERVAL '1 day', INTERVAL '1 day') d
-          WHERE b.property_id = $1
-            AND b.status IN ('ACTIVE', 'RELEASED')
-            AND d >= $2::date
-            AND d <= $3::date
-          GROUP BY d::date
+            hotel_date,
+            COUNT(DISTINCT room_id)::int AS blocked_rooms
+          FROM (
+            SELECT
+              b.room_id,
+              d::date AS hotel_date
+            FROM room_operational_blocks b
+            CROSS JOIN LATERAL generate_series(b.start_date, b.end_date - INTERVAL '1 day', INTERVAL '1 day') d
+            WHERE b.property_id = $1
+              AND b.status IN ('ACTIVE', 'RELEASED')
+              AND d >= $2::date
+              AND d <= $3::date
+
+            UNION ALL
+
+            SELECT
+              f.room_id,
+              d::date AS hotel_date
+            FROM housekeeping_task_findings f
+            CROSS JOIN LATERAL generate_series(
+              ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+              GREATEST(
+                ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+                CASE
+                  WHEN UPPER(COALESCE(f.status, 'OPEN')) = 'OPEN'
+                    THEN (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+                  ELSE ((COALESCE(f.resolved_at, f.updated_at, f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date)
+                END
+              ),
+              INTERVAL '1 day'
+            ) d
+            WHERE f.property_id = $1
+              AND f.room_id IS NOT NULL
+              AND COALESCE(f.block_room_ready, FALSE) = TRUE
+              AND d >= $2::date
+              AND d <= $3::date
+          ) combined_blocks
+          GROUP BY hotel_date
         ),
         daily_sold AS (
           SELECT
@@ -1272,7 +1945,7 @@ export function createReportsRouter(pool: Pool): Router {
             r.room_id,
             COALESCE(b.bid, r.booking_number, 'RES-' || r.id::text) AS booking_code,
             to_char(r.check_in::date, 'YYYY-MM-DD') AS tx_date,
-            to_char(COALESCE(b.created_at, r.check_in) AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI') AS tx_datetime,
+            to_char(COALESCE(r.checked_in_at AT TIME ZONE 'Asia/Jakarta', (to_char(r.check_in::date, 'YYYY-MM-DD') || ' ' || COALESCE(to_char(r.start_at AT TIME ZONE 'Asia/Jakarta', 'HH24:MI'), '14:00'))::timestamp), 'YYYY-MM-DD HH24:MI') AS tx_datetime,
             to_char(r.check_in::date, 'YYYY-MM-DD') AS check_in,
             to_char(r.check_out::date, 'YYYY-MM-DD') AS check_out,
             GREATEST(1, (r.check_out::date - r.check_in::date))::int AS total_stay_nights,
@@ -1311,8 +1984,8 @@ export function createReportsRouter(pool: Pool): Router {
                     AND COALESCE(fe_ex.is_voided, FALSE) = FALSE
                     AND COALESCE(UPPER(fe_ex.status), 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
                     AND (
-                      UPPER(COALESCE(fe_ex.entry_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS')
-                      OR UPPER(COALESCE(fe_ex.source_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS')
+                      UPPER(COALESCE(fe_ex.entry_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
+                      OR UPPER(COALESCE(fe_ex.source_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
                       OR UPPER(COALESCE(fe_ex.revenue_category, '')) = 'MINIBAR_SALES'
                     )
                     AND EXISTS (
@@ -1320,11 +1993,49 @@ export function createReportsRouter(pool: Pool): Router {
                       WHERE fe_rc.reservation_id = r.id
                         AND fe_rc.direction = 'DEBIT'
                         AND COALESCE(fe_rc.is_voided, FALSE) = FALSE
-                        AND UPPER(COALESCE(fe_rc.entry_type, '')) NOT IN ('MINIBAR', 'POS_ORDER', 'POS')
+                        AND UPPER(COALESCE(fe_rc.entry_type, '')) NOT IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
                     )
                 ),
                 0
-              )
+              ) - CASE
+                WHEN NOT ${isCompReservationSql}
+                 AND UPPER(COALESCE(r.stay_type, 'OVERNIGHT')) NOT IN ('DAY_USE', 'SHORT_TIME')
+                 AND rp.id IS NOT NULL
+                 AND (
+                   UPPER(COALESCE(rp.meal_plan, '')) IN ('WB', 'BB', 'HB', 'FB', 'AI')
+                   OR UPPER(COALESCE(rp.name, '')) LIKE '%- BF%'
+                   OR UPPER(COALESCE(rp.code, '')) LIKE '%-WB%'
+                 )
+                 AND r.breakfast_items_json IS NOT NULL
+                 AND jsonb_typeof(r.breakfast_items_json) = 'array'
+                 AND jsonb_array_length(r.breakfast_items_json) > 0
+                 AND NOT EXISTS (
+                   SELECT 1
+                   FROM pos_orders po_bf
+                   JOIN pos_order_items poi_bf ON poi_bf.order_id = po_bf.id
+                   JOIN pos_menu_items pmi_ex ON pmi_ex.id = poi_bf.menu_item_id
+                   WHERE po_bf.reservation_id = r.id
+                     AND UPPER(COALESCE(po_bf.status, '')) NOT IN ('CANCELLED', 'VOIDED')
+                     AND UPPER(COALESCE(pmi_ex.name, '')) LIKE '%BREAKFAST%'
+                 )
+                THEN GREATEST(1, (r.check_out::date - r.check_in::date)) * GREATEST(
+                  0,
+                  COALESCE(rp.base_rate, 0) - COALESCE(
+                    (
+                      SELECT MIN(rp_ro.base_rate)
+                      FROM rate_plans rp_ro
+                      WHERE rp_ro.property_id = b.property_id
+                        AND rp_ro.room_type_id = rp.room_type_id
+                        AND UPPER(COALESCE(rp_ro.meal_plan, '')) = 'RO'
+                        AND COALESCE(rp_ro.rate_type, 'OVERNIGHT') = 'OVERNIGHT'
+                        AND rp_ro.is_active = TRUE
+                        AND rp_ro.is_archived = FALSE
+                    ),
+                    GREATEST(0, COALESCE(rp.base_rate, 0) - 50000)
+                  )
+                )
+                ELSE 0
+              END
             )::numeric(14,2) AS full_total_price,
             COALESCE(
               NULLIF(r.discount_amount, 0),
@@ -1493,11 +2204,26 @@ export function createReportsRouter(pool: Pool): Router {
             (
               SELECT pe.id
               FROM payment_evidences pe
-              WHERE pe.reservation_id = r.id
+              WHERE pe.property_id = b.property_id
                 AND pe.is_active = TRUE
-              ORDER BY pe.uploaded_at DESC NULLS LAST, pe.id DESC
+                AND (
+                  pe.reservation_id = r.id
+                  OR pe.reservation_id IN (SELECT r_sib.id FROM reservations r_sib WHERE r_sib.booking_id = r.booking_id)
+                )
+              ORDER BY CASE WHEN pe.reservation_id = r.id THEN 0 ELSE 1 END, pe.uploaded_at DESC NULLS LAST, pe.id DESC
               LIMIT 1
             ) AS payment_evidence_id,
+            COALESCE(
+              NULLIF(BTRIM(r.bukti_bayar_path), ''),
+              (
+                SELECT NULLIF(BTRIM(r_sib.bukti_bayar_path), '')
+                FROM reservations r_sib
+                WHERE r_sib.booking_id = r.booking_id
+                  AND NULLIF(BTRIM(r_sib.bukti_bayar_path), '') IS NOT NULL
+                ORDER BY r_sib.id ASC
+                LIMIT 1
+              )
+            ) AS bukti_bayar_path,
             r.status AS reservation_status,
             ${isCompReservationSql} AS is_complimentary,
             COALESCE(rt.base_rate, 0)::numeric(14,2) AS base_rate
@@ -1505,6 +2231,7 @@ export function createReportsRouter(pool: Pool): Router {
           JOIN bookings b ON b.id = r.booking_id
           LEFT JOIN rooms rm ON rm.id = r.room_id AND rm.property_id = b.property_id
           LEFT JOIN room_types rt ON rt.id = COALESCE(rm.room_type_id, r.booked_room_type_id_snapshot) AND rt.property_id = b.property_id
+          LEFT JOIN rate_plans rp ON rp.id = r.rate_plan_id AND rp.property_id = b.property_id
           LEFT JOIN ota_sources os ON os.id = COALESCE(r.ota_source_id, b.ota_source_id)
           LEFT JOIN reservation_guests rg ON rg.reservation_id = r.id AND rg.role = 'PRIMARY_GUEST'
           LEFT JOIN guests g ON g.id = rg.guest_id
@@ -1551,15 +2278,19 @@ export function createReportsRouter(pool: Pool): Router {
           discount_percent,
           discount_reason,
           CASE
-            WHEN UPPER(COALESCE(stay_type, '')) IN ('DAY_USE', 'SHORT_TIME') THEN full_amount_paid
-            ELSE ROUND(full_amount_paid * period_nights::numeric / GREATEST(1, total_stay_nights)::numeric, 2)
+            WHEN UPPER(COALESCE(stay_type, '')) IN ('DAY_USE', 'SHORT_TIME') THEN LEAST(full_total_price, full_amount_paid)
+            ELSE ROUND(LEAST(full_total_price, full_amount_paid) * period_nights::numeric / GREATEST(1, total_stay_nights)::numeric, 2)
           END::numeric(14,2) AS amount_paid,
-          full_amount_paid,
+          LEAST(full_total_price, full_amount_paid)::numeric(14,2) AS full_amount_paid,
           CASE
-            WHEN UPPER(COALESCE(stay_type, '')) IN ('DAY_USE', 'SHORT_TIME') THEN full_remaining_balance
-            ELSE ROUND(full_remaining_balance * period_nights::numeric / GREATEST(1, total_stay_nights)::numeric, 2)
+            WHEN full_remaining_balance <= 0 THEN 0
+            WHEN UPPER(COALESCE(stay_type, '')) IN ('DAY_USE', 'SHORT_TIME') THEN GREATEST(0, full_total_price - LEAST(full_total_price, full_amount_paid))
+            ELSE ROUND(GREATEST(0, full_total_price - LEAST(full_total_price, full_amount_paid)) * period_nights::numeric / GREATEST(1, total_stay_nights)::numeric, 2)
           END::numeric(14,2) AS remaining_balance,
-          full_remaining_balance,
+          CASE
+            WHEN full_remaining_balance <= 0 THEN 0
+            ELSE GREATEST(0, full_total_price - LEAST(full_total_price, full_amount_paid))
+          END::numeric(14,2) AS full_remaining_balance,
           payment_status,
           payment_method,
           booking_channel,
@@ -1575,6 +2306,7 @@ export function createReportsRouter(pool: Pool): Router {
           END::numeric(14,2) AS service_amount,
           attachment_id,
           payment_evidence_id,
+          bukti_bayar_path,
           reservation_status,
           is_complimentary,
           (period_nights * base_rate)::numeric(14,2) AS estimated_comp_value
@@ -2236,24 +2968,55 @@ export function createReportsRouter(pool: Pool): Router {
       const cardEdc = Math.max(0, Number(bsRow.card_edc || 0));
       const inventoryValue = Math.max(0, Number(bsRow.inventory_value || 0));
 
-      const accountingSubledger = await buildAccountingSubledgerData(pool, {
-        propertyId,
-        startDate,
-        endDate,
-        cashOnHand,
-        bankAccount,
-        transferBank,
-        qrisBalance,
-        cardEdc,
-        inventoryValue,
-        allTimePiutangTotal,
-        allTimePiutangItems,
-        periodPiutangItems,
-        roomSales: roomSalesRes.rows || [],
-        posItemSales: posItemsRes.rows || [],
-        financialsData,
-        pricingSettings,
-      });
+      let accountingSubledger: any;
+      try {
+        accountingSubledger = await buildAccountingSubledgerData(pool, {
+          propertyId,
+          startDate,
+          endDate,
+          cashOnHand,
+          bankAccount,
+          transferBank,
+          qrisBalance,
+          cardEdc,
+          inventoryValue,
+          allTimePiutangTotal,
+          allTimePiutangItems,
+          periodPiutangItems,
+          roomSales: roomSalesRes.rows || [],
+          posItemSales: posItemsRes.rows || [],
+          financialsData,
+          pricingSettings,
+        });
+      } catch (subErr: any) {
+        console.error('Non-fatal error in buildAccountingSubledgerData:', subErr?.message || subErr);
+        accountingSubledger = {
+          coa_accounts: [],
+          bank_list: [],
+          investor_transfers: [],
+          fixed_assets: { items: [], categories: [], active_count: 0, active_total_value: 0, period_purchase_total: 0 },
+          payables: { items: [], total_amount: 0, paid_total: 0, unpaid_total: 0, unpaid_count: 0 },
+          receivables: {
+            items: [],
+            total_amount: 0,
+            paid_total: 0,
+            unpaid_total: allTimePiutangTotal,
+            unpaid_count: allTimePiutangItems.length,
+            guest_total_amount: 0,
+            guest_paid_total: 0,
+            guest_unpaid_total: allTimePiutangTotal,
+            guest_unpaid_count: allTimePiutangItems.length,
+            ota_total_amount: 0,
+            ota_paid_total: 0,
+            ota_unpaid_total: 0,
+            ota_unpaid_count: 0,
+          },
+          general_journal: { opening_balance: 0, total_in: 0, total_out: 0, closing_balance: 0, tx_count: 0, rows: [] },
+          ppn_summary: { tax_percentage: 11, room_tax_total: 0, pos_tax_total: 0, purchase_tax_total: 0, net_ppn_payable: 0, rows: [] },
+          service_charge_summary: { service_percentage: 0, room_service_total: 0, pos_service_total: 0, total_service_charge: 0, rows: [] },
+          period_investor_transfers: 0,
+        };
+      }
 
       const investingFixedAssets = Number(accountingSubledger.fixed_assets.period_purchase_total || 0);
       const financingEquityChanges = -Number(accountingSubledger.period_investor_transfers || 0);
@@ -2488,10 +3251,11 @@ export function createReportsRouter(pool: Pool): Router {
   });
 
   router.post('/accounting/assets', async (req: Request, res: Response) => {
+    const client = await pool.connect();
     try {
       const propertyId = parsePositiveInt(req.body.property_id) || 1;
       await ensureAccountingSchema(pool, propertyId);
-      const assetCode = req.body.asset_code ? String(req.body.asset_code).trim().toUpperCase() || null : null;
+      const rawCode = req.body.asset_code ? String(req.body.asset_code).trim().toUpperCase() || null : null;
       const assetName = String(req.body.asset_name || '').trim().toUpperCase();
       const brand = String(req.body.brand || '-').trim().toUpperCase() || '-';
       const serialNumber = String(req.body.serial_number || '-').trim().toUpperCase() || '-';
@@ -2509,40 +3273,147 @@ export function createReportsRouter(pool: Pool): Router {
       const depreciationRate = Number(req.body.depreciation_rate || 0);
       const status = String(req.body.status || 'ACTIVE').toUpperCase();
       const notes = req.body.notes ? String(req.body.notes).trim().toUpperCase() : null;
+      const quantity = Math.min(200, Math.max(1, parsePositiveInt(req.body.quantity) || 1));
+
       if (!assetName) {
         return res.status(400).json({ status: 'ERROR', message: 'Nama barang wajib diisi' });
       }
-      await pool.query(
+
+      await client.query('BEGIN');
+      await client.query(
         `INSERT INTO accounting_asset_categories (property_id, category_name, is_system)
          VALUES ($1, $2, FALSE)
          ON CONFLICT (property_id, category_name) DO NOTHING`,
         [propertyId, category]
       );
-      const r = await pool.query(
-        `INSERT INTO accounting_fixed_assets
-           (property_id, asset_code, asset_name, brand, serial_number, photo_data_url, category, storage_location, purchase_date, purchase_price, current_value, depreciation_rate, status, notes, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
-         RETURNING *`,
-        [
-          propertyId,
-          assetCode,
-          assetName,
-          brand,
-          serialNumber,
-          photoDataUrl,
-          category,
-          storageLocation,
-          purchaseDate,
-          purchasePrice,
-          currentValue,
-          depreciationRate,
-          status,
-          notes,
-        ]
+
+      // Load all existing asset codes for this property to prevent collisions
+      const existingRes = await client.query(
+        `SELECT UPPER(BTRIM(asset_code)) AS code, asset_name, UPPER(BTRIM(category)) AS cat
+         FROM accounting_fixed_assets
+         WHERE property_id = $1 AND asset_code IS NOT NULL AND BTRIM(asset_code) <> ''`,
+        [propertyId]
       );
-      return res.json({ status: 'SUCCESS', data: r.rows[0] });
+      const existingCodeMap = new Map<string, string>();
+      for (const row of existingRes.rows) {
+        if (row.code && !existingCodeMap.has(row.code)) {
+          existingCodeMap.set(row.code, row.asset_name || 'Aset Lain');
+        }
+      }
+
+      // Derive default category prefix (e.g. AT.PLH., AT.PLG., AT.PLD.)
+      let defaultPrefix = 'AT.PLH.';
+      const catSample = existingRes.rows.find(
+        (r: any) => r.cat === category && /^(.*?)(\d+)$/.test(String(r.code || ''))
+      );
+      if (catSample) {
+        const m = String(catSample.code).match(/^(.*?)(\d+)$/);
+        if (m && m[1]) defaultPrefix = m[1];
+      } else if (category.includes('GUDANG')) {
+        defaultPrefix = 'AT.PLG.';
+      } else if (category.includes('DAPUR') || category.includes('RESTO')) {
+        defaultPrefix = 'AT.PLD.';
+      } else if (category.includes('TAMAN') || category.includes('KEBUN')) {
+        defaultPrefix = 'AT.PLT.';
+      }
+
+      // Determine sequential code generator when quantity > 1 or when rawCode is empty
+      let prefix = defaultPrefix;
+      let startSeq = 1;
+      let padLen = 4;
+      let useAutoSeq = false;
+
+      const getMaxSeqForPrefix = (pfx: string): number => {
+        let maxSeq = 0;
+        for (const code of existingCodeMap.keys()) {
+          if (code.startsWith(pfx)) {
+            const tail = code.slice(pfx.length);
+            if (/^\d+$/.test(tail)) {
+              const num = parseInt(tail, 10);
+              if (num > maxSeq) maxSeq = num;
+            }
+          }
+        }
+        return maxSeq;
+      };
+
+      if (rawCode) {
+        const match = rawCode.match(/^(.*?)(\d+)$/);
+        if (quantity === 1) {
+          if (existingCodeMap.has(rawCode)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+              status: 'ERROR',
+              message: `Kode aset "${rawCode}" sudah digunakan oleh barang "${existingCodeMap.get(rawCode)}". Gunakan kode lain atau kosongkan kolom Kode Aset untuk nomor otomatis.`,
+            });
+          }
+        } else if (match && quantity > 1) {
+          prefix = match[1];
+          const requestedStart = parseInt(match[2], 10);
+          padLen = Math.max(4, match[2].length);
+          const maxForPrefix = getMaxSeqForPrefix(prefix);
+          startSeq = existingCodeMap.has(rawCode) ? Math.max(requestedStart, maxForPrefix + 1) : requestedStart;
+          useAutoSeq = true;
+        } else if (!match && quantity > 1) {
+          prefix = rawCode.endsWith('.') || rawCode.endsWith('-') ? rawCode : `${rawCode}.`;
+          startSeq = getMaxSeqForPrefix(prefix) + 1;
+          useAutoSeq = true;
+        }
+      } else {
+        prefix = defaultPrefix;
+        startSeq = getMaxSeqForPrefix(prefix) + 1;
+        useAutoSeq = true;
+      }
+
+      const insertedRows: any[] = [];
+      let nextSeq = startSeq;
+      for (let i = 0; i < quantity; i++) {
+        let unitCode: string | null = rawCode;
+        if (useAutoSeq) {
+          while (existingCodeMap.has(`${prefix}${String(nextSeq).padStart(padLen, '0')}`)) {
+            nextSeq++;
+          }
+          unitCode = `${prefix}${String(nextSeq).padStart(padLen, '0')}`;
+          existingCodeMap.set(unitCode, assetName);
+          nextSeq++;
+        }
+        const r = await client.query(
+          `INSERT INTO accounting_fixed_assets
+             (property_id, asset_code, asset_name, brand, serial_number, photo_data_url, category, storage_location, purchase_date, purchase_price, current_value, depreciation_rate, status, notes, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+           RETURNING *`,
+          [
+            propertyId,
+            unitCode,
+            assetName,
+            brand,
+            serialNumber,
+            i === 0 ? photoDataUrl : null,
+            category,
+            storageLocation,
+            purchaseDate,
+            purchasePrice,
+            currentValue,
+            depreciationRate,
+            status,
+            notes,
+          ]
+        );
+        insertedRows.push(r.rows[0]);
+      }
+
+      await client.query('COMMIT');
+      return res.json({
+        status: 'SUCCESS',
+        data: insertedRows[0],
+        items: insertedRows,
+        created_count: insertedRows.length,
+      });
     } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => {});
       return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal menyimpan aset tetap' });
+    } finally {
+      client.release();
     }
   });
 
@@ -2575,9 +3446,25 @@ export function createReportsRouter(pool: Pool): Router {
           : purchasePrice;
       const depreciationRate = Number(req.body.depreciation_rate || 0);
       const notes = req.body.notes ? String(req.body.notes).trim().toUpperCase() : null;
+      const status = req.body.status ? String(req.body.status).trim().toUpperCase() : undefined;
 
       if (!assetName) {
         return res.status(400).json({ status: 'ERROR', message: 'Nama barang wajib diisi' });
+      }
+
+      if (assetCode) {
+        const dupCheck = await pool.query(
+          `SELECT asset_name FROM accounting_fixed_assets
+           WHERE property_id = $1 AND id <> $2 AND UPPER(BTRIM(asset_code)) = $3
+           LIMIT 1`,
+          [propertyId, id, assetCode]
+        );
+        if (dupCheck.rows.length > 0) {
+          return res.status(400).json({
+            status: 'ERROR',
+            message: `Kode aset "${assetCode}" sudah digunakan oleh barang "${dupCheck.rows[0].asset_name}".`,
+          });
+        }
       }
 
       await pool.query(
@@ -2601,6 +3488,7 @@ export function createReportsRouter(pool: Pool): Router {
              current_value = $11,
              depreciation_rate = $12,
              notes = $13,
+             status = COALESCE($15, status),
              updated_at = NOW()
          WHERE id = $14
          RETURNING *`,
@@ -2619,6 +3507,7 @@ export function createReportsRouter(pool: Pool): Router {
           depreciationRate,
           notes,
           id,
+          status ?? null,
         ]
       );
       if (r.rows.length === 0) {
@@ -2630,6 +3519,72 @@ export function createReportsRouter(pool: Pool): Router {
     }
   });
 
+  router.post('/accounting/assets/:id/status-action', async (req: Request, res: Response) => {
+    try {
+      const id = parsePositiveInt(req.params.id);
+      if (!id) return res.status(400).json({ status: 'ERROR', message: 'ID aset tidak valid' });
+      const propertyId = parsePositiveInt(req.body.property_id) || 1;
+      await ensureAccountingSchema(pool, propertyId);
+
+      const allowedStatuses = ['ACTIVE', 'MAINTENANCE', 'WRITTEN_OFF', 'SOLD', 'LOST'];
+      const targetStatus = String(req.body.status || 'ACTIVE').trim().toUpperCase();
+      if (!allowedStatuses.includes(targetStatus)) {
+        return res.status(400).json({ status: 'ERROR', message: 'Status tindakan aset tidak valid' });
+      }
+
+      const storageLocation =
+        req.body.storage_location !== undefined
+          ? String(req.body.storage_location || '-').trim().toUpperCase() || '-'
+          : undefined;
+      const disposalDate = req.body.disposal_date
+        ? String(req.body.disposal_date).slice(0, 10)
+        : hotelDateFromInstant(new Date());
+      const disposalPrice = Math.max(0, Number(req.body.disposal_price || 0));
+      const disposalPaymentMethod = req.body.disposal_payment_method
+        ? String(req.body.disposal_payment_method).trim()
+        : 'Cash';
+      const disposalReason = req.body.disposal_reason
+        ? String(req.body.disposal_reason).trim().toUpperCase()
+        : null;
+
+      const isDisposed = targetStatus === 'WRITTEN_OFF' || targetStatus === 'SOLD' || targetStatus === 'LOST';
+
+      const r = await pool.query(
+        `UPDATE accounting_fixed_assets
+         SET status = $1,
+             storage_location = COALESCE($2, storage_location),
+             disposal_date = CASE WHEN $3::boolean THEN $4::date ELSE NULL END,
+             disposal_price = CASE WHEN $1 = 'SOLD' THEN $5::numeric(16,2) ELSE 0 END,
+             disposal_payment_method = CASE WHEN $1 = 'SOLD' THEN $6 ELSE NULL END,
+             disposal_reason = $7,
+             notes = CASE
+               WHEN $7::text IS NOT NULL AND $7::text <> '' THEN $7::text
+               ELSE notes
+             END,
+             updated_at = NOW()
+         WHERE id = $8 AND property_id = $9
+         RETURNING *`,
+        [
+          targetStatus,
+          storageLocation ?? null,
+          isDisposed,
+          disposalDate,
+          disposalPrice,
+          disposalPaymentMethod,
+          disposalReason,
+          id,
+          propertyId,
+        ]
+      );
+      if (r.rows.length === 0) {
+        return res.status(404).json({ status: 'ERROR', message: 'Aset tidak ditemukan' });
+      }
+      return res.json({ status: 'SUCCESS', data: r.rows[0] });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal memproses mutasi status aset' });
+    }
+  });
+
   router.patch('/accounting/assets/:id', async (req: Request, res: Response) => {
     try {
       const id = parsePositiveInt(req.params.id);
@@ -2638,18 +3593,27 @@ export function createReportsRouter(pool: Pool): Router {
       await ensureAccountingSchema(pool, propertyId);
 
       const photoDataUrl = req.body.photo_data_url ? String(req.body.photo_data_url).trim() : null;
+      const targetIds = Array.isArray(req.body.ids)
+        ? req.body.ids.map((x: any) => parsePositiveInt(x)).filter(Boolean)
+        : [id];
+      const validIds = targetIds.length > 0 ? (targetIds as number[]) : [id];
+      const primaryId = validIds[0];
+
       const r = await pool.query(
         `UPDATE accounting_fixed_assets
-         SET photo_data_url = $1,
+         SET photo_data_url = CASE WHEN id = $1 THEN $2 ELSE NULL END,
              updated_at = NOW()
-         WHERE id = $2
-         RETURNING *`,
-        [photoDataUrl, id]
+         WHERE id = ANY($3::int[])
+         RETURNING id, property_id, asset_code, asset_name, brand, serial_number,
+                   photo_data_url, category, storage_location, purchase_date,
+                   purchase_price, current_value, depreciation_rate, status, notes`,
+        [primaryId, photoDataUrl, validIds]
       );
       if (r.rows.length === 0) {
         return res.status(404).json({ status: 'ERROR', message: 'Aset tidak ditemukan' });
       }
-      return res.json({ status: 'SUCCESS', data: r.rows[0] });
+      const primaryRow = r.rows.find((row: any) => Number(row.id) === primaryId) || r.rows[0];
+      return res.json({ status: 'SUCCESS', data: primaryRow, updated_count: r.rows.length });
     } catch (err: any) {
       return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal memperbarui foto aset' });
     }
@@ -2764,6 +3728,25 @@ export function createReportsRouter(pool: Pool): Router {
       return res.json({ status: 'SUCCESS' });
     } catch (err: any) {
       return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal menghapus aset tetap' });
+    }
+  });
+
+  router.post('/accounting/assets/bulk-delete', async (req: Request, res: Response) => {
+    try {
+      const propertyId = parsePositiveInt(req.body?.property_id) || 1;
+      const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+      const ids = rawIds.map((x: any) => parsePositiveInt(x)).filter((x: number | null): x is number => x !== null && x > 0);
+      if (ids.length === 0) {
+        return res.status(400).json({ status: 'ERROR', message: 'Daftar ID aset yang akan dihapus tidak valid' });
+      }
+      await ensureAccountingSchema(pool, propertyId);
+      const delRes = await pool.query(
+        `DELETE FROM accounting_fixed_assets WHERE property_id = $1 AND id = ANY($2::int[])`,
+        [propertyId, ids]
+      );
+      return res.json({ status: 'SUCCESS', deleted_count: delRes.rowCount || 0 });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'ERROR', message: err.message || 'Gagal menghapus grup aset tetap' });
     }
   });
 

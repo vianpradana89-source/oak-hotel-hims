@@ -25,6 +25,7 @@ import {
 } from './LaporanIcons';
 import {
   BuktiBayarModal,
+  BuktiBayarThumbnailCell,
   type BuktiBayarModalInfo,
   ColumnFilterHeader,
   type ColumnFilterState,
@@ -167,6 +168,8 @@ interface UnifiedSaleRow {
   paymentMethod: string;
   attachmentId: number | null;
   paymentEvidenceId: number | null;
+  buktiBayarPath: string | null;
+  reservationId: number | null;
   hpp: number;
   unitPrice: number;
   profit: number;
@@ -261,7 +264,9 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       statusBadge,
       paymentMethod: i.payment_method || 'Cash',
       attachmentId: i.attachment_id ?? null,
-      paymentEvidenceId: null,
+      paymentEvidenceId: i.payment_evidence_id ?? null,
+      buktiBayarPath: i.bukti_bayar_path ?? null,
+      reservationId: i.reservation_id ?? null,
       hpp,
       unitPrice,
       profit,
@@ -325,6 +330,8 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       paymentMethod: r.payment_method || 'Cash',
       attachmentId: r.attachment_id ?? null,
       paymentEvidenceId: r.payment_evidence_id ?? null,
+      buktiBayarPath: r.bukti_bayar_path ?? null,
+      reservationId: r.reservation_id ?? null,
       hpp: 0,
       unitPrice: roomRate,
       profit: isComp ? 0 : netTotal,
@@ -432,7 +439,9 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       case 'paymentMethod':
         return r.paymentMethod || '-';
       case 'buktiBayar':
-        return 'Lihat';
+        return r.paymentEvidenceId || r.attachmentId || (r.buktiBayarPath && r.buktiBayarPath.trim())
+          ? 'Ada Bukti'
+          : 'Tanpa Bukti';
       case 'hpp':
         return r.hpp > 0 ? formatIdr(r.hpp) : 'Rp 0';
       case 'unitPrice':
@@ -811,28 +820,26 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                         {formatIdr(row.amountPaid)}
                       </td>
                       <td className="py-2.5 px-3 text-slate-700">{row.paymentMethod}</td>
-                      <td className="py-2.5 px-3">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setBuktiModal({
-                              bookingOrOrderNo: row.bookingOrOrderNo,
-                              txDate: row.txDisplayDate,
-                              customerName: row.customerName,
-                              roomLabel: row.roomLabel,
-                              itemLabel: row.itemName,
-                              totalAmount: row.grossTotal,
-                              amountPaid: row.amountPaid,
-                              paymentMethod: row.paymentMethod,
-                              statusLabel: row.statusBadge,
-                              attachmentId: row.attachmentId,
-                              paymentEvidenceId: row.paymentEvidenceId,
-                            })
-                          }
-                          className="text-blue-600 hover:underline font-semibold text-xs cursor-pointer"
-                        >
-                          Lihat
-                        </button>
+                      <td className="py-1.5 px-3">
+                        <BuktiBayarThumbnailCell
+                          info={{
+                            bookingOrOrderNo: row.bookingOrOrderNo,
+                            txDate: row.txDisplayDate,
+                            customerName: row.customerName,
+                            roomLabel: row.roomLabel,
+                            itemLabel: row.itemName,
+                            totalAmount: row.grossTotal,
+                            amountPaid: row.amountPaid,
+                            paymentMethod: row.paymentMethod,
+                            statusLabel: row.statusBadge,
+                            propertyId: data.property_id,
+                            reservationId: row.reservationId,
+                            attachmentId: row.attachmentId,
+                            paymentEvidenceId: row.paymentEvidenceId,
+                            buktiBayarPath: row.buktiBayarPath,
+                          }}
+                          onOpenModal={setBuktiModal}
+                        />
                       </td>
                     </tr>
                   ))
@@ -1093,28 +1100,26 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                       </td>
 
                       {/* 12. Bukti Bayar */}
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setBuktiModal({
-                              bookingOrOrderNo: row.bookingOrOrderNo,
-                              txDate: row.txDisplayDate,
-                              customerName: row.customerName,
-                              roomLabel: row.roomLabel,
-                              itemLabel: row.itemName,
-                              totalAmount: row.grossTotal,
-                              amountPaid: row.amountPaid,
-                              paymentMethod: row.paymentMethod,
-                              statusLabel: row.statusBadge,
-                              attachmentId: row.attachmentId,
-                              paymentEvidenceId: row.paymentEvidenceId,
-                            })
-                          }
-                          className="text-blue-600 hover:underline font-semibold text-xs cursor-pointer"
-                        >
-                          Lihat
-                        </button>
+                      <td className="py-1.5 px-3 whitespace-nowrap">
+                        <BuktiBayarThumbnailCell
+                          info={{
+                            bookingOrOrderNo: row.bookingOrOrderNo,
+                            txDate: row.txDisplayDate,
+                            customerName: row.customerName,
+                            roomLabel: row.roomLabel,
+                            itemLabel: row.itemName,
+                            totalAmount: row.grossTotal,
+                            amountPaid: row.amountPaid,
+                            paymentMethod: row.paymentMethod,
+                            statusLabel: row.statusBadge,
+                            propertyId: data.property_id,
+                            reservationId: row.reservationId,
+                            attachmentId: row.attachmentId,
+                            paymentEvidenceId: row.paymentEvidenceId,
+                            buktiBayarPath: row.buktiBayarPath,
+                          }}
+                          onOpenModal={setBuktiModal}
+                        />
                       </td>
 
                       {/* 13. HPP */}

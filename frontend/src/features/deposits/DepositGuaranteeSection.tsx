@@ -107,6 +107,8 @@ interface Props {
   compact?: boolean;
   onRefresh?: () => void;
   isMultiRoomBooking?: boolean;
+  siblingReservations?: any[];
+  refreshTrigger?: number | string;
   /** Reports guarantee state (load status + unresolved flags) upward so the parent
    * drawer can surface close-warnings without re-fetching.
    * Emits `{status:'loading',...}` immediately on mount/switch, then the canonical
@@ -121,6 +123,8 @@ interface Props {
 export default function DepositGuaranteeSection({
   reservationId, propertyId, reservationStatus, remainingBalance, compact, onRefresh,
   isMultiRoomBooking = false,
+  siblingReservations = [],
+  refreshTrigger,
   onGuaranteeStateChange,
 }: Props) {
   const { user } = useAuth();
@@ -139,14 +143,16 @@ export default function DepositGuaranteeSection({
 
   const currentSourceKey = `${propertyId}:${reservationId}`;
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (silent = false) => {
     const requestSourceKey = `${propertyId}:${reservationId}`;
     // Atomically claim this as the latest request. Stale responses from prior
     // requests can identify themselves by comparing their id against this ref.
     const requestId = ++loadRequestSeqRef.current;
-    setLoading(true);
+    if (!silent) {
+      setLoading(true);
+      setLoadedSourceKey(null); // invalidate before new fetch starts
+    }
     setLoadError(false);
-    setLoadedSourceKey(null); // invalidate before new fetch starts
     try {
       const [dep, cust] = await Promise.all([
         depositApi.list(reservationId, propertyId).catch(() => null),
@@ -156,7 +162,7 @@ export default function DepositGuaranteeSection({
       // this response has ZERO authority over current state (data OR error).
       if (!isCurrentGuaranteeRequest(requestId, loadRequestSeqRef.current)) return;
       if (dep === null || cust === null) {
-        setLoadError(true);
+        if (!silent) setLoadError(true);
         return;
       }
       setDeposits(dep);
@@ -169,7 +175,13 @@ export default function DepositGuaranteeSection({
     }
   }, [reservationId, propertyId]);
 
-  useEffect(() => { loadData(); }, [loadData]);
+  useEffect(() => { loadData(false); }, [loadData]);
+
+  useEffect(() => {
+    if (refreshTrigger !== undefined && loadedSourceKey === currentSourceKey) {
+      void loadData(true);
+    }
+  }, [refreshTrigger, loadedSourceKey, currentSourceKey, loadData]);
 
   // ─── Scope-aware helpers (Blocker 1 & 2 fixes) ───
   // Deterministic actionable deposit: first non-group, active (non-CANCELLED/CLOSED) record.
@@ -201,6 +213,7 @@ export default function DepositGuaranteeSection({
   const [showChooser, setShowChooser] = useState(false);
   const [showReceive, setShowReceive] = useState(false);
   const [showApply, setShowApply] = useState(false);
+  const [showGroupApply, setShowGroupApply] = useState(false);
   const [showUnapply, setShowUnapply] = useState(false);
   const [showRefund, setShowRefund] = useState(false);
   const [showGroupRefund, setShowGroupRefund] = useState(false);
@@ -418,6 +431,16 @@ export default function DepositGuaranteeSection({
             Batalkan Penerimaan
           </button>
         )}
+        {!isClosed &&
+         capabilities.canApplyDeposit &&
+         actionableGroupDeposit &&
+         actionableGroupDeposit.purpose !== 'SECURITY_DEPOSIT' &&
+         (actionableGroupDeposit.balance?.remaining ?? 0) > 0 && (
+          <button onClick={() => { setError(null); setShowGroupApply(true); }}
+            className="px-3 py-1.5 bg-blue-600 text-white text-xs font-semibold rounded-lg hover:bg-blue-700 transition cursor-pointer">
+            Gunakan Deposit Grup ke Tagihan
+          </button>
+        )}
         {capabilities.canRefundDeposit &&
          actionableGroupDeposit &&
          actionableGroupDeposit.balance?.remaining > 0 && (
@@ -628,6 +651,12 @@ export default function DepositGuaranteeSection({
         reservationId={reservationId} propertyId={propertyId}
         onSuccess={refreshAll} deposit={actionableRoomDeposit} remainingBalance={remainingBalance} />
 
+      {/* Apply Group Deposit Modal */}
+      <ApplyGroupDepositModal isOpen={showGroupApply} onClose={() => setShowGroupApply(false)}
+        reservationId={reservationId} propertyId={propertyId}
+        onSuccess={refreshAll} deposit={actionableGroupDeposit}
+        remainingBalance={remainingBalance} siblingReservations={siblingReservations} />
+
       {/* Unapply Deposit Modal */}
       <UnapplyDepositModal isOpen={showUnapply} onClose={() => setShowUnapply(false)}
         reservationId={reservationId} propertyId={propertyId}
@@ -792,8 +821,8 @@ function ReceiveDepositModal({ isOpen, onClose, reservationId, propertyId, guara
         scope: guaranteeScope,
         purpose,
       });
-      setJustReceived({ purpose, amount: raw });
       onSuccess();
+      handleClose();
     } catch (e: any) { setError(e.message || 'Gagal menerima deposit'); }
     finally { setBusy(false); }
   };
@@ -955,6 +984,269 @@ function ApplyDepositModal({ isOpen, onClose, reservationId, propertyId, onSucce
           <button onClick={onClose} className="px-3 py-1.5 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg">Batal</button>
           <button disabled={busy || !amount || isSecurityDeposit} onClick={submit}
             className="px-4 py-1.5 bg-blue-600 text-white text-xs font-semibold rounded-lg hover:bg-blue-700 disabled:opacity-50 transition">
+            {busy ? 'Memproses...' : 'Gunakan ke Tagihan'}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/* ────────── Apply Group Deposit Sub-Modal ────────── */
+
+function ApplyGroupDepositModal({
+  isOpen,
+  onClose,
+  reservationId,
+  propertyId,
+  onSuccess,
+  deposit,
+  remainingBalance,
+  siblingReservations = [],
+}: {
+  isOpen: boolean;
+  onClose: () => void;
+  reservationId: number;
+  propertyId: number;
+  onSuccess: () => void;
+  deposit: Deposit | undefined;
+  remainingBalance: number;
+  siblingReservations?: any[];
+}) {
+  const available = deposit?.balance?.remaining || 0;
+  const activeGroupRooms = useMemo(() => {
+    const active = (siblingReservations || []).filter((sib: any) => {
+      const st = String(sib.status || '').toUpperCase();
+      return st === 'BOOKED' || st === 'CHECKED_IN';
+    });
+    if (active.length === 0) {
+      return [{ id: reservationId, room_number: '-', remaining_balance: remainingBalance, total_price: remainingBalance }];
+    }
+    // Put current room first, then the rest in order
+    return [...active].sort((a, b) => {
+      if (Number(a.id) === Number(reservationId)) return -1;
+      if (Number(b.id) === Number(reservationId)) return 1;
+      return 0;
+    });
+  }, [siblingReservations, reservationId, remainingBalance]);
+
+  const totalGroupRemaining = useMemo(() => {
+    return activeGroupRooms.reduce((sum, r) => {
+      const rem = Number(r.id) === Number(reservationId)
+        ? Math.max(0, Math.round(Number(remainingBalance || r.remaining_balance || 0)))
+        : Math.max(0, Math.round(Number(r.remaining_balance ?? r.total_price ?? 0)));
+      return sum + rem;
+    }, 0);
+  }, [activeGroupRooms, reservationId, remainingBalance]);
+
+  const [mode, setMode] = useState<'AUTO_GROUP' | 'SINGLE'>('AUTO_GROUP');
+  const maxApply = mode === 'SINGLE'
+    ? Math.min(available, Math.max(0, Math.round(remainingBalance)))
+    : Math.min(available, Math.max(0, totalGroupRemaining));
+
+  const [amount, setAmount] = useState(String(maxApply || ''));
+  const [notes, setNotes] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      const defaultMode = activeGroupRooms.length > 1 ? 'AUTO_GROUP' : 'SINGLE';
+      setMode(defaultMode);
+      const initialMax = defaultMode === 'SINGLE'
+        ? Math.min(available, Math.max(0, Math.round(remainingBalance)))
+        : Math.min(available, Math.max(0, totalGroupRemaining));
+      setAmount(String(initialMax || ''));
+      setNotes('');
+      setError(null);
+    }
+  }, [isOpen, available, remainingBalance, totalGroupRemaining, activeGroupRooms.length]);
+
+  const handleModeChange = (nextMode: 'AUTO_GROUP' | 'SINGLE') => {
+    setMode(nextMode);
+    const nextMax = nextMode === 'SINGLE'
+      ? Math.min(available, Math.max(0, Math.round(remainingBalance)))
+      : Math.min(available, Math.max(0, totalGroupRemaining));
+    setAmount(String(nextMax || ''));
+    setError(null);
+  };
+
+  const parsedAmount = parseInt(String(amount).replace(/\D/g, ''), 10) || 0;
+
+  // Live preview of automatic group distribution
+  const allocationPreview = useMemo(() => {
+    if (mode === 'SINGLE') {
+      const curRoom = activeGroupRooms.find((r) => Number(r.id) === Number(reservationId));
+      return [{
+        id: reservationId,
+        roomNumber: curRoom?.room_number ? `Kamar ${curRoom.room_number}` : `Reservasi #${reservationId}`,
+        roomRemaining: Math.max(0, Math.round(remainingBalance)),
+        allocated: Math.min(parsedAmount, Math.max(0, Math.round(remainingBalance))),
+      }];
+    }
+    let left = parsedAmount;
+    return activeGroupRooms.map((r) => {
+      const roomRem = Number(r.id) === Number(reservationId)
+        ? Math.max(0, Math.round(Number(remainingBalance || r.remaining_balance || 0)))
+        : Math.max(0, Math.round(Number(r.remaining_balance ?? r.total_price ?? 0)));
+      const slice = Math.min(left, roomRem);
+      left = Math.max(0, left - slice);
+      return {
+        id: Number(r.id),
+        roomNumber: r.room_number ? `Kamar ${r.room_number}` : `Reservasi #${r.id}`,
+        roomRemaining: roomRem,
+        allocated: slice,
+      };
+    });
+  }, [mode, activeGroupRooms, reservationId, remainingBalance, parsedAmount]);
+
+  const isSecurityDeposit = deposit?.purpose === 'SECURITY_DEPOSIT';
+
+  const submit = async () => {
+    if (isSecurityDeposit) { setError('Jaminan tidak dapat diterapkan ke tagihan.'); return; }
+    if (!parsedAmount || parsedAmount <= 0) { setError('Nominal harus lebih dari 0'); return; }
+    if (parsedAmount > available) { setError('Melebihi saldo deposit grup tersedia'); return; }
+    if (parsedAmount > maxApply) {
+      setError(
+        mode === 'SINGLE'
+          ? 'Melebihi sisa tagihan kamar ini'
+          : 'Melebihi total sisa tagihan seluruh kamar aktif di grup ini'
+      );
+      return;
+    }
+    if (!deposit) { setError('Tidak ada deposit grup aktif'); return; }
+    setBusy(true); setError(null);
+    try {
+      await depositApi.applyGroup(deposit.id, {
+        property_id: propertyId,
+        reservation_id: reservationId,
+        amount: parsedAmount,
+        mode,
+        idempotency_key: uid(),
+        notes: notes.trim() || undefined,
+      });
+      onSuccess();
+      onClose();
+    } catch (e: any) {
+      setError(e.message || 'Gagal menerapkan deposit grup ke tagihan');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal isOpen={isOpen} onClose={onClose} title="Gunakan Deposit Grup ke Tagihan Kamar" size="md">
+      <div className="space-y-3">
+        <div className="bg-violet-50 border border-violet-200 rounded-lg p-3 grid grid-cols-2 gap-3 text-xs">
+          <div>
+            <span className="text-violet-600 block font-medium">Saldo Deposit Grup Tersedia</span>
+            <span className="font-bold text-violet-950 text-sm">{fmtRp(available)}</span>
+          </div>
+          <div>
+            <span className="text-violet-600 block font-medium">
+              {mode === 'AUTO_GROUP' ? `Total Tagihan Grup (${activeGroupRooms.length} Kamar)` : 'Sisa Tagihan Kamar Ini'}
+            </span>
+            <span className="font-bold text-stone-800 text-sm">
+              {fmtRp(mode === 'AUTO_GROUP' ? totalGroupRemaining : remainingBalance)}
+            </span>
+          </div>
+        </div>
+
+        {activeGroupRooms.length > 1 && (
+          <div>
+            <label className="block text-xs font-semibold text-stone-600 mb-1.5">Metode Alokasi Tagihan</label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => handleModeChange('AUTO_GROUP')}
+                className={`p-2.5 rounded-lg border text-left transition cursor-pointer ${
+                  mode === 'AUTO_GROUP'
+                    ? 'border-blue-500 bg-blue-50/70 text-blue-950 ring-1 ring-blue-400'
+                    : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                }`}
+              >
+                <div className="text-xs font-bold">Seluruh Kamar Grup ({activeGroupRooms.length} Kamar)</div>
+                <div className="text-[11px] text-stone-500 mt-0.5">
+                  Otomatis memotong sisa tagihan kamar-kamar aktif dalam grup
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleModeChange('SINGLE')}
+                className={`p-2.5 rounded-lg border text-left transition cursor-pointer ${
+                  mode === 'SINGLE'
+                    ? 'border-blue-500 bg-blue-50/70 text-blue-950 ring-1 ring-blue-400'
+                    : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                }`}
+              >
+                <div className="text-xs font-bold">Kamar Ini Saja</div>
+                <div className="text-[11px] text-stone-500 mt-0.5">
+                  Hanya memotong tagihan kamar yang sedang dibuka
+                </div>
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div>
+          <label className="block text-xs font-semibold text-stone-600 mb-1">Nominal Deposit Digunakan (IDR) *</label>
+          <input
+            type="text"
+            inputMode="numeric"
+            value={amount}
+            onChange={(e) => { setAmount(e.target.value.replace(/[^\d]/g, '')); setError(null); }}
+            className="w-full border border-stone-200 rounded-lg px-3 py-2 text-sm font-semibold"
+            placeholder="0"
+          />
+          {amount && <div className="text-xs text-stone-500 mt-0.5">{fmtRp(parsedAmount)}</div>}
+        </div>
+
+        {/* Preview Alokasi per Kamar */}
+        {allocationPreview.length > 0 && parsedAmount > 0 && (
+          <div className="border border-stone-200 rounded-lg overflow-hidden">
+            <div className="px-3 py-1.5 bg-stone-50 border-b border-stone-200 text-[11px] font-bold text-stone-600 flex justify-between">
+              <span>Rincian Alokasi ke Tagihan Kamar</span>
+              <span>Total: {fmtRp(allocationPreview.reduce((s, a) => s + a.allocated, 0))}</span>
+            </div>
+            <div className="max-h-40 overflow-y-auto divide-y divide-stone-100 text-xs">
+              {allocationPreview.map((item) => (
+                <div key={item.id} className="px-3 py-1.5 flex items-center justify-between">
+                  <div>
+                    <span className="font-semibold text-stone-800">{item.roomNumber}</span>
+                    <span className="text-[11px] text-stone-400 ml-2">
+                      (Tagihan: {fmtRp(item.roomRemaining)})
+                    </span>
+                  </div>
+                  <span className={`font-bold ${item.allocated > 0 ? 'text-emerald-700' : 'text-stone-400'}`}>
+                    {item.allocated > 0 ? `- ${fmtRp(item.allocated)}` : 'Rp 0'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div>
+          <label className="block text-xs font-semibold text-stone-600 mb-1">Catatan (Opsional)</label>
+          <input
+            type="text"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            className="w-full border border-stone-200 rounded-lg px-3 py-1.5 text-xs"
+            placeholder="Contoh: Alokasi uang muka DP grup ke tagihan kamar"
+          />
+        </div>
+
+        {error && <div className="text-xs text-red-600 bg-red-50 p-2 rounded-lg">{error}</div>}
+        <div className="flex justify-end gap-2 pt-1">
+          <button onClick={onClose} className="px-3 py-1.5 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg">
+            Batal
+          </button>
+          <button
+            disabled={busy || !parsedAmount || isSecurityDeposit}
+            onClick={submit}
+            className="px-4 py-1.5 bg-blue-600 text-white text-xs font-semibold rounded-lg hover:bg-blue-700 disabled:opacity-50 transition cursor-pointer"
+          >
             {busy ? 'Memproses...' : 'Gunakan ke Tagihan'}
           </button>
         </div>

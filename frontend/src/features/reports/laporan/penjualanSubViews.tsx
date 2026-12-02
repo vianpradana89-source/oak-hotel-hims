@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyState, formatIdr, formatNumber, LaporanDropdown } from './laporanUi';
 import { downloadExportXml } from './exportLaporan';
 import {
-  IconCheck,
   IconChevronLeft,
   IconChevronRight,
   IconEye,
@@ -247,7 +246,7 @@ export const ColumnFilterHeader: React.FC<ColumnFilterPopoverProps> = ({
 };
 
 // ============================================================================
-// 2. Bukti Bayar Modal ("Lihat")
+// 2. Bukti Bayar Thumbnail & Modal
 // ============================================================================
 
 export interface BuktiBayarModalInfo {
@@ -260,31 +259,227 @@ export interface BuktiBayarModalInfo {
   amountPaid: number;
   paymentMethod: string;
   statusLabel: string;
+  propertyId?: number;
+  reservationId?: number | null;
   attachmentId?: number | null;
   paymentEvidenceId?: number | null;
+  buktiBayarPath?: string | null;
 }
+
+export function buildSalesProofUrl(params: {
+  propertyId?: number | null;
+  paymentEvidenceId?: number | null;
+  attachmentId?: number | null;
+  reservationId?: number | null;
+  buktiBayarPath?: string | null;
+}): string | null {
+  const hasEvidence =
+    (params.paymentEvidenceId && Number(params.paymentEvidenceId) > 0) ||
+    (params.attachmentId && Number(params.attachmentId) > 0) ||
+    Boolean(params.buktiBayarPath && String(params.buktiBayarPath).trim());
+  if (!hasEvidence) return null;
+
+  const qs = new URLSearchParams();
+  qs.set('property_id', String(params.propertyId || 1));
+  if (params.paymentEvidenceId && Number(params.paymentEvidenceId) > 0) {
+    qs.set('payment_evidence_id', String(params.paymentEvidenceId));
+  }
+  if (params.attachmentId && Number(params.attachmentId) > 0) {
+    qs.set('attachment_id', String(params.attachmentId));
+  }
+  if (params.reservationId && Number(params.reservationId) > 0) {
+    qs.set('reservation_id', String(params.reservationId));
+  }
+  return `/api/reports/payment-proof-file?${qs.toString()}`;
+}
+
+const proofBlobCache = new Map<string, { objectUrl: string; mimeType: string }>();
+const proofInflightMap = new Map<string, Promise<{ objectUrl: string; mimeType: string } | null>>();
+
+function fetchProofBlob(url: string): Promise<{ objectUrl: string; mimeType: string } | null> {
+  const cached = proofBlobCache.get(url);
+  if (cached) return Promise.resolve(cached);
+
+  const existing = proofInflightMap.get(url);
+  if (existing) return existing;
+
+  const token = localStorage.getItem('oak_hims_auth_token') || '';
+  const promise = fetch(url, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+    .then(async (res) => {
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return null;
+      const mimeType = blob.type || res.headers.get('content-type') || 'image/jpeg';
+      const objectUrl = URL.createObjectURL(blob);
+      const entry = { objectUrl, mimeType };
+      proofBlobCache.set(url, entry);
+      return entry;
+    })
+    .catch(() => null)
+    .finally(() => {
+      proofInflightMap.delete(url);
+    });
+
+  proofInflightMap.set(url, promise);
+  return promise;
+}
+
+export const BuktiBayarThumbnailCell: React.FC<{
+  info: BuktiBayarModalInfo;
+  onOpenModal: (info: BuktiBayarModalInfo) => void;
+}> = ({ info, onOpenModal }) => {
+  const proofUrl = buildSalesProofUrl({
+    propertyId: info.propertyId,
+    paymentEvidenceId: info.paymentEvidenceId,
+    attachmentId: info.attachmentId,
+    reservationId: info.reservationId,
+    buktiBayarPath: info.buktiBayarPath,
+  });
+
+  const [blobState, setBlobState] = useState<{
+    loading: boolean;
+    objectUrl: string | null;
+    mimeType: string | null;
+    failed: boolean;
+  }>(() => {
+    if (!proofUrl) return { loading: false, objectUrl: null, mimeType: null, failed: false };
+    const cached = proofBlobCache.get(proofUrl);
+    if (cached) {
+      return { loading: false, objectUrl: cached.objectUrl, mimeType: cached.mimeType, failed: false };
+    }
+    return { loading: true, objectUrl: null, mimeType: null, failed: false };
+  });
+
+  useEffect(() => {
+    if (!proofUrl) {
+      setBlobState({ loading: false, objectUrl: null, mimeType: null, failed: false });
+      return;
+    }
+    const cached = proofBlobCache.get(proofUrl);
+    if (cached) {
+      setBlobState({ loading: false, objectUrl: cached.objectUrl, mimeType: cached.mimeType, failed: false });
+      return;
+    }
+    let cancelled = false;
+    setBlobState({ loading: true, objectUrl: null, mimeType: null, failed: false });
+    fetchProofBlob(proofUrl).then((res) => {
+      if (cancelled) return;
+      if (res) {
+        setBlobState({ loading: false, objectUrl: res.objectUrl, mimeType: res.mimeType, failed: false });
+      } else {
+        setBlobState({ loading: false, objectUrl: null, mimeType: null, failed: true });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [proofUrl]);
+
+  if (!proofUrl || blobState.failed) {
+    return (
+      <span className="text-[11px] text-slate-400 select-none" title="Tidak ada file bukti bayar yang diunggah">
+        -
+      </span>
+    );
+  }
+
+  if (blobState.loading) {
+    return (
+      <div
+        className="w-9 h-9 rounded-lg bg-slate-100 border border-slate-200 animate-pulse"
+        title="Memuat bukti bayar..."
+      />
+    );
+  }
+
+  const isPdf = (blobState.mimeType || '').toLowerCase().includes('pdf');
+
+  return (
+    <button
+      type="button"
+      onClick={() => onOpenModal(info)}
+      title="Klik untuk memperbesar bukti bayar"
+      className="group relative inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 bg-white overflow-hidden shadow-2xs hover:border-emerald-600 hover:ring-2 hover:ring-emerald-500/30 transition cursor-pointer"
+    >
+      {isPdf ? (
+        <span className="text-[10px] font-extrabold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded">
+          PDF
+        </span>
+      ) : (
+        <img
+          src={blobState.objectUrl || ''}
+          alt={`Bukti ${info.bookingOrOrderNo}`}
+          loading="lazy"
+          className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-150"
+        />
+      )}
+    </button>
+  );
+};
 
 export const BuktiBayarModal: React.FC<{
   info: BuktiBayarModalInfo | null;
   onClose: () => void;
 }> = ({ info, onClose }) => {
+  const proofUrl = info
+    ? buildSalesProofUrl({
+        propertyId: info.propertyId,
+        paymentEvidenceId: info.paymentEvidenceId,
+        attachmentId: info.attachmentId,
+        reservationId: info.reservationId,
+        buktiBayarPath: info.buktiBayarPath,
+      })
+    : null;
+
+  const [blobData, setBlobData] = useState<{ objectUrl: string; mimeType: string } | null>(null);
+  const [loadingImg, setLoadingImg] = useState(false);
+
+  useEffect(() => {
+    if (!proofUrl) {
+      setBlobData(null);
+      setLoadingImg(false);
+      return;
+    }
+    const cached = proofBlobCache.get(proofUrl);
+    if (cached) {
+      setBlobData(cached);
+      setLoadingImg(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingImg(true);
+    fetchProofBlob(proofUrl).then((res) => {
+      if (cancelled) return;
+      setBlobData(res);
+      setLoadingImg(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [proofUrl]);
+
   if (!info) return null;
+
+  const isPdf = (blobData?.mimeType || '').toLowerCase().includes('pdf');
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full overflow-hidden"
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-xl w-full overflow-hidden flex flex-col max-h-[90vh]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+        <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
           <div>
             <div className="text-xs font-bold uppercase tracking-wider text-emerald-800">
-              Rincian & Bukti Pembayaran
+              Bukti Pembayaran
             </div>
             <div className="text-sm font-extrabold text-slate-900 mt-0.5 font-mono">
-              {info.bookingOrOrderNo}
+              {info.bookingOrOrderNo} — {info.customerName}
             </div>
           </div>
           <button
@@ -296,12 +491,53 @@ export const BuktiBayarModal: React.FC<{
           </button>
         </div>
 
-        <div className="p-5 space-y-3 text-xs">
-          <div className="grid grid-cols-2 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200/80">
-            <div>
-              <div className="text-slate-400">Pelanggan</div>
-              <div className="font-bold text-slate-800 mt-0.5">{info.customerName}</div>
+        <div className="p-5 space-y-3.5 text-xs overflow-y-auto">
+          {loadingImg ? (
+            <div className="h-64 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 font-semibold animate-pulse">
+              Memuat gambar bukti bayar...
             </div>
+          ) : blobData?.objectUrl ? (
+            <div className="space-y-2.5">
+              <div className="bg-slate-900/95 rounded-xl p-3 flex items-center justify-center overflow-hidden border border-slate-200">
+                {isPdf ? (
+                  <iframe
+                    src={blobData.objectUrl}
+                    title={`Bukti Bayar ${info.bookingOrOrderNo}`}
+                    className="w-full h-96 rounded bg-white"
+                  />
+                ) : (
+                  <img
+                    src={blobData.objectUrl}
+                    alt={`Bukti Pembayaran ${info.bookingOrOrderNo}`}
+                    className="max-h-[58vh] w-auto object-contain rounded-lg shadow-md"
+                  />
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <a
+                  href={blobData.objectUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold text-xs hover:bg-slate-50"
+                >
+                  <IconEye className="w-3.5 h-3.5" /> Buka Ukuran Penuh
+                </a>
+                <a
+                  href={blobData.objectUrl}
+                  download={`Bukti-Bayar-${info.bookingOrOrderNo}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-800 text-white font-semibold text-xs hover:bg-emerald-700"
+                >
+                  Unduh File
+                </a>
+              </div>
+            </div>
+          ) : (
+            <div className="border border-slate-200 bg-slate-50 rounded-xl p-4 text-center text-slate-500">
+              Tidak ada file gambar bukti bayar untuk transaksi ini.
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200/80">
             <div>
               <div className="text-slate-400">Tanggal</div>
               <div className="font-semibold text-slate-700 mt-0.5">{info.txDate}</div>
@@ -324,33 +560,11 @@ export const BuktiBayarModal: React.FC<{
                 {formatIdr(info.amountPaid)}
               </div>
             </div>
+            <div>
+              <div className="text-slate-400">Status</div>
+              <div className="font-bold text-slate-700 mt-0.5">{info.statusLabel}</div>
+            </div>
           </div>
-
-          {info.attachmentId ? (
-            <div className="border border-slate-200 rounded-xl p-3 text-center space-y-2">
-              <div className="text-[11px] font-semibold text-slate-600">
-                Lampiran Bukti Transaksi Tersedia
-              </div>
-              <a
-                href={`/api/transactions/attachments/${info.attachmentId}/download`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-800 text-white font-semibold text-xs hover:bg-emerald-700"
-              >
-                <IconEye className="w-3.5 h-3.5" /> Buka File Lampiran Bukti Bayar
-              </a>
-            </div>
-          ) : (
-            <div className="border border-emerald-200 bg-emerald-50/50 rounded-xl p-3.5 flex items-center gap-2.5 text-emerald-900">
-              <IconCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-              <div>
-                <div className="font-bold text-xs">Pembayaran Tercatat di Sistem HIMS</div>
-                <div className="text-[11px] text-emerald-700 mt-0.5">
-                  Metode: {info.paymentMethod} • Status: {info.statusLabel}
-                </div>
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>
@@ -362,30 +576,105 @@ export const BuktiBayarModal: React.FC<{
 // ============================================================================
 
 export const SubViewSumberPenjualan: React.FC<{ roomSales: RoomSaleRow[] }> = ({ roomSales }) => {
+  const [selectedOtaFilter, setSelectedOtaFilter] = useState<string>('ALL');
+  const [chartMetric, setChartMetric] = useState<'REVENUE' | 'BOOKINGS'>('REVENUE');
+
   const isOtaRow = (r: RoomSaleRow) => {
     const ch = `${r.ota_source_name || ''} ${r.booking_channel || ''}`.toUpperCase();
     return (
       Boolean(r.ota_source_name && r.ota_source_name.trim() !== '') ||
       ch.includes('OTA') ||
+      ch.includes('TRIP') ||
       ch.includes('TRAVELOKA') ||
       ch.includes('TIKET') ||
       ch.includes('BOOKING') ||
       ch.includes('AGODA') ||
-      ch.includes('EXPEDIA')
+      ch.includes('EXPEDIA') ||
+      ch.includes('AIRBNB')
     );
   };
+
+  const normalizeOtaPlatform = (r: RoomSaleRow): string => {
+    const raw = `${r.ota_source_name || ''} ${r.booking_channel || ''}`.toUpperCase();
+    if (raw.includes('TIKET')) return 'Tiket.com';
+    if (raw.includes('TRIP')) return 'Trip.com';
+    if (raw.includes('AGODA')) return 'Agoda';
+    if (raw.includes('BOOKING.COM') || raw.includes('BOOKING COM') || (raw.includes('BOOKING') && !raw.includes('QUICK'))) return 'Booking.com';
+    if (raw.includes('TRAVELOKA')) return 'Traveloka';
+    if (raw.includes('EXPEDIA')) return 'Expedia';
+    if (raw.includes('AIRBNB')) return 'Airbnb';
+    const clean = (r.ota_source_name || r.booking_channel || 'OTA Lainnya').trim();
+    return clean || 'OTA Lainnya';
+  };
+
+  const otaBrandColors: Record<string, { bar: string; bg: string; text: string; border: string; hex: string }> = {
+    'Tiket.com': { bar: 'bg-sky-500', bg: 'bg-sky-50', text: 'text-sky-800', border: 'border-sky-200', hex: '#0ea5e9' },
+    'Trip.com': { bar: 'bg-blue-600', bg: 'bg-blue-50', text: 'text-blue-800', border: 'border-blue-200', hex: '#2563eb' },
+    'Agoda': { bar: 'bg-indigo-600', bg: 'bg-indigo-50', text: 'text-indigo-800', border: 'border-indigo-200', hex: '#4f46e5' },
+    'Booking.com': { bar: 'bg-blue-900', bg: 'bg-slate-100', text: 'text-blue-950', border: 'border-blue-300', hex: '#1e3a8a' },
+    'Traveloka': { bar: 'bg-cyan-500', bg: 'bg-cyan-50', text: 'text-cyan-800', border: 'border-cyan-200', hex: '#06b6d4' },
+    'Expedia': { bar: 'bg-amber-500', bg: 'bg-amber-50', text: 'text-amber-800', border: 'border-amber-200', hex: '#f59e0b' },
+    'Airbnb': { bar: 'bg-rose-500', bg: 'bg-rose-50', text: 'text-rose-800', border: 'border-rose-200', hex: '#f43f5e' },
+  };
+
+  const getOtaStyle = (name: string) =>
+    otaBrandColors[name] || {
+      bar: 'bg-teal-600',
+      bg: 'bg-teal-50',
+      text: 'text-teal-800',
+      border: 'border-teal-200',
+      hex: '#0d9488',
+    };
 
   const walkInRows = roomSales.filter((r) => !isOtaRow(r));
   const otaRows = roomSales.filter((r) => isOtaRow(r));
 
   const walkInTotal = walkInRows.reduce((s, r) => s + (Number(r.total_price) || 0), 0);
   const otaTotal = otaRows.reduce((s, r) => s + (Number(r.total_price) || 0), 0);
+  const grandTotal = walkInTotal + otaTotal;
+
+  // Build breakdown across core OTA channels + any custom OTA found in data
+  const defaultOtaChannels = ['Tiket.com', 'Trip.com', 'Agoda', 'Booking.com', 'Traveloka'];
+  const otaMap = new Map<
+    string,
+    { platform: string; count: number; nights: number; revenue: number }
+  >();
+  for (const ch of defaultOtaChannels) {
+    otaMap.set(ch, { platform: ch, count: 0, nights: 0, revenue: 0 });
+  }
+  for (const r of otaRows) {
+    const platform = normalizeOtaPlatform(r);
+    const prev = otaMap.get(platform) || { platform, count: 0, nights: 0, revenue: 0 };
+    prev.count += 1;
+    prev.nights += Math.max(1, Number(r.nights) || 1);
+    prev.revenue += Number(r.total_price) || 0;
+    otaMap.set(platform, prev);
+  }
+
+  const otaBreakdown = Array.from(otaMap.values()).sort((a, b) => {
+    if (b.revenue !== a.revenue) return b.revenue - a.revenue;
+    if (b.count !== a.count) return b.count - a.count;
+    return defaultOtaChannels.indexOf(a.platform) - defaultOtaChannels.indexOf(b.platform);
+  });
+
+  const maxOtaRevenue = Math.max(1, ...otaBreakdown.map((o) => o.revenue));
+  const maxOtaCount = Math.max(1, ...otaBreakdown.map((o) => o.count));
+
+  const filteredOtaRows =
+    selectedOtaFilter === 'ALL'
+      ? otaRows
+      : otaRows.filter((r) => normalizeOtaPlatform(r) === selectedOtaFilter);
 
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
-          <div className="text-xs text-slate-500 font-semibold">Walk-in</div>
+          <div className="flex items-center justify-between">
+            <div className="text-xs text-slate-500 font-semibold">Walk-in / Direct Booking</div>
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+              {grandTotal > 0 ? `${((walkInTotal / grandTotal) * 100).toFixed(1)}% Omzet` : '0%'}
+            </span>
+          </div>
           <div className="text-2xl font-extrabold text-emerald-700 mt-1">
             {walkInRows.length} booking
           </div>
@@ -394,7 +683,12 @@ export const SubViewSumberPenjualan: React.FC<{ roomSales: RoomSaleRow[] }> = ({
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
-          <div className="text-xs text-slate-500 font-semibold">OTA (Online Travel Agent)</div>
+          <div className="flex items-center justify-between">
+            <div className="text-xs text-slate-500 font-semibold">OTA (Online Travel Agent)</div>
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+              {grandTotal > 0 ? `${((otaTotal / grandTotal) * 100).toFixed(1)}% Omzet` : '0%'}
+            </span>
+          </div>
           <div className="text-2xl font-extrabold text-blue-700 mt-1">{otaRows.length} booking</div>
           <div className="text-xs text-slate-500 mt-1">
             Total pendapatan: <strong className="text-slate-800">{formatIdr(otaTotal)}</strong>
@@ -402,9 +696,185 @@ export const SubViewSumberPenjualan: React.FC<{ roomSales: RoomSaleRow[] }> = ({
         </div>
       </div>
 
+      {/* Grafik Perbandingan Sumber OTA (Tiket.com vs Trip.com vs Agoda vs Booking.com vs Traveloka) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-100 pb-3">
+          <div>
+            <div className="text-sm font-extrabold text-slate-800 flex items-center gap-2">
+              <span>Grafik Perbandingan Sumber OTA</span>
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                {otaRows.length} Booking • {formatIdr(otaTotal)}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Perbandingan kontribusi pendapatan & jumlah reservasi antar platform OTA (Tiket.com, Trip.com, Agoda, Booking.com, Traveloka). Klik platform untuk memfilter rincian.
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => setChartMetric('REVENUE')}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                chartMetric === 'REVENUE'
+                  ? 'bg-[#1b4332] text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              Berdasarkan Omzet (Rp)
+            </button>
+            <button
+              type="button"
+              onClick={() => setChartMetric('BOOKINGS')}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                chartMetric === 'BOOKINGS'
+                  ? 'bg-[#1b4332] text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              Berdasarkan Jumlah Booking
+            </button>
+          </div>
+        </div>
+
+        {/* Stacked Share Distribution Bar */}
+        {otaTotal > 0 && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-500 font-semibold">
+              <span>Distribusi Pangsa Pasar OTA (Share %)</span>
+              <span>100% Total OTA ({formatIdr(otaTotal)})</span>
+            </div>
+            <div className="h-3.5 w-full rounded-full bg-slate-100 overflow-hidden flex border border-slate-200/80">
+              {otaBreakdown
+                .filter((o) => o.revenue > 0)
+                .map((o) => {
+                  const pct = (o.revenue / otaTotal) * 100;
+                  const st = getOtaStyle(o.platform);
+                  return (
+                    <div
+                      key={o.platform}
+                      style={{ width: `${Math.max(pct, 2)}%`, backgroundColor: st.hex }}
+                      title={`${o.platform}: ${formatIdr(o.revenue)} (${pct.toFixed(1)}%)`}
+                      onClick={() =>
+                        setSelectedOtaFilter((prev) => (prev === o.platform ? 'ALL' : o.platform))
+                      }
+                      className="h-full transition-all duration-300 cursor-pointer hover:opacity-85 border-r border-white/40 last:border-r-0"
+                    />
+                  );
+                })}
+            </div>
+            <div className="flex items-center gap-3 flex-wrap pt-1">
+              {otaBreakdown.map((o) => {
+                const pct = otaTotal > 0 ? (o.revenue / otaTotal) * 100 : 0;
+                const st = getOtaStyle(o.platform);
+                return (
+                  <button
+                    key={o.platform}
+                    type="button"
+                    onClick={() =>
+                      setSelectedOtaFilter((prev) => (prev === o.platform ? 'ALL' : o.platform))
+                    }
+                    className={`flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-md border transition-all cursor-pointer ${
+                      selectedOtaFilter === o.platform
+                        ? `${st.bg} ${st.text} ${st.border} font-bold ring-1 ring-current`
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-xs shrink-0"
+                      style={{ backgroundColor: st.hex }}
+                    />
+                    <span>{o.platform}</span>
+                    <span className="font-mono font-bold text-[10px] opacity-80">
+                      {pct.toFixed(1)}%
+                    </span>
+                  </button>
+                );
+              })}
+              {selectedOtaFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedOtaFilter('ALL')}
+                  className="text-[11px] font-bold text-rose-700 hover:underline ml-auto cursor-pointer"
+                >
+                  Reset Filter ({selectedOtaFilter}) ✕
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Horizontal Bar Chart Comparison */}
+        <div className="space-y-3 pt-1">
+          {otaBreakdown.map((o) => {
+            const st = getOtaStyle(o.platform);
+            const sharePct =
+              chartMetric === 'REVENUE'
+                ? otaTotal > 0
+                  ? (o.revenue / otaTotal) * 100
+                  : 0
+                : otaRows.length > 0
+                  ? (o.count / otaRows.length) * 100
+                  : 0;
+            const barWidthPct =
+              chartMetric === 'REVENUE'
+                ? o.revenue > 0
+                  ? Math.max(4, (o.revenue / maxOtaRevenue) * 100)
+                  : 0
+                : o.count > 0
+                  ? Math.max(4, (o.count / maxOtaCount) * 100)
+                  : 0;
+            const isSelected = selectedOtaFilter === o.platform;
+
+            return (
+              <div
+                key={o.platform}
+                onClick={() =>
+                  setSelectedOtaFilter((prev) => (prev === o.platform ? 'ALL' : o.platform))
+                }
+                className={`p-3 rounded-xl border transition-all cursor-pointer ${
+                  isSelected
+                    ? `${st.bg} ${st.border} ring-1 ring-blue-400 shadow-xs`
+                    : 'bg-slate-50/70 border-slate-200/80 hover:bg-slate-100/70'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="w-3 h-3 rounded-sm shrink-0"
+                      style={{ backgroundColor: st.hex }}
+                    />
+                    <span className="font-extrabold text-slate-800">{o.platform}</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${st.bg} ${st.text} border ${st.border}`}>
+                      {o.count} booking • {o.nights} malam
+                    </span>
+                  </div>
+                  <div className="text-right flex items-center gap-2">
+                    <span className="font-extrabold text-slate-900 tabular-nums">
+                      {formatIdr(o.revenue)}
+                    </span>
+                    <span className="text-[11px] font-mono font-bold text-slate-500 min-w-[46px] text-right">
+                      ({sharePct.toFixed(1)}%)
+                    </span>
+                  </div>
+                </div>
+                <div className="w-full h-3 bg-slate-200/80 rounded-full overflow-hidden">
+                  <div
+                    className="h-full rounded-full transition-all duration-500"
+                    style={{
+                      width: `${barWidthPct}%`,
+                      backgroundColor: st.hex,
+                    }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Rincian Walk-in */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs space-y-2.5">
-        <div className="text-xs font-bold text-slate-800">Rincian Walk-in</div>
+        <div className="text-xs font-bold text-slate-800">Rincian Walk-in ({walkInRows.length})</div>
         {walkInRows.length === 0 ? (
           <div className="text-xs text-slate-400 py-4 text-center">Belum ada transaksi Walk-in</div>
         ) : (
@@ -435,36 +905,53 @@ export const SubViewSumberPenjualan: React.FC<{ roomSales: RoomSaleRow[] }> = ({
 
       {/* Rincian OTA */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs space-y-2.5">
-        <div className="text-xs font-bold text-slate-800">Rincian OTA</div>
-        {otaRows.length === 0 ? (
-          <div className="text-xs text-slate-400 py-4 text-center">Belum ada transaksi OTA</div>
+        <div className="flex items-center justify-between">
+          <div className="text-xs font-bold text-slate-800">
+            Rincian OTA {selectedOtaFilter !== 'ALL' ? `— Filter: ${selectedOtaFilter}` : ''} ({filteredOtaRows.length})
+          </div>
+          {selectedOtaFilter !== 'ALL' && (
+            <button
+              type="button"
+              onClick={() => setSelectedOtaFilter('ALL')}
+              className="text-[11px] font-bold text-blue-700 hover:underline cursor-pointer"
+            >
+              Tampilkan Semua OTA ({otaRows.length})
+            </button>
+          )}
+        </div>
+        {filteredOtaRows.length === 0 ? (
+          <div className="text-xs text-slate-400 py-4 text-center">Belum ada transaksi OTA pada filter ini</div>
         ) : (
           <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-            {otaRows.map((r) => (
-              <div
-                key={r.reservation_id}
-                className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200/70 text-xs"
-              >
-                <div>
-                  <div className="font-bold text-slate-800">{r.guest_name}</div>
-                  <div className="text-[11px] text-slate-500 font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
-                    <span>
-                      {r.booking_code} • {r.room_number} {r.room_type_name} ({r.room_number}) •{' '}
-                      {r.nights} malam
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-sans font-bold text-[10px]">
-                      {r.ota_source_name || r.booking_channel || 'OTA'}
-                    </span>
+            {filteredOtaRows.map((r) => {
+              const platform = normalizeOtaPlatform(r);
+              const st = getOtaStyle(platform);
+              return (
+                <div
+                  key={r.reservation_id}
+                  className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200/70 text-xs"
+                >
+                  <div>
+                    <div className="font-bold text-slate-800">{r.guest_name}</div>
+                    <div className="text-[11px] text-slate-500 font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
+                      <span>
+                        {r.booking_code} • {r.room_number} {r.room_type_name} ({r.room_number}) •{' '}
+                        {r.nights} malam
+                      </span>
+                      <span className={`px-2 py-0.5 rounded ${st.bg} ${st.text} border ${st.border} font-sans font-bold text-[10px]`}>
+                        {platform}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[11px] text-slate-400">{r.tx_date}</div>
+                    <div className="font-extrabold text-blue-700 mt-0.5 tabular-nums">
+                      {formatIdr(r.total_price)}
+                    </div>
                   </div>
                 </div>
-                <div className="text-right">
-                  <div className="text-[11px] text-slate-400">{r.tx_date}</div>
-                  <div className="font-extrabold text-blue-700 mt-0.5 tabular-nums">
-                    {formatIdr(r.total_price)}
-                  </div>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -476,7 +963,7 @@ export const SubViewSumberPenjualan: React.FC<{ roomSales: RoomSaleRow[] }> = ({
 // 4. Sub-View #5: Laporan Sumber Transaksi (Dashboard / POS / Website - Gambar 6 & 12)
 // ============================================================================
 
-type TxOriginFilter = 'ALL' | 'DASHBOARD' | 'POS' | 'WEBSITE';
+type TxOriginFilter = 'ALL' | 'DASHBOARD' | 'POS' | 'MINIBAR' | 'WEBSITE';
 
 export const SubViewSumberTransaksi: React.FC<{
   roomSales: RoomSaleRow[];
@@ -494,7 +981,7 @@ export const SubViewSumberTransaksi: React.FC<{
         key: `r-${r.reservation_id}`,
         bid: r.booking_code,
         date: r.tx_datetime || r.tx_date,
-        origin: (isWeb ? 'WEBSITE' : 'DASHBOARD') as 'DASHBOARD' | 'POS' | 'WEBSITE',
+        origin: (isWeb ? 'WEBSITE' : 'DASHBOARD') as 'DASHBOARD' | 'POS' | 'MINIBAR' | 'WEBSITE',
         customer: r.guest_name || 'Tamu Hotel',
         payment: r.payment_method || '-',
         status:
@@ -507,22 +994,26 @@ export const SubViewSumberTransaksi: React.FC<{
       };
     });
 
-    const posMapped = posItems.map((p) => ({
-      key: `p-${p.order_item_id}`,
-      bid: p.booking_or_order_no,
-      date: p.tx_datetime || p.tx_date,
-      origin: 'POS' as const,
-      customer: p.customer_name || 'Walk-in',
-      payment: p.payment_method || 'Cash',
-      status: 'Selesai',
-      total: Number(p.line_total) || 0,
-    }));
+    const posMapped = posItems.map((p) => {
+      const isMinibar = String(p.sale_source || '').toUpperCase() === 'MINIBAR';
+      return {
+        key: `p-${p.order_item_id}`,
+        bid: p.booking_or_order_no,
+        date: p.tx_datetime || p.tx_date,
+        origin: (isMinibar ? 'MINIBAR' : 'POS') as 'POS' | 'MINIBAR',
+        customer: p.customer_name || (isMinibar ? 'Tamu Kamar' : 'Walk-in'),
+        payment: p.payment_method || 'Cash',
+        status: 'Selesai',
+        total: Number(p.line_total) || 0,
+      };
+    });
 
     return [...roomMapped, ...posMapped].sort((a, b) => b.date.localeCompare(a.date));
   }, [roomSales, posItems]);
 
   const dashItems = allItems.filter((i) => i.origin === 'DASHBOARD');
   const posOnlyItems = allItems.filter((i) => i.origin === 'POS');
+  const minibarItems = allItems.filter((i) => i.origin === 'MINIBAR');
   const webItems = allItems.filter((i) => i.origin === 'WEBSITE');
 
   const filtered =
@@ -536,7 +1027,7 @@ export const SubViewSumberTransaksi: React.FC<{
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3">
         <div className="text-xs font-bold text-slate-700">
-          Laporan Sumber Transaksi (POS / Website / Dashboard)
+          Laporan Sumber Transaksi (POS / Minibar / Website / Dashboard)
         </div>
         <LaporanDropdown<TxOriginFilter>
           value={originFilter}
@@ -550,12 +1041,13 @@ export const SubViewSumberTransaksi: React.FC<{
             { value: 'ALL', label: 'Semua Sumber' },
             { value: 'DASHBOARD', label: 'Dashboard' },
             { value: 'POS', label: 'Point of Sale' },
+            { value: 'MINIBAR', label: 'Minibar' },
             { value: 'WEBSITE', label: 'Website' },
           ]}
         />
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
           <div className="text-xs text-slate-500 font-semibold">Dashboard</div>
           <div className="text-2xl font-extrabold text-blue-700 mt-1">
@@ -577,6 +1069,18 @@ export const SubViewSumberTransaksi: React.FC<{
             Total nilai:{' '}
             <strong className="text-slate-800">
               {formatIdr(posOnlyItems.reduce((s, i) => s + i.total, 0))}
+            </strong>
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
+          <div className="text-xs text-slate-500 font-semibold">Minibar</div>
+          <div className="text-2xl font-extrabold text-purple-700 mt-1">
+            {minibarItems.length} transaksi
+          </div>
+          <div className="text-xs text-slate-500 mt-1">
+            Total nilai:{' '}
+            <strong className="text-slate-800">
+              {formatIdr(minibarItems.reduce((s, i) => s + i.total, 0))}
             </strong>
           </div>
         </div>
@@ -630,6 +1134,8 @@ export const SubViewSumberTransaksi: React.FC<{
                         className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                           row.origin === 'POS'
                             ? 'bg-amber-100 text-amber-800'
+                            : row.origin === 'MINIBAR'
+                            ? 'bg-purple-100 text-purple-800'
                             : row.origin === 'WEBSITE'
                             ? 'bg-emerald-100 text-emerald-800'
                             : 'bg-blue-100 text-blue-800'
@@ -637,6 +1143,8 @@ export const SubViewSumberTransaksi: React.FC<{
                       >
                         {row.origin === 'POS'
                           ? 'Point of Sale'
+                          : row.origin === 'MINIBAR'
+                          ? 'Minibar'
                           : row.origin === 'WEBSITE'
                           ? 'Website'
                           : 'Dashboard'}
@@ -703,9 +1211,16 @@ export const SubViewPenjualanLabaRugi: React.FC<{
     .filter((r) => !r.is_complimentary)
     .reduce((s, r) => s + (Number(r.total_price) || 0), 0);
   const posRevenue = posItems
-    .filter((p) => !p.is_complimentary)
+    .filter(
+      (p) => !p.is_complimentary && String(p.sale_source || '').toUpperCase() !== 'MINIBAR'
+    )
     .reduce((s, p) => s + (Number(p.line_total) || 0), 0);
-  const totalRevenue = roomRevenue + posRevenue;
+  const minibarRevenue = posItems
+    .filter(
+      (p) => !p.is_complimentary && String(p.sale_source || '').toUpperCase() === 'MINIBAR'
+    )
+    .reduce((s, p) => s + (Number(p.line_total) || 0), 0);
+  const totalRevenue = roomRevenue + posRevenue + minibarRevenue;
 
   const expenseItems = financials?.expense?.items || [];
   const totalExpenses =
@@ -743,8 +1258,12 @@ export const SubViewPenjualanLabaRugi: React.FC<{
           <span className="font-bold text-emerald-700 tabular-nums">{formatIdr(roomRevenue)}</span>
         </div>
         <div className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-slate-50 text-xs">
-          <span className="text-slate-700 font-medium">Penjualan Produk</span>
+          <span className="text-slate-700 font-medium">Penjualan Produk & POS</span>
           <span className="font-bold text-emerald-700 tabular-nums">{formatIdr(posRevenue)}</span>
+        </div>
+        <div className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-slate-50 text-xs">
+          <span className="text-slate-700 font-medium">Penjualan Minibar</span>
+          <span className="font-bold text-emerald-700 tabular-nums">{formatIdr(minibarRevenue)}</span>
         </div>
       </div>
 
@@ -869,7 +1388,23 @@ export const SubViewRekapItem: React.FC<{
   const productRecap = useMemo(() => {
     const map = new Map<string, { name: string; qty: number; subtotal: number }>();
     for (const p of posItems) {
+      const isMinibar = String(p.sale_source || '').toUpperCase() === 'MINIBAR';
+      if (isMinibar) continue;
       const name = p.item_name || 'Item POS';
+      const cur = map.get(name) || { name, qty: 0, subtotal: 0 };
+      cur.qty += Number(p.quantity) || 1;
+      cur.subtotal += p.is_complimentary ? 0 : Number(p.line_total) || 0;
+      map.set(name, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.subtotal - a.subtotal);
+  }, [posItems]);
+
+  const minibarRecap = useMemo(() => {
+    const map = new Map<string, { name: string; qty: number; subtotal: number }>();
+    for (const p of posItems) {
+      const isMinibar = String(p.sale_source || '').toUpperCase() === 'MINIBAR';
+      if (!isMinibar) continue;
+      const name = p.item_name || 'Item Minibar';
       const cur = map.get(name) || { name, qty: 0, subtotal: 0 };
       cur.qty += Number(p.quantity) || 1;
       cur.subtotal += p.is_complimentary ? 0 : Number(p.line_total) || 0;
@@ -880,10 +1415,11 @@ export const SubViewRekapItem: React.FC<{
 
   const totalRoomRev = roomRecap.reduce((s, r) => s + r.revenue, 0);
   const totalProdRev = productRecap.reduce((s, p) => s + p.subtotal, 0);
+  const totalMinibarRev = minibarRecap.reduce((s, p) => s + p.subtotal, 0);
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-blue-50/60 border border-blue-200 rounded-xl p-4">
           <div className="text-xs text-slate-600 font-semibold">Penjualan Kamar</div>
           <div className="text-2xl font-extrabold text-blue-700 mt-1">
@@ -894,12 +1430,21 @@ export const SubViewRekapItem: React.FC<{
           </div>
         </div>
         <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-4">
-          <div className="text-xs text-slate-600 font-semibold">Penjualan Produk</div>
+          <div className="text-xs text-slate-600 font-semibold">Penjualan Produk & POS</div>
           <div className="text-2xl font-extrabold text-emerald-700 mt-1">
             {productRecap.length} item
           </div>
           <div className="text-xs text-slate-500 mt-1">
             Total pendapatan: <strong className="text-slate-800">{formatIdr(totalProdRev)}</strong>
+          </div>
+        </div>
+        <div className="bg-purple-50/60 border border-purple-200 rounded-xl p-4">
+          <div className="text-xs text-slate-600 font-semibold">Penjualan Minibar</div>
+          <div className="text-2xl font-extrabold text-purple-700 mt-1">
+            {minibarRecap.length} item
+          </div>
+          <div className="text-xs text-slate-500 mt-1">
+            Total pendapatan: <strong className="text-slate-800">{formatIdr(totalMinibarRev)}</strong>
           </div>
         </div>
       </div>
@@ -943,7 +1488,7 @@ export const SubViewRekapItem: React.FC<{
 
       {/* Rincian Penjualan Produk */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs space-y-2.5">
-        <div className="text-xs font-bold text-slate-800">Rincian Penjualan Produk</div>
+        <div className="text-xs font-bold text-slate-800">Rincian Penjualan Produk & POS</div>
         <div className="overflow-auto max-h-[calc(100vh-280px)]">
           <table className="min-w-full text-xs divide-y divide-slate-200">
             <thead className="sticky top-0 z-20 bg-slate-50 text-slate-600 font-semibold text-[11px] shadow-2xs">
@@ -966,6 +1511,41 @@ export const SubViewRekapItem: React.FC<{
                     <td className="py-2.5 px-3.5 font-medium text-slate-800">{p.name}</td>
                     <td className="py-2.5 px-3.5 text-center font-semibold">{formatNumber(p.qty)}</td>
                     <td className="py-2.5 px-3.5 text-right font-bold text-emerald-700 tabular-nums">
+                      {formatIdr(p.subtotal)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Rincian Penjualan Minibar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs space-y-2.5">
+        <div className="text-xs font-bold text-slate-800">Rincian Penjualan Minibar</div>
+        <div className="overflow-auto max-h-[calc(100vh-280px)]">
+          <table className="min-w-full text-xs divide-y divide-slate-200">
+            <thead className="sticky top-0 z-20 bg-slate-50 text-slate-600 font-semibold text-[11px] shadow-2xs">
+              <tr>
+                <th className="py-2.5 px-3.5 text-left">Item Minibar</th>
+                <th className="py-2.5 px-3.5 text-center">Qty</th>
+                <th className="py-2.5 px-3.5 text-right">Subtotal</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {minibarRecap.length === 0 ? (
+                <tr>
+                  <td colSpan={3} className="py-6 text-center text-slate-400">
+                    Belum ada penjualan minibar
+                  </td>
+                </tr>
+              ) : (
+                minibarRecap.map((p) => (
+                  <tr key={p.name} className="hover:bg-slate-50/80">
+                    <td className="py-2.5 px-3.5 font-medium text-slate-800">{p.name}</td>
+                    <td className="py-2.5 px-3.5 text-center font-semibold">{formatNumber(p.qty)}</td>
+                    <td className="py-2.5 px-3.5 text-right font-bold text-purple-700 tabular-nums">
                       {formatIdr(p.subtotal)}
                     </td>
                   </tr>
