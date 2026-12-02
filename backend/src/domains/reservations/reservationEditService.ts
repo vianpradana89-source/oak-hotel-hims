@@ -1759,7 +1759,7 @@ async function applyRatePlanToActiveGroupSiblings(
 
     // Skip if approved complimentary exists
     const compRes = await client.query(
-      `SELECT 1 FROM complimentary_requests WHERE reservation_id = $1 AND property_id = $2 AND status = 'APPROVED' LIMIT 1`,
+      `SELECT 1 FROM reservation_complimentary_requests WHERE reservation_id = $1 AND property_id = $2 AND status = 'APPROVED' LIMIT 1`,
       [sibId, propertyId]
     );
     if ((compRes.rowCount ?? 0) > 0) continue;
