@@ -31,16 +31,42 @@ const DEFAULT_WA_MESSAGES = {
     'Halo {nama}, apa kabar? Kami dari {toko} merindukan kunjungan Anda sejak {terakhir}. Dapatkan promo spesial untuk kunjungan berikutnya!',
   database:
     'Halo {nama}, terima kasih telah menjadi pelanggan setia {toko}. Hubungi kami untuk reservasi kamar atau promo terbaru!',
+  review_ota:
+    'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang melalui {nama_ota}! 🙏😊\n\nJika berkenan, bantu kami untuk terus bertumbuh dengan memberikan ulasan positif Kakak di {nama_ota} yuk. Masukan dari Kak {nama} sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!',
+  review_direct:
+    'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang! 🙏😊\n\nSemoga pengalaman menginap Kakak menyenangkan. Jika berkenan, bantu kami dengan memberikan ulasan bintang 5 di Google Maps yuk:\n{google_review_link}\n\nUlasan Kakak sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!',
+  checkin_reminder:
+    'Halo Kak {nama}, kami menantikan kedatangan Kakak di {hotel} pada tanggal {tanggal_checkin}. Bila membutuhkan bantuan petunjuk arah atau waktu check-in, jangan ragu untuk menghubungi kami. Selamat menikmati perjalanan! 😊',
 };
 
+interface GuestCrmCacheEntry {
+  guests: Guest[];
+  crmSummary: GuestCrmSummary | null;
+  duplicateClusters: DuplicateCandidateCluster[];
+  loyaltySettings: PropertyLoyaltySettings | null;
+}
+
+const crmWorkspaceCache = new Map<number, GuestCrmCacheEntry>();
+
 export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId }) => {
+  const cached = propertyId ? crmWorkspaceCache.get(propertyId) : undefined;
   const [activeTab, setActiveTab] = useState<GuestCrmTab>('summary');
-  const [guests, setGuests] = useState<Guest[]>([]);
-  const [crmSummary, setCrmSummary] = useState<GuestCrmSummary | null>(null);
-  const [duplicateClusters, setDuplicateClusters] = useState<DuplicateCandidateCluster[]>([]);
-  const [loyaltySettings, setLoyaltySettings] = useState<PropertyLoyaltySettings | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [guests, setGuests] = useState<Guest[]>(() => cached?.guests || []);
+  const [crmSummary, setCrmSummary] = useState<GuestCrmSummary | null>(() => cached?.crmSummary || null);
+  const [totalGuests, setTotalGuests] = useState<number>(0);
+  const [duplicateClusters, setDuplicateClusters] = useState<DuplicateCandidateCluster[]>(
+    () => cached?.duplicateClusters || []
+  );
+  const [loyaltySettings, setLoyaltySettings] = useState<PropertyLoyaltySettings | null>(
+    () => cached?.loyaltySettings || null
+  );
+  const [guestsLoading, setGuestsLoading] = useState<boolean>(() => !cached?.guests?.length);
+  const [summaryLoading, setSummaryLoading] = useState<boolean>(() => !cached?.crmSummary);
+  const [duplicatesLoading, setDuplicatesLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Authoritative Jakarta hotel date
+  const hotelDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
 
   // Modals state
   const [selectedGuestId, setSelectedGuestId] = useState<number | null>(null);
@@ -48,55 +74,108 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
   const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false);
   const [isDuplicateModalOpen, setIsDuplicateModalOpen] = useState<boolean>(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState<boolean>(false);
-  const [demographicsMonth, setDemographicsMonth] = useState<string>('ALL');
+  const [demographicsMonth, setDemographicsMonth] = useState<string>(() => hotelDate.slice(0, 7));
 
   // Quick WA Message Template Modal (Ref. Gambar 3)
-  const [waModalTarget, setWaModalTarget] = useState<'birthday' | 'followup' | 'database' | null>(null);
+  const [waModalTarget, setWaModalTarget] = useState<
+    'birthday' | 'followup' | 'database' | 'review_ota' | 'review_direct' | 'checkin_reminder' | null
+  >(null);
   const [waMessageDraft, setWaMessageDraft] = useState<string>('');
   const [savingWaTemplate, setSavingWaTemplate] = useState<boolean>(false);
   const [quickDatabaseSearch, setQuickDatabaseSearch] = useState<string>('');
 
-  // Authoritative Jakarta hotel date
-  const hotelDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+  const updateCache = useCallback(
+    (patch: Partial<GuestCrmCacheEntry>) => {
+      if (!propertyId) return;
+      const prev = crmWorkspaceCache.get(propertyId) || {
+        guests: [],
+        crmSummary: null,
+        duplicateClusters: [],
+        loyaltySettings: null,
+      };
+      crmWorkspaceCache.set(propertyId, { ...prev, ...patch });
+    },
+    [propertyId]
+  );
 
   const loadData = useCallback(async () => {
     if (!propertyId) return;
 
-    setLoading(true);
+    const existingCache = crmWorkspaceCache.get(propertyId);
+    if (!existingCache?.guests?.length) {
+      setGuestsLoading(true);
+    }
+    if (!existingCache?.crmSummary) {
+      setSummaryLoading(true);
+    }
+    setDuplicatesLoading(true);
     setError(null);
 
+    // 1. Load Guests list (initial 30 records per page)
+    const guestsPromise = authenticatedFetch(`/api/guests?property_id=${propertyId}&limit=30`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Gagal memuat daftar tamu dari server.');
+        const json = await res.json();
+        const list = json.data || [];
+        setGuests(list);
+        if (json.meta?.total !== undefined) {
+          setTotalGuests(Number(json.meta.total));
+        }
+        updateCache({ guests: list });
+      })
+      .finally(() => {
+        setGuestsLoading(false);
+      });
+
+    // 2. Load CRM Summary (non-blocking for guest table)
+    const summaryPromise = authenticatedFetch(
+      `/api/guests/crm-summary?property_id=${propertyId}&hotel_date=${hotelDate}&demographics_month=${encodeURIComponent(demographicsMonth)}`
+    )
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Gagal memuat ringkasan CRM dari server.');
+        const json = await res.json();
+        const summaryData = json.data || null;
+        setCrmSummary(summaryData);
+        updateCache({ crmSummary: summaryData });
+      })
+      .finally(() => {
+        setSummaryLoading(false);
+      });
+
+    // 3. Load Loyalty Settings & Duplicate Candidates in background
+    authenticatedFetch(`/api/guests/loyalty-settings?property_id=${propertyId}`)
+      .then(async (res) => {
+        if (res.ok) {
+          const json = await res.json();
+          if (json?.data) {
+            setLoyaltySettings(json.data);
+            updateCache({ loyaltySettings: json.data });
+          }
+        }
+      })
+      .catch(() => {});
+
+    authenticatedFetch(`/api/guests/duplicate-candidates?property_id=${propertyId}`)
+      .then(async (res) => {
+        if (res.ok) {
+          const json = await res.json();
+          const clusters = json.data || [];
+          setDuplicateClusters(clusters);
+          updateCache({ duplicateClusters: clusters });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        setDuplicatesLoading(false);
+      });
+
     try {
-      const [guestsRes, summaryRes, dupRes, settingsRes] = await Promise.all([
-        authenticatedFetch(`/api/guests?property_id=${propertyId}&limit=1000`),
-        authenticatedFetch(
-          `/api/guests/crm-summary?property_id=${propertyId}&hotel_date=${hotelDate}&demographics_month=${encodeURIComponent(demographicsMonth)}`
-        ),
-        authenticatedFetch(`/api/guests/duplicate-candidates?property_id=${propertyId}`),
-        authenticatedFetch(`/api/guests/loyalty-settings?property_id=${propertyId}`),
-      ]);
-
-      if (!guestsRes.ok || !summaryRes.ok || !dupRes.ok) {
-        throw new Error('Gagal memuat sebagian data CRM dari server.');
-      }
-
-      const guestsJson = await guestsRes.json();
-      const summaryJson = await summaryRes.json();
-      const dupJson = await dupRes.json();
-      const settingsJson = settingsRes.ok ? await settingsRes.json() : { data: null };
-
-      setGuests(guestsJson.data || []);
-      setCrmSummary(summaryJson.data || null);
-      setDuplicateClusters(dupJson.data || []);
-      if (settingsJson?.data) {
-        setLoyaltySettings(settingsJson.data);
-      }
+      await Promise.all([guestsPromise, summaryPromise]);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Terjadi kesalahan sistem saat memuat CRM';
       setError(msg);
-    } finally {
-      setLoading(false);
     }
-  }, [propertyId, hotelDate, demographicsMonth]);
+  }, [propertyId, hotelDate, demographicsMonth, updateCache]);
 
   useEffect(() => {
     loadData();
@@ -120,14 +199,22 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
     loadData();
   };
 
-  const handleOpenWaTemplateModal = (target: 'birthday' | 'followup' | 'database') => {
+  const handleOpenWaTemplateModal = (
+    target: 'birthday' | 'followup' | 'database' | 'review_ota' | 'review_direct' | 'checkin_reminder'
+  ) => {
     setWaModalTarget(target);
     if (target === 'birthday') {
       setWaMessageDraft(loyaltySettings?.wa_birthday_message || DEFAULT_WA_MESSAGES.birthday);
     } else if (target === 'followup') {
       setWaMessageDraft(loyaltySettings?.wa_followup_message || DEFAULT_WA_MESSAGES.followup);
-    } else {
+    } else if (target === 'database') {
       setWaMessageDraft(loyaltySettings?.wa_database_message || DEFAULT_WA_MESSAGES.database);
+    } else if (target === 'review_ota') {
+      setWaMessageDraft(loyaltySettings?.wa_ota_review_message || DEFAULT_WA_MESSAGES.review_ota);
+    } else if (target === 'review_direct') {
+      setWaMessageDraft(loyaltySettings?.wa_direct_review_message || DEFAULT_WA_MESSAGES.review_direct);
+    } else if (target === 'checkin_reminder') {
+      setWaMessageDraft(loyaltySettings?.wa_checkin_reminder_message || DEFAULT_WA_MESSAGES.checkin_reminder);
     }
   };
 
@@ -139,15 +226,23 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
       if (waModalTarget === 'birthday') payload.wa_birthday_message = waMessageDraft;
       if (waModalTarget === 'followup') payload.wa_followup_message = waMessageDraft;
       if (waModalTarget === 'database') payload.wa_database_message = waMessageDraft;
+      if (waModalTarget === 'review_ota') payload.wa_ota_review_message = waMessageDraft;
+      if (waModalTarget === 'review_direct') payload.wa_direct_review_message = waMessageDraft;
+      if (waModalTarget === 'checkin_reminder') payload.wa_checkin_reminder_message = waMessageDraft;
 
       const res = await authenticatedFetch('/api/guests/loyalty-settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (res.ok) {
-        const json = await res.json();
-        if (json?.data) setLoyaltySettings(json.data);
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        alert(json?.message || 'Gagal menyimpan template WhatsApp. Pastikan Anda memiliki izin akses.');
+        return;
+      }
+      if (json?.data) {
+        setLoyaltySettings(json.data);
+        updateCache({ loyaltySettings: json.data });
       }
       setWaModalTarget(null);
     } finally {
@@ -171,18 +266,18 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
     <div className="space-y-6">
       {/* Top Header & Navigation Tabs */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-stone-200">
-        <div>
-          <div className="flex items-center space-x-2">
-            <h1 className="text-xl font-bold text-stone-900 tracking-tight">
-              Manajemen Pelanggan & CRM
-            </h1>
-            <span className="text-[11px] bg-stone-100 text-stone-600 px-2 py-0.5 rounded font-mono">
-              Property ID: #{propertyId}
-            </span>
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+            <Users className="w-5 h-5" />
           </div>
-          <p className="text-xs text-stone-500 mt-0.5">
-            Database profil tamu terpadu, reaktivasi pelanggan, merger duplikat, dan program loyalitas.
-          </p>
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 leading-tight">
+              CRM
+            </h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Database profil tamu terpadu, reaktivasi pelanggan, merger duplikat, dan program loyalitas.
+            </p>
+          </div>
         </div>
 
         {/* Clean 2-Tab Switcher with Lucide Icons */}
@@ -197,7 +292,7 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
             }`}
           >
             <Users className="w-3.5 h-3.5" />
-            <span>CRM & Database Pelanggan ({guests.length})</span>
+            <span>CRM & Database Pelanggan ({crmSummary?.total_guests ?? (totalGuests || guests.length)})</span>
           </button>
           <button
             type="button"
@@ -232,7 +327,7 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
         <div className="space-y-6">
           <GuestCrmSummaryPanel
             summary={crmSummary}
-            loading={loading}
+            loading={summaryLoading}
             loyaltySettings={loyaltySettings}
             demographicsMonth={demographicsMonth}
             onChangeDemographicsMonth={setDemographicsMonth}
@@ -246,7 +341,7 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
           <GuestDatabaseTable
             propertyId={propertyId}
             guests={guests}
-            loading={loading}
+            loading={guestsLoading}
             hotelDate={hotelDate}
             loyaltySettings={loyaltySettings}
             externalSearchQuery={quickDatabaseSearch}
@@ -298,7 +393,7 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
         isOpen={isDuplicateModalOpen}
         propertyId={propertyId}
         clusters={duplicateClusters}
-        loading={loading}
+        loading={duplicatesLoading}
         onClose={() => setIsDuplicateModalOpen(false)}
         onSelectGuest={handleOpenProfile}
         onMerged={loadData}
@@ -327,6 +422,12 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
                   ? 'Pesan Ucapan Ulang Tahun'
                   : waModalTarget === 'followup'
                   ? 'Pesan Follow Up & Reaktivasi'
+                  : waModalTarget === 'review_ota'
+                  ? 'Pesan Minta Ulasan Tamu OTA'
+                  : waModalTarget === 'review_direct'
+                  ? 'Pesan Minta Ulasan Tamu Direct (Google Maps)'
+                  : waModalTarget === 'checkin_reminder'
+                  ? 'Pesan Pengingat Check-in (Pre-Arrival)'
                   : 'Pesan WhatsApp Database Pelanggan'}
               </h3>
               <p className="text-xs text-stone-500 mt-1">
@@ -334,20 +435,32 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
                   ? 'Pesan WhatsApp untuk pelanggan yang berulang tahun.'
                   : waModalTarget === 'followup'
                   ? 'Pesan WhatsApp untuk menyapa kembali pelanggan yang sudah lama tidak menginap.'
+                  : waModalTarget === 'review_ota'
+                  ? 'Pesan WhatsApp wajib untuk meminta review positif ke channel OTA (Trip.com, Agoda, dll).'
+                  : waModalTarget === 'review_direct'
+                  ? 'Pesan WhatsApp untuk meminta ulasan bintang 5 Google Maps bagi tamu Walk-in / Direct.'
+                  : waModalTarget === 'checkin_reminder'
+                  ? 'Pesan WhatsApp pengingat pra-kedatangan tamu sebelum tanggal check-in.'
                   : 'Pesan WhatsApp cepat saat menghubungi tamu dari tabel Database Pelanggan.'}
               </p>
             </div>
 
             <div>
               <textarea
-                rows={4}
+                rows={5}
                 data-no-uppercase="true"
                 value={waMessageDraft}
                 onChange={(e) => setWaMessageDraft(e.target.value)}
                 className="w-full p-3.5 text-sm text-stone-800 bg-[#FAF8F3] border-2 border-blue-600 rounded-2xl focus:outline-hidden focus:ring-2 focus:ring-blue-600/20"
               />
               <p className="text-xs text-stone-500 mt-2 font-mono">
-                Variabel: &#123;nama&#125;, &#123;umur&#125;, &#123;toko&#125;, &#123;terakhir&#125;, &#123;total&#125;, &#123;ulangtahun&#125;
+                {waModalTarget === 'review_ota'
+                  ? 'Variabel: {nama}, {nama_ota}, {hotel}'
+                  : waModalTarget === 'review_direct'
+                  ? 'Variabel: {nama}, {google_review_link}, {hotel}'
+                  : waModalTarget === 'checkin_reminder'
+                  ? 'Variabel: {nama}, {tanggal_checkin}, {tipe_kamar}, {hotel}'
+                  : 'Variabel: {nama}, {umur}, {toko}, {terakhir}, {total}, {ulangtahun}'}
               </p>
             </div>
 

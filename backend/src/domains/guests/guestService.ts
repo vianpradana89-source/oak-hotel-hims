@@ -11,6 +11,7 @@ import type {
   GuestLoyaltyLedgerEntry,
   GuestMergeInput,
   GuestMergeResult,
+  GuestPosMinibarHistoryItem,
   GuestRole,
   GuestUpdateInput,
   GuestWithStats,
@@ -38,6 +39,15 @@ export const DEFAULT_WA_FOLLOWUP_MESSAGE =
   'Halo {nama}, apa kabar? Kami dari {toko} merindukan kunjungan Anda sejak {terakhir}. Dapatkan promo spesial untuk kunjungan berikutnya!';
 export const DEFAULT_WA_DATABASE_MESSAGE =
   'Halo {nama}, terima kasih telah menjadi pelanggan setia {toko}. Hubungi kami untuk reservasi kamar atau promo terbaru!';
+export const DEFAULT_WA_OTA_REVIEW_MESSAGE =
+  'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang melalui {nama_ota}! 🙏😊\n\nJika berkenan, bantu kami untuk terus bertumbuh dengan memberikan ulasan positif Kakak di {nama_ota} yuk. Masukan dari Kak {nama} sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!';
+export const DEFAULT_WA_DIRECT_REVIEW_MESSAGE =
+  'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang! 🙏😊\n\nJika berkenan, bantu kami untuk terus bertumbuh dengan memberikan ulasan bintang 5 di Google Maps yuk: {google_review_link}\n\nMasukan dari Kak {nama} sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!';
+export const DEFAULT_GOOGLE_REVIEW_LINK = 'https://maps.app.goo.gl/oaklawang';
+export const DEFAULT_WA_CHECKIN_REMINDER_MESSAGE =
+  'Halo Kak {nama}, kami menantikan kedatangan Kakak di OAK Lawang untuk reservasi #{booking_code} (Kamar: {kamar}) pada {tgl_checkin}. Jika butuh bantuan arah lokasi atau info check-in, hubungi kami ya!';
+export const DEFAULT_WA_CHECKIN_WELCOME_MESSAGE =
+  'Halo Kak {nama}, selamat datang di {hotel} dan selamat beristirahat di Kamar {kamar}! 😊\n\nJika Kakak membutuhkan bantuan atau keperluan tambahan selama menginap, silakan langsung balas pesan WhatsApp ini ya.\n\nUntuk pemesanan makanan & minuman, Kakak cukup scan QR Code di meja kamar atau langsung klik tautan menu berikut:\n👉 {link_menu_kamar}\n\nPesanan akan langsung kami siapkan dan diantar ke kamar Kakak. Terima kasih! 🙏';
 
 let crmTablesEnsured = false;
 export async function ensureGuestCrmTables(pool: Pool | PoolClient): Promise<void> {
@@ -77,6 +87,28 @@ export async function ensureGuestCrmTables(pool: Pool | PoolClient): Promise<voi
       followup_threshold_days INTEGER NOT NULL DEFAULT 90,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_ota_review_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang melalui {nama_ota}! 🙏😊\n\nJika berkenan, bantu kami untuk terus bertumbuh dengan memberikan ulasan positif Kakak di {nama_ota} yuk. Masukan dari Kak {nama} sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_direct_review_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang! 🙏😊\n\nJika berkenan, bantu kami untuk terus bertumbuh dengan memberikan ulasan bintang 5 di Google Maps yuk: {google_review_link}\n\nMasukan dari Kak {nama} sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS google_review_link TEXT NOT NULL DEFAULT 'https://maps.app.goo.gl/oaklawang';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_checkin_reminder_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, kami menantikan kedatangan Kakak di OAK Lawang untuk reservasi #{booking_code} (Kamar: {kamar}) pada {tgl_checkin}. Jika butuh bantuan arah lokasi atau info check-in, hubungi kami ya!';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_gateway_provider VARCHAR(50) NOT NULL DEFAULT 'FONNTE';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_gateway_token TEXT NOT NULL DEFAULT '';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_auto_checkout_review_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_auto_checkin_welcome_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_checkin_welcome_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, selamat datang di {hotel} dan selamat beristirahat di Kamar {kamar}! 😊\n\nJika Kakak membutuhkan bantuan atau keperluan tambahan selama menginap, silakan langsung balas pesan WhatsApp ini ya.\n\nUntuk pemesanan makanan & minuman, Kakak cukup scan QR Code di meja kamar atau langsung klik tautan menu berikut:\n👉 {link_menu_kamar}\n\nPesanan akan langsung kami siapkan dan diantar ke kamar Kakak. Terima kasih! 🙏';
+
+    CREATE INDEX IF NOT EXISTS idx_reservation_guests_guest_res
+      ON reservation_guests(guest_id, reservation_id);
+    CREATE INDEX IF NOT EXISTS idx_reservation_guests_res_guest
+      ON reservation_guests(reservation_id, guest_id);
+    CREATE INDEX IF NOT EXISTS idx_guests_created_prop_updated
+      ON guests(created_property_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_transactions_prop_sale_active
+      ON transactions(property_id, transaction_type)
+      WHERE deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_transactions_prop_guest_id
+      ON transactions(property_id, guest_id);
   `);
   crmTablesEnsured = true;
 }
@@ -108,6 +140,15 @@ export async function getPropertyLoyaltySettings(
       wa_birthday_message: DEFAULT_WA_BIRTHDAY_MESSAGE,
       wa_followup_message: DEFAULT_WA_FOLLOWUP_MESSAGE,
       wa_database_message: DEFAULT_WA_DATABASE_MESSAGE,
+      wa_ota_review_message: DEFAULT_WA_OTA_REVIEW_MESSAGE,
+      wa_direct_review_message: DEFAULT_WA_DIRECT_REVIEW_MESSAGE,
+      google_review_link: DEFAULT_GOOGLE_REVIEW_LINK,
+      wa_checkin_reminder_message: DEFAULT_WA_CHECKIN_REMINDER_MESSAGE,
+      wa_gateway_provider: 'FONNTE',
+      wa_gateway_token: '',
+      wa_auto_checkout_review_enabled: false,
+      wa_auto_checkin_welcome_enabled: false,
+      wa_checkin_welcome_message: DEFAULT_WA_CHECKIN_WELCOME_MESSAGE,
       followup_threshold_days: 90,
     };
   }
@@ -134,6 +175,15 @@ export async function getPropertyLoyaltySettings(
     wa_birthday_message: String(row.wa_birthday_message || DEFAULT_WA_BIRTHDAY_MESSAGE),
     wa_followup_message: String(row.wa_followup_message || DEFAULT_WA_FOLLOWUP_MESSAGE),
     wa_database_message: String(row.wa_database_message || DEFAULT_WA_DATABASE_MESSAGE),
+    wa_ota_review_message: String(row.wa_ota_review_message || DEFAULT_WA_OTA_REVIEW_MESSAGE),
+    wa_direct_review_message: String(row.wa_direct_review_message || DEFAULT_WA_DIRECT_REVIEW_MESSAGE),
+    google_review_link: String(row.google_review_link || DEFAULT_GOOGLE_REVIEW_LINK),
+    wa_checkin_reminder_message: String(row.wa_checkin_reminder_message || DEFAULT_WA_CHECKIN_REMINDER_MESSAGE),
+    wa_gateway_provider: row.wa_gateway_provider === 'META_API' ? 'META_API' : 'FONNTE',
+    wa_gateway_token: String(row.wa_gateway_token || ''),
+    wa_auto_checkout_review_enabled: Boolean(row.wa_auto_checkout_review_enabled),
+    wa_auto_checkin_welcome_enabled: Boolean(row.wa_auto_checkin_welcome_enabled),
+    wa_checkin_welcome_message: String(row.wa_checkin_welcome_message || DEFAULT_WA_CHECKIN_WELCOME_MESSAGE),
     followup_threshold_days: Math.max(1, Number(row.followup_threshold_days || 90)),
     updated_at: row.updated_at,
   };
@@ -175,6 +225,15 @@ export async function updatePropertyLoyaltySettings(
     wa_birthday_message: input.wa_birthday_message !== undefined ? String(input.wa_birthday_message) : current.wa_birthday_message,
     wa_followup_message: input.wa_followup_message !== undefined ? String(input.wa_followup_message) : current.wa_followup_message,
     wa_database_message: input.wa_database_message !== undefined ? String(input.wa_database_message) : current.wa_database_message,
+    wa_ota_review_message: input.wa_ota_review_message !== undefined ? String(input.wa_ota_review_message) : (current.wa_ota_review_message || DEFAULT_WA_OTA_REVIEW_MESSAGE),
+    wa_direct_review_message: input.wa_direct_review_message !== undefined ? String(input.wa_direct_review_message) : (current.wa_direct_review_message || DEFAULT_WA_DIRECT_REVIEW_MESSAGE),
+    google_review_link: input.google_review_link !== undefined ? String(input.google_review_link) : (current.google_review_link || DEFAULT_GOOGLE_REVIEW_LINK),
+    wa_checkin_reminder_message: input.wa_checkin_reminder_message !== undefined ? String(input.wa_checkin_reminder_message) : (current.wa_checkin_reminder_message || DEFAULT_WA_CHECKIN_REMINDER_MESSAGE),
+    wa_gateway_provider: input.wa_gateway_provider === 'META_API' ? 'META_API' : 'FONNTE',
+    wa_gateway_token: input.wa_gateway_token !== undefined ? String(input.wa_gateway_token).trim() : (current.wa_gateway_token || ''),
+    wa_auto_checkout_review_enabled: input.wa_auto_checkout_review_enabled !== undefined ? Boolean(input.wa_auto_checkout_review_enabled) : Boolean(current.wa_auto_checkout_review_enabled),
+    wa_auto_checkin_welcome_enabled: input.wa_auto_checkin_welcome_enabled !== undefined ? Boolean(input.wa_auto_checkin_welcome_enabled) : Boolean(current.wa_auto_checkin_welcome_enabled),
+    wa_checkin_welcome_message: input.wa_checkin_welcome_message !== undefined ? String(input.wa_checkin_welcome_message) : (current.wa_checkin_welcome_message || DEFAULT_WA_CHECKIN_WELCOME_MESSAGE),
     followup_threshold_days: input.followup_threshold_days !== undefined ? Math.max(1, Math.round(Number(input.followup_threshold_days))) : current.followup_threshold_days,
   };
 
@@ -184,13 +243,21 @@ export async function updatePropertyLoyaltySettings(
        point_value_idr, min_redeem_points, point_expiry_months,
        silver_point_threshold, gold_point_threshold, platinum_point_threshold,
        tier_calculation_period, tiers_config,
-       wa_birthday_message, wa_followup_message, wa_database_message, followup_threshold_days, updated_at
+       wa_birthday_message, wa_followup_message, wa_database_message,
+       wa_ota_review_message, wa_direct_review_message, google_review_link,
+       wa_checkin_reminder_message, wa_gateway_provider, wa_gateway_token, wa_auto_checkout_review_enabled,
+       wa_auto_checkin_welcome_enabled, wa_checkin_welcome_message,
+       followup_threshold_days, updated_at
      ) VALUES (
        $1, $2, $3, $4, $5,
        $6, $7, $8,
        $9, $10, $11,
        $12, $13::jsonb,
-       $14, $15, $16, $17, CURRENT_TIMESTAMP
+       $14, $15, $16,
+       $17, $18, $19,
+       $20, $21, $22, $23,
+       $24, $25,
+       $26, CURRENT_TIMESTAMP
      )
      ON CONFLICT (property_id) DO UPDATE SET
        points_enabled = EXCLUDED.points_enabled,
@@ -208,6 +275,15 @@ export async function updatePropertyLoyaltySettings(
        wa_birthday_message = EXCLUDED.wa_birthday_message,
        wa_followup_message = EXCLUDED.wa_followup_message,
        wa_database_message = EXCLUDED.wa_database_message,
+       wa_ota_review_message = EXCLUDED.wa_ota_review_message,
+       wa_direct_review_message = EXCLUDED.wa_direct_review_message,
+       google_review_link = EXCLUDED.google_review_link,
+       wa_checkin_reminder_message = EXCLUDED.wa_checkin_reminder_message,
+       wa_gateway_provider = EXCLUDED.wa_gateway_provider,
+       wa_gateway_token = EXCLUDED.wa_gateway_token,
+       wa_auto_checkout_review_enabled = EXCLUDED.wa_auto_checkout_review_enabled,
+       wa_auto_checkin_welcome_enabled = EXCLUDED.wa_auto_checkin_welcome_enabled,
+       wa_checkin_welcome_message = EXCLUDED.wa_checkin_welcome_message,
        followup_threshold_days = EXCLUDED.followup_threshold_days,
        updated_at = CURRENT_TIMESTAMP`,
     [
@@ -227,6 +303,15 @@ export async function updatePropertyLoyaltySettings(
       next.wa_birthday_message,
       next.wa_followup_message,
       next.wa_database_message,
+      next.wa_ota_review_message,
+      next.wa_direct_review_message,
+      next.google_review_link,
+      next.wa_checkin_reminder_message,
+      next.wa_gateway_provider,
+      next.wa_gateway_token,
+      next.wa_auto_checkout_review_enabled,
+      next.wa_auto_checkin_welcome_enabled,
+      next.wa_checkin_welcome_message,
       next.followup_threshold_days,
     ]
   );
@@ -494,10 +579,12 @@ export async function searchGuests(
   pool: Pool,
   propertyId: number,
   search?: string,
-  limit = 50,
+  limit = 30,
   offset = 0,
   vipStatus?: string,
-  includeArchived = false
+  includeArchived = false,
+  segment?: string,
+  sortBy?: string
 ): Promise<{ guests: GuestWithStats[]; total: number }> {
   await assertPropertyExists(pool, propertyId);
   await ensureGuestCrmTables(pool);
@@ -564,17 +651,58 @@ export async function searchGuests(
     conditions.push(`g.vip_status = $${params.length}`);
   }
 
+  const upperSegment = segment?.trim().toUpperCase();
+  if (upperSegment === 'VIP' || upperSegment === 'VVIP') {
+    params.push(upperSegment);
+    conditions.push(`g.vip_status = $${params.length}`);
+  } else if (upperSegment === 'REPEAT') {
+    conditions.push(`
+      EXISTS (
+        SELECT 1 FROM reservation_guests rg_rep
+        JOIN reservations r_rep ON rg_rep.reservation_id = r_rep.id
+        WHERE rg_rep.guest_id = g.id
+        GROUP BY rg_rep.guest_id
+        HAVING COUNT(DISTINCT r_rep.id) >= 2
+      )
+    `);
+  } else if (upperSegment === 'BARU') {
+    conditions.push(`
+      (
+        EXISTS (
+          SELECT 1 FROM reservation_guests rg_b
+          JOIN reservations r_b ON rg_b.reservation_id = r_b.id
+          WHERE rg_b.guest_id = g.id
+          GROUP BY rg_b.guest_id
+          HAVING MIN(r_b.check_in) >= CURRENT_DATE - INTERVAL '30 days'
+        )
+        OR (g.created_at >= CURRENT_DATE - INTERVAL '30 days')
+      )
+    `);
+  } else if (upperSegment === 'TIDAK_AKTIF') {
+    conditions.push(`
+      EXISTS (
+        SELECT 1 FROM reservation_guests rg_i
+        JOIN reservations r_i ON rg_i.reservation_id = r_i.id
+        WHERE rg_i.guest_id = g.id
+        GROUP BY rg_i.guest_id
+        HAVING MAX(r_i.check_out) <= CURRENT_DATE - INTERVAL '90 days'
+      )
+    `);
+  }
+
   const whereClause = conditions.join(' AND ');
 
-  const countRes = await pool.query(
-    `SELECT COUNT(DISTINCT g.id)::int as total
-     FROM guests g
-     WHERE ${whereClause}`,
-    params
-  );
+  const countParams = [...params];
+  const [countRes, loyaltySettings] = await Promise.all([
+    pool.query(
+      `SELECT COUNT(DISTINCT g.id)::int as total
+       FROM guests g
+       WHERE ${whereClause}`,
+      countParams
+    ),
+    getPropertyLoyaltySettings(pool, propertyId),
+  ]);
   const total = countRes.rows[0]?.total || 0;
-
-  const loyaltySettings = await getPropertyLoyaltySettings(pool, propertyId);
 
   params.push(safeLimit);
   const limitParam = `$${params.length}`;
@@ -582,7 +710,14 @@ export async function searchGuests(
   const offsetParam = `$${params.length}`;
 
   const res = await pool.query(
-    `SELECT
+    `WITH target_guests AS (
+       SELECT g.*
+       FROM guests g
+       WHERE ${whereClause}
+       ORDER BY g.updated_at DESC, g.id DESC
+       LIMIT ${limitParam} OFFSET ${offsetParam}
+     )
+     SELECT
        g.*,
        COALESCE(NULLIF(BTRIM(g.city), ''), reg.name, NULLIF(BTRIM(g.birth_place), '')) AS resolved_city,
        COALESCE(g.guest_code, 'GST-' || LPAD(g.id::text, 5, '0')) AS guest_code,
@@ -591,10 +726,12 @@ export async function searchGuests(
        COALESCE(stats.room_nights, 0)::int AS room_nights,
        stats.first_stay,
        stats.last_stay,
+       COALESCE(stats.paid_room_spend, 0)::numeric(14,2) AS room_spend,
+       COALESCE(pos_stats.paid_pos_spend, 0)::numeric(14,2) AS pos_spend,
        (COALESCE(stats.paid_room_spend, 0) + COALESCE(pos_stats.paid_pos_spend, 0))::numeric(14,2) AS total_spend,
        COALESCE(loy.bonus_points, 0)::int AS bonus_points,
        COALESCE(loy.redeemed_points, 0)::int AS redeemed_points
-     FROM guests g
+     FROM target_guests g
      LEFT JOIN regencies reg ON reg.id = g.ktp_regency_id
      LEFT JOIN LATERAL (
        SELECT
@@ -649,7 +786,27 @@ export async function searchGuests(
                        AND UPPER(COALESCE(t_l.transaction_status, 'POSTED')) NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
                    )
                  )
-               THEN COALESCE(r.total_price, 0)
+               THEN GREATEST(
+                 0,
+                 COALESCE(r.total_price, 0) - COALESCE((
+                   SELECT SUM(fe_pm.amount)
+                   FROM folio_entries fe_pm
+                   WHERE fe_pm.reservation_id = r.id
+                     AND fe_pm.property_id = b.property_id
+                     AND fe_pm.direction = 'DEBIT'
+                     AND COALESCE(fe_pm.is_voided, FALSE) = FALSE
+                     AND (
+                       UPPER(COALESCE(fe_pm.source_type, '')) IN ('POS_ORDER', 'POS', 'MINIBAR')
+                       OR UPPER(COALESCE(fe_pm.entry_type, '')) IN ('POS_CHARGE', 'MINIBAR')
+                       OR UPPER(COALESCE(fe_pm.revenue_category, '')) IN ('POS_SALES', 'FNB_SALES', 'MINIBAR_SALES')
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM folio_entries fe_rev
+                       WHERE fe_rev.reversal_of_entry_id = fe_pm.id
+                         AND fe_rev.direction = 'CREDIT'
+                     )
+                 ), 0)
+               )
                ELSE 0
              END
            ),
@@ -685,14 +842,42 @@ export async function searchGuests(
          COALESCE(SUM(t.net_amount), 0)::numeric(14,2) AS paid_pos_spend
        FROM transactions t
        WHERE t.property_id = $1
-         AND t.guest_id = g.id
-         AND t.reservation_id IS NULL
          AND t.transaction_type = 'SALE'
          AND t.deleted_at IS NULL
          AND UPPER(COALESCE(t.transaction_status, 'POSTED')) NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
-         AND UPPER(COALESCE(t.payment_status, '')) = 'PAID'
+         AND (
+           t.guest_id = g.id
+           OR (
+             t.reservation_id IS NOT NULL
+             AND t.reservation_id IN (
+               SELECT rg_t.reservation_id
+               FROM reservation_guests rg_t
+               JOIN reservations r_t ON r_t.id = rg_t.reservation_id
+               JOIN bookings b_t ON b_t.id = r_t.booking_id
+               WHERE rg_t.guest_id = g.id
+                 AND b_t.property_id = $1
+                 AND UPPER(COALESCE(r_t.status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+                 AND UPPER(COALESCE(r_t.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+                 AND COALESCE(b_t.booking_status, '') != 'CANCELLED'
+             )
+           )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM transactions t_rev
+           WHERE t_rev.property_id = t.property_id
+             AND t_rev.reversal_of_transaction_id = t.id
+             AND t_rev.deleted_at IS NULL
+         )
+         AND (
+           UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER', 'MINIBAR')
+           OR UPPER(COALESCE(t.category_code, '')) IN ('POS_SALES', 'FNB_SALES', 'MINIBAR_SALES')
+           OR UPPER(COALESCE(t.category_code, '')) LIKE '%POS%'
+           OR UPPER(COALESCE(t.category_code, '')) LIKE '%FNB%'
+         )
          AND COALESCE(t.net_amount, 0) > 0
          AND UPPER(COALESCE(t.payment_method, '')) NOT LIKE '%COMP%'
+         AND UPPER(COALESCE(t.payment_status, '')) NOT LIKE '%COMP%'
+         AND UPPER(COALESCE(t.payment_status, '')) = 'PAID'
      ) pos_stats ON true
      LEFT JOIN LATERAL (
        SELECT
@@ -701,14 +886,14 @@ export async function searchGuests(
        FROM guest_loyalty_ledger gll
        WHERE gll.property_id = $1 AND gll.guest_id = g.id
      ) loy ON true
-     WHERE ${whereClause}
-     ORDER BY g.updated_at DESC, g.id DESC
-     LIMIT ${limitParam} OFFSET ${offsetParam}`,
+     ORDER BY g.updated_at DESC, g.id DESC`,
     params
   );
 
   return {
     guests: res.rows.map((r) => {
+      const roomSpend = Number(r.room_spend || 0);
+      const posSpend = Number(r.pos_spend || 0);
       const totalSpend = Number(r.total_spend || 0);
       const paidVisits = Number(r.paid_visit_count || 0);
       const bonusPoints = Number(r.bonus_points || 0);
@@ -727,6 +912,8 @@ export async function searchGuests(
         ...r,
         city: resolvedCity || r.city || null,
         citizenship: resolvedCitizenship,
+        room_spend: roomSpend,
+        pos_spend: posSpend,
         total_spend: totalSpend,
         earned_points: metrics.earned_points,
         bonus_points: bonusPoints,
@@ -980,7 +1167,7 @@ export async function getCrmSummary(
   const validDemographicsMonth =
     demographicsMonthInput && /^\d{4}-\d{2}$/.test(demographicsMonthInput.trim())
       ? demographicsMonthInput.trim()
-      : null;
+      : (demographicsMonthInput === 'ALL' ? null : hotelDate.slice(0, 7));
 
   const baseFilter = `
     (
@@ -995,58 +1182,333 @@ export async function getCrmSummary(
     )
   `;
 
-  const totalGuestsRes = await pool.query(
-    `SELECT COUNT(DISTINCT g.id)::int as total
-     FROM guests g
-     WHERE ${baseFilter} AND (g.is_archived IS NULL OR g.is_archived = FALSE)`,
-    [propertyId]
-  );
-  const totalGuests = totalGuestsRes.rows[0]?.total || 0;
-
-  const stayStatsRes = await pool.query(
-    `WITH qualifying_stays AS (
+  const [
+    totalGuestsRes,
+    stayStatsRes,
+    newGuestsRes,
+    bdayRes,
+    followUpRes,
+    availableMonthsRes,
+    demographicsRowsRes,
+    recentCheckoutsRes,
+  ] = await Promise.all([
+    pool.query(
+      `SELECT COUNT(DISTINCT g.id)::int as total
+       FROM guests g
+       WHERE ${baseFilter} AND (g.is_archived IS NULL OR g.is_archived = FALSE)`,
+      [propertyId]
+    ),
+    pool.query(
+      `WITH qualifying_stays AS (
+         SELECT
+           rg.guest_id,
+           COUNT(DISTINCT r.id) AS stay_count,
+           MAX(r.check_out::date) AS last_checkout,
+           COALESCE(
+             SUM(
+               CASE
+                 WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
+                   AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
+                   AND COALESCE(r.discount_percent, 0) < 100
+                   AND COALESCE(r.total_price, 0) > 0
+                   AND UPPER(COALESCE(r.payment_status, '')) NOT LIKE '%COMP%'
+                   AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%COMPLIMENT%'
+                   AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%HOUSE USE%'
+                 THEN COALESCE(r.total_price, 0)
+                 ELSE 0
+               END
+             ),
+             0
+           )::numeric(14,2) AS paid_spend
+         FROM reservation_guests rg
+         JOIN reservations r ON rg.reservation_id = r.id
+         JOIN bookings b ON r.booking_id = b.id
+         WHERE b.property_id = $1
+           AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
+           AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+           AND COALESCE(b.booking_status, '') != 'CANCELLED'
+         GROUP BY rg.guest_id
+       )
        SELECT
-         rg.guest_id,
-         COUNT(DISTINCT r.id) AS stay_count,
-         MAX(r.check_out::date) AS last_checkout,
-         COALESCE(
-           SUM(
-             CASE
-               WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
-                 AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
-                 AND COALESCE(r.discount_percent, 0) < 100
-                 AND COALESCE(r.total_price, 0) > 0
-                 AND UPPER(COALESCE(r.payment_status, '')) NOT LIKE '%COMP%'
-                 AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%COMPLIMENT%'
-                 AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%HOUSE USE%'
-               THEN COALESCE(r.total_price, 0)
-               ELSE 0
-             END
-           ),
-           0
-         )::numeric(14,2) AS paid_spend
-       FROM reservation_guests rg
-       JOIN reservations r ON rg.reservation_id = r.id
+         COUNT(DISTINCT qs.guest_id)::int AS qualifying_guests,
+         COUNT(DISTINCT CASE WHEN qs.stay_count > 1 THEN qs.guest_id END)::int AS repeat_guests,
+         COUNT(DISTINCT CASE WHEN ($2::date - qs.last_checkout) >= 30 THEN qs.guest_id END)::int AS dormant_30d,
+         COUNT(DISTINCT CASE WHEN ($2::date - qs.last_checkout) >= 60 THEN qs.guest_id END)::int AS dormant_60d,
+         COUNT(DISTINCT CASE WHEN ($2::date - qs.last_checkout) >= 90 THEN qs.guest_id END)::int AS dormant_90d,
+         COALESCE(SUM(qs.paid_spend), 0)::numeric(14,2) AS total_customer_revenue
+       FROM qualifying_stays qs
+       JOIN guests g ON qs.guest_id = g.id
+       WHERE (g.is_archived IS NULL OR g.is_archived = FALSE)`,
+      [propertyId, hotelDate]
+    ),
+    pool.query(
+      `SELECT COUNT(DISTINCT g.id)::int as new_guests
+       FROM guests g
+       WHERE ${baseFilter}
+         AND g.created_at >= ($2::date - INTERVAL '30 days')
+         AND (g.is_archived IS NULL OR g.is_archived = FALSE)`,
+      [propertyId, hotelDate]
+    ),
+    pool.query(
+      `SELECT
+         g.id,
+         g.full_name,
+         g.phone,
+         g.email,
+         TO_CHAR(g.birth_date, 'YYYY-MM-DD') AS birth_date,
+         EXTRACT(DAY FROM g.birth_date)::int AS birth_day,
+         EXTRACT(MONTH FROM g.birth_date)::int AS birth_month,
+         g.vip_status
+       FROM guests g
+       WHERE ${baseFilter}
+         AND g.birth_date IS NOT NULL
+         AND EXTRACT(MONTH FROM g.birth_date) = $2
+         AND (g.is_archived IS NULL OR g.is_archived = FALSE)
+       ORDER BY EXTRACT(DAY FROM g.birth_date) ASC, g.full_name ASC`,
+      [propertyId, currentMonth]
+    ),
+    pool.query(
+      `WITH guest_last_stay AS (
+         SELECT
+           rg.guest_id,
+           MAX(r.check_out::date) AS last_stay,
+           COUNT(DISTINCT r.id)::int AS visit_count,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN COALESCE(r.total_price, 0) ELSE 0 END), 0)::numeric(14,2) AS total_spend
+         FROM reservation_guests rg
+         JOIN reservations r ON rg.reservation_id = r.id
+         JOIN bookings b ON r.booking_id = b.id
+         WHERE b.property_id = $1
+           AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
+           AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+           AND COALESCE(b.booking_status, '') != 'CANCELLED'
+         GROUP BY rg.guest_id
+       )
+       SELECT
+         g.id,
+         g.full_name,
+         g.phone,
+         g.email,
+         g.vip_status,
+         TO_CHAR(gls.last_stay, 'YYYY-MM-DD') AS last_stay,
+         ($2::date - gls.last_stay)::int AS days_since_last_stay,
+         gls.visit_count,
+         gls.total_spend
+       FROM guest_last_stay gls
+       JOIN guests g ON gls.guest_id = g.id
+       WHERE ($2::date - gls.last_stay) >= 1
+         AND (g.is_archived IS NULL OR g.is_archived = FALSE)
+       ORDER BY gls.last_stay ASC, gls.total_spend DESC
+       LIMIT 300`,
+      [propertyId, hotelDate]
+    ),
+    pool.query(
+      `SELECT DISTINCT ym FROM (
+         SELECT TO_CHAR(r.check_in, 'YYYY-MM') AS ym
+         FROM reservations r
+         JOIN bookings b ON r.booking_id = b.id
+         WHERE b.property_id = $1
+           AND r.check_in IS NOT NULL
+           AND r.status IN ('CHECKED_IN', 'CHECKED_OUT', 'BOOKED')
+         UNION
+         SELECT TO_CHAR(g.created_at, 'YYYY-MM') AS ym
+         FROM guests g
+         WHERE ${baseFilter}
+           AND g.created_at IS NOT NULL
+       ) m
+       WHERE ym IS NOT NULL AND ym ~ '^[0-9]{4}-[0-9]{2}$'
+       ORDER BY ym DESC
+       LIMIT 24`,
+      [propertyId]
+    ),
+    validDemographicsMonth
+      ? pool.query(
+          `WITH stay_sp AS (
+             SELECT
+               rg.guest_id,
+               COUNT(DISTINCT r.id)::int AS month_stays,
+               COALESCE(
+                 SUM(
+                   CASE
+                     WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
+                       AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
+                       AND COALESCE(r.discount_percent, 0) < 100
+                       AND COALESCE(r.total_price, 0) > 0
+                       AND UPPER(COALESCE(r.payment_status, '')) NOT LIKE '%COMP%'
+                       AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%COMPLIMENT%'
+                       AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%HOUSE USE%'
+                     THEN COALESCE(r.total_price, 0)
+                     ELSE 0
+                   END
+                 ),
+                 0
+               ) AS paid_spend
+             FROM reservation_guests rg
+             JOIN reservations r ON rg.reservation_id = r.id
+             JOIN bookings b ON r.booking_id = b.id
+             WHERE b.property_id = $1
+               AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
+               AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+               AND COALESCE(b.booking_status, '') != 'CANCELLED'
+               AND (TO_CHAR(r.check_in, 'YYYY-MM') = $2 OR TO_CHAR(r.check_out, 'YYYY-MM') = $2)
+             GROUP BY rg.guest_id
+           )
+           SELECT
+             g.id,
+             g.city,
+             reg.name AS ktp_regency_name,
+             g.birth_place,
+             g.address,
+             g.citizenship,
+             g.nationality,
+             g.country,
+             g.phone,
+             COALESCE(stay_sp.paid_spend, 0)::numeric(14,2) AS paid_spend
+           FROM guests g
+           LEFT JOIN regencies reg ON reg.id = g.ktp_regency_id
+           LEFT JOIN stay_sp ON stay_sp.guest_id = g.id
+           WHERE ${baseFilter}
+             AND (g.is_archived IS NULL OR g.is_archived = FALSE)
+             AND (
+               COALESCE(stay_sp.month_stays, 0) > 0
+               OR EXISTS (
+                 SELECT 1 FROM transactions t_m
+                 WHERE t_m.property_id = $1
+                   AND t_m.guest_id = g.id
+                   AND t_m.deleted_at IS NULL
+                   AND TO_CHAR(t_m.transaction_date, 'YYYY-MM') = $2
+               )
+             )`,
+          [propertyId, validDemographicsMonth]
+        )
+      : pool.query(
+          `WITH stay_sp AS (
+             SELECT
+               rg.guest_id,
+               COALESCE(
+                 SUM(
+                   CASE
+                     WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
+                       AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
+                       AND COALESCE(r.discount_percent, 0) < 100
+                       AND COALESCE(r.total_price, 0) > 0
+                       AND UPPER(COALESCE(r.payment_status, '')) NOT LIKE '%COMP%'
+                       AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%COMPLIMENT%'
+                       AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%HOUSE USE%'
+                     THEN COALESCE(r.total_price, 0)
+                     ELSE 0
+                   END
+                 ),
+                 0
+               ) AS paid_spend
+             FROM reservation_guests rg
+             JOIN reservations r ON rg.reservation_id = r.id
+             JOIN bookings b ON r.booking_id = b.id
+             WHERE b.property_id = $1
+               AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
+               AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+               AND COALESCE(b.booking_status, '') != 'CANCELLED'
+             GROUP BY rg.guest_id
+           )
+           SELECT
+             g.id,
+             g.city,
+             reg.name AS ktp_regency_name,
+             g.birth_place,
+             g.address,
+             g.citizenship,
+             g.nationality,
+             g.country,
+             g.phone,
+             COALESCE(stay_sp.paid_spend, 0)::numeric(14,2) AS paid_spend
+           FROM guests g
+           LEFT JOIN regencies reg ON reg.id = g.ktp_regency_id
+           LEFT JOIN stay_sp ON stay_sp.guest_id = g.id
+           WHERE ${baseFilter}
+             AND (g.is_archived IS NULL OR g.is_archived = FALSE)`,
+          [propertyId]
+        ),
+    pool.query(
+      `SELECT
+         r.id AS reservation_id,
+         b.id AS booking_id,
+         COALESCE(b.bid, '') AS booking_code,
+         g.id AS guest_id,
+         COALESCE(g.full_name, 'Tamu') AS guest_name,
+         g.phone AS guest_phone,
+         rm.room_number,
+         COALESCE(rt.name, rm.name, '') AS room_type_name,
+         TO_CHAR(r.check_in, 'YYYY-MM-DD') AS check_in,
+         TO_CHAR(r.check_out, 'YYYY-MM-DD') AS check_out,
+         CASE
+           WHEN r.checked_out_at IS NOT NULL
+           THEN TO_CHAR(r.checked_out_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI:SS')
+           ELSE TO_CHAR(r.check_out, 'YYYY-MM-DD') || ' 12:00:00'
+         END AS checked_out_at,
+         CASE
+           WHEN os.id IS NOT NULL 
+             OR UPPER(COALESCE(b.booking_channel, '')) = 'OTA' 
+             OR UPPER(COALESCE(r.booking_type, '')) = 'OTA' 
+             OR UPPER(COALESCE(b.booking_source, '')) IN ('TRIP.COM', 'AGODA', 'BOOKING.COM', 'TIKET.COM', 'TRAVELOKA', 'EXPEDIA', 'AIRBNB')
+           THEN 'OTA'
+           ELSE 'DIRECT'
+         END AS channel_type,
+         COALESCE(os.name, CASE
+           WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%TRIP%' THEN 'Trip.com'
+           WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%AGODA%' THEN 'Agoda'
+           WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%BOOKING%' THEN 'Booking.com'
+           WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%TIKET%' THEN 'Tiket.com'
+           WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%TRAVELOKA%' THEN 'Traveloka'
+           WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%AIRBNB%' THEN 'Airbnb'
+           ELSE COALESCE(b.booking_source, 'OTA')
+         END) AS ota_source_name,
+         CASE
+           WHEN os.id IS NOT NULL 
+             OR UPPER(COALESCE(b.booking_channel, '')) = 'OTA' 
+             OR UPPER(COALESCE(r.booking_type, '')) = 'OTA' 
+             OR UPPER(COALESCE(b.booking_source, '')) IN ('TRIP.COM', 'AGODA', 'BOOKING.COM', 'TIKET.COM', 'TRAVELOKA', 'EXPEDIA', 'AIRBNB')
+           THEN COALESCE(os.name, CASE
+             WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%TRIP%' THEN 'Trip.com'
+             WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%AGODA%' THEN 'Agoda'
+             WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%BOOKING%' THEN 'Booking.com'
+             WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%TIKET%' THEN 'Tiket.com'
+             WHEN UPPER(COALESCE(b.booking_source, '')) LIKE '%TRAVELOKA%' THEN 'Traveloka'
+             ELSE 'OTA'
+           END)
+           ELSE 'Google Maps'
+         END AS review_platform,
+         EXISTS (
+           SELECT 1 FROM guest_communication_logs gcl
+           WHERE gcl.reservation_id = r.id AND gcl.scope = 'POST_STAY'
+         ) AS is_contacted,
+         (
+           SELECT TO_CHAR(gcl.initiated_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI:SS')
+           FROM guest_communication_logs gcl
+           WHERE gcl.reservation_id = r.id AND gcl.scope = 'POST_STAY'
+           ORDER BY gcl.id DESC LIMIT 1
+         ) AS contacted_at
+       FROM reservations r
        JOIN bookings b ON r.booking_id = b.id
+       JOIN rooms rm ON r.room_id = rm.id
+       LEFT JOIN room_types rt ON rm.room_type_id = rt.id
+       LEFT JOIN ota_sources os ON os.id = COALESCE(r.ota_source_id, b.ota_source_id)
+       JOIN LATERAL (
+         SELECT g_sub.id, g_sub.full_name, g_sub.phone
+         FROM reservation_guests rg
+         JOIN guests g_sub ON rg.guest_id = g_sub.id
+         WHERE rg.reservation_id = r.id
+         ORDER BY CASE WHEN rg.role = 'PRIMARY_GUEST' THEN 1 WHEN rg.role = 'BOOKER' THEN 2 ELSE 3 END, rg.id ASC
+         LIMIT 1
+       ) g ON true
        WHERE b.property_id = $1
-         AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
-         AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
-         AND COALESCE(b.booking_status, '') != 'CANCELLED'
-       GROUP BY rg.guest_id
-     )
-     SELECT
-       COUNT(DISTINCT qs.guest_id)::int AS qualifying_guests,
-       COUNT(DISTINCT CASE WHEN qs.stay_count > 1 THEN qs.guest_id END)::int AS repeat_guests,
-       COUNT(DISTINCT CASE WHEN ($2::date - qs.last_checkout) >= 30 THEN qs.guest_id END)::int AS dormant_30d,
-       COUNT(DISTINCT CASE WHEN ($2::date - qs.last_checkout) >= 60 THEN qs.guest_id END)::int AS dormant_60d,
-       COUNT(DISTINCT CASE WHEN ($2::date - qs.last_checkout) >= 90 THEN qs.guest_id END)::int AS dormant_90d,
-       COALESCE(SUM(qs.paid_spend), 0)::numeric(14,2) AS total_customer_revenue
-     FROM qualifying_stays qs
-     JOIN guests g ON qs.guest_id = g.id
-     WHERE (g.is_archived IS NULL OR g.is_archived = FALSE)`,
-    [propertyId, hotelDate]
-  );
+         AND r.status = 'CHECKED_OUT'
+         AND r.check_out >= ($2::date - INTERVAL '14 days')
+       ORDER BY COALESCE(r.checked_out_at, r.check_out) DESC
+       LIMIT 100`,
+      [propertyId, hotelDate]
+    ),
+  ]);
 
+  const totalGuests = totalGuestsRes.rows[0]?.total || 0;
   const qualifyingCount = stayStatsRes.rows[0]?.qualifying_guests || 0;
   const repeatGuests = stayStatsRes.rows[0]?.repeat_guests || 0;
   const dormantGuests30d = stayStatsRes.rows[0]?.dormant_30d || 0;
@@ -1055,200 +1517,14 @@ export async function getCrmSummary(
   const totalCustomerRevenue = Number(stayStatsRes.rows[0]?.total_customer_revenue || 0);
   const avgCustomerLtv = qualifyingCount > 0 ? Math.round(totalCustomerRevenue / qualifyingCount) : 0;
   const repeatRate = qualifyingCount > 0 ? Number(((repeatGuests / qualifyingCount) * 100).toFixed(1)) : 0;
-
-  const newGuestsRes = await pool.query(
-    `SELECT COUNT(DISTINCT g.id)::int as new_guests
-     FROM guests g
-     WHERE ${baseFilter}
-       AND g.created_at >= ($2::date - INTERVAL '30 days')
-       AND (g.is_archived IS NULL OR g.is_archived = FALSE)`,
-    [propertyId, hotelDate]
-  );
   const newGuestsLast30d = newGuestsRes.rows[0]?.new_guests || 0;
 
-  const bdayRes = await pool.query(
-    `SELECT
-       g.id,
-       g.full_name,
-       g.phone,
-       g.email,
-       TO_CHAR(g.birth_date, 'YYYY-MM-DD') AS birth_date,
-       EXTRACT(DAY FROM g.birth_date)::int AS birth_day,
-       EXTRACT(MONTH FROM g.birth_date)::int AS birth_month,
-       g.vip_status
-     FROM guests g
-     WHERE ${baseFilter}
-       AND g.birth_date IS NOT NULL
-       AND EXTRACT(MONTH FROM g.birth_date) = $2
-       AND (g.is_archived IS NULL OR g.is_archived = FALSE)
-     ORDER BY EXTRACT(DAY FROM g.birth_date) ASC, g.full_name ASC`,
-    [propertyId, currentMonth]
-  );
-
-  const followUpRes = await pool.query(
-    `WITH guest_last_stay AS (
-       SELECT
-         rg.guest_id,
-         MAX(r.check_out::date) AS last_stay,
-         COUNT(DISTINCT r.id)::int AS visit_count,
-         COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN COALESCE(r.total_price, 0) ELSE 0 END), 0)::numeric(14,2) AS total_spend
-       FROM reservation_guests rg
-       JOIN reservations r ON rg.reservation_id = r.id
-       JOIN bookings b ON r.booking_id = b.id
-       WHERE b.property_id = $1
-         AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
-         AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
-         AND COALESCE(b.booking_status, '') != 'CANCELLED'
-       GROUP BY rg.guest_id
-     )
-     SELECT
-       g.id,
-       g.full_name,
-       g.phone,
-       g.email,
-       g.vip_status,
-       TO_CHAR(gls.last_stay, 'YYYY-MM-DD') AS last_stay,
-       ($2::date - gls.last_stay)::int AS days_since_last_stay,
-       gls.visit_count,
-       gls.total_spend
-     FROM guest_last_stay gls
-     JOIN guests g ON gls.guest_id = g.id
-     WHERE ($2::date - gls.last_stay) >= 1
-       AND (g.is_archived IS NULL OR g.is_archived = FALSE)
-     ORDER BY gls.last_stay ASC, gls.total_spend DESC
-     LIMIT 300`,
-    [propertyId, hotelDate]
-  );
-
-  const availableMonthsRes = await pool.query(
-    `SELECT DISTINCT ym FROM (
-       SELECT TO_CHAR(r.check_in, 'YYYY-MM') AS ym
-       FROM reservations r
-       JOIN bookings b ON r.booking_id = b.id
-       WHERE b.property_id = $1
-         AND r.check_in IS NOT NULL
-         AND r.status IN ('CHECKED_IN', 'CHECKED_OUT', 'BOOKED')
-       UNION
-       SELECT TO_CHAR(g.created_at, 'YYYY-MM') AS ym
-       FROM guests g
-       WHERE ${baseFilter}
-         AND g.created_at IS NOT NULL
-     ) m
-     WHERE ym IS NOT NULL AND ym ~ '^[0-9]{4}-[0-9]{2}$'
-     ORDER BY ym DESC
-     LIMIT 24`,
-    [propertyId]
-  );
   const currentYm = hotelDate.slice(0, 7);
   const monthSet = new Set<string>([currentYm]);
   for (const mRow of availableMonthsRes.rows) {
     if (mRow.ym) monthSet.add(String(mRow.ym));
   }
   const availableMonths = Array.from(monthSet).sort((a, b) => b.localeCompare(a));
-
-  const demographicsRowsRes = validDemographicsMonth
-    ? await pool.query(
-        `SELECT
-           g.id,
-           g.city,
-           reg.name AS ktp_regency_name,
-           g.birth_place,
-           g.address,
-           g.citizenship,
-           g.nationality,
-           g.country,
-           g.phone,
-           COALESCE(stay_sp.paid_spend, 0)::numeric(14,2) AS paid_spend
-         FROM guests g
-         LEFT JOIN regencies reg ON reg.id = g.ktp_regency_id
-         LEFT JOIN LATERAL (
-           SELECT
-             COUNT(DISTINCT r.id)::int AS month_stays,
-             COALESCE(
-               SUM(
-                 CASE
-                   WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
-                     AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
-                     AND COALESCE(r.discount_percent, 0) < 100
-                     AND COALESCE(r.total_price, 0) > 0
-                     AND UPPER(COALESCE(r.payment_status, '')) NOT LIKE '%COMP%'
-                     AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%COMPLIMENT%'
-                     AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%HOUSE USE%'
-                   THEN COALESCE(r.total_price, 0)
-                   ELSE 0
-                 END
-               ),
-               0
-             ) AS paid_spend
-           FROM reservation_guests rg
-           JOIN reservations r ON rg.reservation_id = r.id
-           JOIN bookings b ON r.booking_id = b.id
-           WHERE rg.guest_id = g.id
-             AND b.property_id = $1
-             AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
-             AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
-             AND COALESCE(b.booking_status, '') != 'CANCELLED'
-             AND (TO_CHAR(r.check_in, 'YYYY-MM') = $2 OR TO_CHAR(r.check_out, 'YYYY-MM') = $2)
-         ) stay_sp ON true
-         WHERE ${baseFilter}
-           AND (g.is_archived IS NULL OR g.is_archived = FALSE)
-           AND (
-             COALESCE(stay_sp.month_stays, 0) > 0
-             OR EXISTS (
-               SELECT 1 FROM transactions t_m
-               WHERE t_m.property_id = $1
-                 AND t_m.guest_id = g.id
-                 AND t_m.deleted_at IS NULL
-                 AND TO_CHAR(t_m.transaction_date, 'YYYY-MM') = $2
-             )
-           )`,
-        [propertyId, validDemographicsMonth]
-      )
-    : await pool.query(
-        `SELECT
-           g.id,
-           g.city,
-           reg.name AS ktp_regency_name,
-           g.birth_place,
-           g.address,
-           g.citizenship,
-           g.nationality,
-           g.country,
-           g.phone,
-           COALESCE(stay_sp.paid_spend, 0)::numeric(14,2) AS paid_spend
-         FROM guests g
-         LEFT JOIN regencies reg ON reg.id = g.ktp_regency_id
-         LEFT JOIN LATERAL (
-           SELECT
-             COALESCE(
-               SUM(
-                 CASE
-                   WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
-                     AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
-                     AND COALESCE(r.discount_percent, 0) < 100
-                     AND COALESCE(r.total_price, 0) > 0
-                     AND UPPER(COALESCE(r.payment_status, '')) NOT LIKE '%COMP%'
-                     AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%COMPLIMENT%'
-                     AND UPPER(COALESCE(r.special_requests, '')) NOT LIKE '%HOUSE USE%'
-                   THEN COALESCE(r.total_price, 0)
-                   ELSE 0
-                 END
-               ),
-               0
-             ) AS paid_spend
-           FROM reservation_guests rg
-           JOIN reservations r ON rg.reservation_id = r.id
-           JOIN bookings b ON r.booking_id = b.id
-           WHERE rg.guest_id = g.id
-             AND b.property_id = $1
-             AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
-             AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
-             AND COALESCE(b.booking_status, '') != 'CANCELLED'
-         ) stay_sp ON true
-         WHERE ${baseFilter}
-           AND (g.is_archived IS NULL OR g.is_archived = FALSE)`,
-        [propertyId]
-      );
 
   let wniCount = 0;
   let wnaCount = 0;
@@ -1308,6 +1584,7 @@ export async function getCrmSummary(
       ...r,
       total_spend: Number(r.total_spend || 0),
     })),
+    recent_checkout_reviews: recentCheckoutsRes.rows,
     demographics: {
       selected_month: validDemographicsMonth || 'ALL',
       available_months: availableMonths,
@@ -1351,129 +1628,129 @@ export async function getDuplicateCandidates(
     END
   `;
 
-  // 1. Matching Phone Candidates (normalized digits >= 7)
-  const phoneRes = await pool.query(
-    `WITH visible_guests AS (
-       SELECT g.*, (${phoneNormExpr}) AS norm_phone_key
-       FROM guests g
-       WHERE ${baseFilter}
-         AND g.phone IS NOT NULL
-         AND LENGTH((${phoneNormExpr})) >= 7
-     ),
-     matched_keys AS (
-       SELECT norm_phone_key AS phone_key
-       FROM visible_guests
-       GROUP BY norm_phone_key
-       HAVING COUNT(*) >= 2
-     )
-     SELECT
-       vg.*,
-       COALESCE(vg.guest_code, 'GST-' || LPAD(vg.id::text, 5, '0')) AS guest_code,
-       COALESCE(stats.visit_count, 0)::int AS visit_count,
-       COALESCE(stats.room_nights, 0)::int AS room_nights,
-       stats.first_stay,
-       stats.last_stay
-     FROM visible_guests vg
-     JOIN matched_keys mk ON vg.norm_phone_key = mk.phone_key
-     LEFT JOIN LATERAL (
+  const [phoneRes, emailRes, nameDobRes] = await Promise.all([
+    // 1. Matching Phone Candidates (normalized digits >= 7)
+    pool.query(
+      `WITH visible_guests AS (
+         SELECT g.*, (${phoneNormExpr}) AS norm_phone_key
+         FROM guests g
+         WHERE ${baseFilter}
+           AND g.phone IS NOT NULL
+           AND LENGTH((${phoneNormExpr})) >= 7
+       ),
+       matched_keys AS (
+         SELECT norm_phone_key AS phone_key
+         FROM visible_guests
+         GROUP BY norm_phone_key
+         HAVING COUNT(*) >= 2
+       )
        SELECT
-         COUNT(DISTINCT r.id)::int AS visit_count,
-         COALESCE(SUM(r.check_out::date - r.check_in::date), 0)::int AS room_nights,
-         TO_CHAR(MIN(r.check_in), 'YYYY-MM-DD') AS first_stay,
-         TO_CHAR(MAX(r.check_out), 'YYYY-MM-DD') AS last_stay
-       FROM reservation_guests rg
-       JOIN reservations r ON rg.reservation_id = r.id
-       JOIN bookings b ON r.booking_id = b.id
-       WHERE rg.guest_id = vg.id
-         AND b.property_id = $1
-         AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
-     ) stats ON true
-     ORDER BY vg.norm_phone_key ASC, stats.visit_count DESC NULLS LAST, vg.updated_at DESC`,
-    [propertyId]
-  );
-
-  // 2. Matching Email Candidates
-  const emailRes = await pool.query(
-    `WITH visible_guests AS (
-       SELECT g.*
-       FROM guests g
-       WHERE ${baseFilter}
-         AND g.email IS NOT NULL
-         AND TRIM(g.email) != ''
-     ),
-     matched_keys AS (
-       SELECT LOWER(TRIM(email)) AS email_key
-       FROM visible_guests
-       GROUP BY LOWER(TRIM(email))
-       HAVING COUNT(*) >= 2
-     )
-     SELECT
-       vg.*,
-       COALESCE(vg.guest_code, 'GST-' || LPAD(vg.id::text, 5, '0')) AS guest_code,
-       COALESCE(stats.visit_count, 0)::int AS visit_count,
-       COALESCE(stats.room_nights, 0)::int AS room_nights,
-       stats.first_stay,
-       stats.last_stay
-     FROM visible_guests vg
-     JOIN matched_keys mk ON LOWER(TRIM(vg.email)) = mk.email_key
-     LEFT JOIN LATERAL (
+         vg.*,
+         COALESCE(vg.guest_code, 'GST-' || LPAD(vg.id::text, 5, '0')) AS guest_code,
+         COALESCE(stats.visit_count, 0)::int AS visit_count,
+         COALESCE(stats.room_nights, 0)::int AS room_nights,
+         stats.first_stay,
+         stats.last_stay
+       FROM visible_guests vg
+       JOIN matched_keys mk ON vg.norm_phone_key = mk.phone_key
+       LEFT JOIN LATERAL (
+         SELECT
+           COUNT(DISTINCT r.id)::int AS visit_count,
+           COALESCE(SUM(r.check_out::date - r.check_in::date), 0)::int AS room_nights,
+           TO_CHAR(MIN(r.check_in), 'YYYY-MM-DD') AS first_stay,
+           TO_CHAR(MAX(r.check_out), 'YYYY-MM-DD') AS last_stay
+         FROM reservation_guests rg
+         JOIN reservations r ON rg.reservation_id = r.id
+         JOIN bookings b ON r.booking_id = b.id
+         WHERE rg.guest_id = vg.id
+           AND b.property_id = $1
+           AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
+       ) stats ON true
+       ORDER BY vg.norm_phone_key ASC, stats.visit_count DESC NULLS LAST, vg.updated_at DESC`,
+      [propertyId]
+    ),
+    // 2. Matching Email Candidates
+    pool.query(
+      `WITH visible_guests AS (
+         SELECT g.*
+         FROM guests g
+         WHERE ${baseFilter}
+           AND g.email IS NOT NULL
+           AND TRIM(g.email) != ''
+       ),
+       matched_keys AS (
+         SELECT LOWER(TRIM(email)) AS email_key
+         FROM visible_guests
+         GROUP BY LOWER(TRIM(email))
+         HAVING COUNT(*) >= 2
+       )
        SELECT
-         COUNT(DISTINCT r.id)::int AS visit_count,
-         COALESCE(SUM(r.check_out::date - r.check_in::date), 0)::int AS room_nights,
-         TO_CHAR(MIN(r.check_in), 'YYYY-MM-DD') AS first_stay,
-         TO_CHAR(MAX(r.check_out), 'YYYY-MM-DD') AS last_stay
-       FROM reservation_guests rg
-       JOIN reservations r ON rg.reservation_id = r.id
-       JOIN bookings b ON r.booking_id = b.id
-       WHERE rg.guest_id = vg.id
-         AND b.property_id = $1
-         AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
-     ) stats ON true
-     ORDER BY LOWER(TRIM(vg.email)) ASC, stats.visit_count DESC NULLS LAST, vg.updated_at DESC`,
-    [propertyId]
-  );
-
-  // 3. Matching Name and DOB Candidates
-  const nameDobRes = await pool.query(
-    `WITH visible_guests AS (
-       SELECT g.*
-       FROM guests g
-       WHERE ${baseFilter}
-         AND g.full_name IS NOT NULL
-         AND TRIM(g.full_name) != ''
-         AND g.birth_date IS NOT NULL
-     ),
-     matched_keys AS (
-       SELECT LOWER(TRIM(full_name)) AS name_key, birth_date AS dob_key
-       FROM visible_guests
-       GROUP BY LOWER(TRIM(full_name)), birth_date
-       HAVING COUNT(*) >= 2
-     )
-     SELECT
-       vg.*,
-       COALESCE(vg.guest_code, 'GST-' || LPAD(vg.id::text, 5, '0')) AS guest_code,
-       COALESCE(stats.visit_count, 0)::int AS visit_count,
-       COALESCE(stats.room_nights, 0)::int AS room_nights,
-       stats.first_stay,
-       stats.last_stay
-     FROM visible_guests vg
-     JOIN matched_keys mk ON LOWER(TRIM(vg.full_name)) = mk.name_key AND vg.birth_date = mk.dob_key
-     LEFT JOIN LATERAL (
+         vg.*,
+         COALESCE(vg.guest_code, 'GST-' || LPAD(vg.id::text, 5, '0')) AS guest_code,
+         COALESCE(stats.visit_count, 0)::int AS visit_count,
+         COALESCE(stats.room_nights, 0)::int AS room_nights,
+         stats.first_stay,
+         stats.last_stay
+       FROM visible_guests vg
+       JOIN matched_keys mk ON LOWER(TRIM(vg.email)) = mk.email_key
+       LEFT JOIN LATERAL (
+         SELECT
+           COUNT(DISTINCT r.id)::int AS visit_count,
+           COALESCE(SUM(r.check_out::date - r.check_in::date), 0)::int AS room_nights,
+           TO_CHAR(MIN(r.check_in), 'YYYY-MM-DD') AS first_stay,
+           TO_CHAR(MAX(r.check_out), 'YYYY-MM-DD') AS last_stay
+         FROM reservation_guests rg
+         JOIN reservations r ON rg.reservation_id = r.id
+         JOIN bookings b ON r.booking_id = b.id
+         WHERE rg.guest_id = vg.id
+           AND b.property_id = $1
+           AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
+       ) stats ON true
+       ORDER BY LOWER(TRIM(vg.email)) ASC, stats.visit_count DESC NULLS LAST, vg.updated_at DESC`,
+      [propertyId]
+    ),
+    // 3. Matching Name and DOB Candidates
+    pool.query(
+      `WITH visible_guests AS (
+         SELECT g.*
+         FROM guests g
+         WHERE ${baseFilter}
+           AND g.full_name IS NOT NULL
+           AND TRIM(g.full_name) != ''
+           AND g.birth_date IS NOT NULL
+       ),
+       matched_keys AS (
+         SELECT LOWER(TRIM(full_name)) AS name_key, birth_date AS dob_key
+         FROM visible_guests
+         GROUP BY LOWER(TRIM(full_name)), birth_date
+         HAVING COUNT(*) >= 2
+       )
        SELECT
-         COUNT(DISTINCT r.id)::int AS visit_count,
-         COALESCE(SUM(r.check_out::date - r.check_in::date), 0)::int AS room_nights,
-         TO_CHAR(MIN(r.check_in), 'YYYY-MM-DD') AS first_stay,
-         TO_CHAR(MAX(r.check_out), 'YYYY-MM-DD') AS last_stay
-       FROM reservation_guests rg
-       JOIN reservations r ON rg.reservation_id = r.id
-       JOIN bookings b ON r.booking_id = b.id
-       WHERE rg.guest_id = vg.id
-         AND b.property_id = $1
-         AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
-     ) stats ON true
-     ORDER BY LOWER(TRIM(vg.full_name)) ASC, stats.visit_count DESC NULLS LAST, vg.updated_at DESC`,
-    [propertyId]
-  );
+         vg.*,
+         COALESCE(vg.guest_code, 'GST-' || LPAD(vg.id::text, 5, '0')) AS guest_code,
+         COALESCE(stats.visit_count, 0)::int AS visit_count,
+         COALESCE(stats.room_nights, 0)::int AS room_nights,
+         stats.first_stay,
+         stats.last_stay
+       FROM visible_guests vg
+       JOIN matched_keys mk ON LOWER(TRIM(vg.full_name)) = mk.name_key AND vg.birth_date = mk.dob_key
+       LEFT JOIN LATERAL (
+         SELECT
+           COUNT(DISTINCT r.id)::int AS visit_count,
+           COALESCE(SUM(r.check_out::date - r.check_in::date), 0)::int AS room_nights,
+           TO_CHAR(MIN(r.check_in), 'YYYY-MM-DD') AS first_stay,
+           TO_CHAR(MAX(r.check_out), 'YYYY-MM-DD') AS last_stay
+         FROM reservation_guests rg
+         JOIN reservations r ON rg.reservation_id = r.id
+         JOIN bookings b ON r.booking_id = b.id
+         WHERE rg.guest_id = vg.id
+           AND b.property_id = $1
+           AND r.status IN ('CHECKED_IN', 'CHECKED_OUT')
+       ) stats ON true
+       ORDER BY LOWER(TRIM(vg.full_name)) ASC, stats.visit_count DESC NULLS LAST, vg.updated_at DESC`,
+      [propertyId]
+    ),
+  ]);
 
   const clusters: DuplicateCandidateCluster[] = [];
 
@@ -1969,11 +2246,384 @@ export async function syncGuestLoyaltyVipTiers(
   return { updated_count: updatedCount };
 }
 
+export async function getGuestPosMinibarHistory(
+  pool: Pool,
+  guestId: number,
+  propertyId: number,
+  guestFullName: string
+): Promise<GuestPosMinibarHistoryItem[]> {
+  try {
+    const cleanName = String(guestFullName || '').trim();
+    const res = await pool.query(
+      `
+      SELECT * FROM (
+        SELECT
+          ('POI-' || poi.id::text)::text AS id,
+          po.id::bigint AS order_id,
+          poi.id::bigint AS sort_id,
+          COALESCE(NULLIF(BTRIM(b.bid), ''), NULLIF(BTRIM(t.transaction_no), ''), po.order_number, 'POS-' || LPAD(po.id::text, 6, '0'))::text AS booking_or_order_no,
+          to_char(COALESCE(t.transaction_date, ((po.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')::date), 'YYYY-MM-DD')::text AS tx_date,
+          to_char(COALESCE(t.created_at, (po.created_at AT TIME ZONE 'UTC')) AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI')::text AS tx_datetime,
+          COALESCE(NULLIF(BTRIM(rm.room_number), ''), NULLIF(BTRIM(t.room_number_snapshot), ''), NULLIF(BTRIM(po.table_number), ''), '-')::text AS room_or_table,
+          COALESCE(NULLIF(BTRIM(pmi.name), ''), 'Item POS')::text AS item_name,
+          COALESCE(pmc.name, 'F&B / POS')::text AS category_name,
+          'POS'::text AS sale_source,
+          COALESCE(poi.quantity, 1)::numeric(12,3) AS quantity,
+          COALESCE(poi.unit_price, 0)::numeric(14,2) AS unit_price,
+          0::numeric(14,2) AS discount_amount,
+          (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0))::numeric(14,2) AS line_total,
+          COALESCE(
+            NULLIF(BTRIM(t.payment_method), ''),
+            (
+              SELECT NULLIF(BTRIM(pt.payment_method), '')
+              FROM payment_transactions pt
+              WHERE pt.transaction_id = t.id
+                AND pt.status = 'SUCCESS'
+              ORDER BY pt.id DESC
+              LIMIT 1
+            ),
+            'Cash'
+          )::text AS payment_method,
+          (CASE
+            WHEN po.reservation_id IS NOT NULL AND r.id IS NOT NULL THEN
+              CASE
+                WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
+                  AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
+                THEN 'PAID'
+                WHEN UPPER(COALESCE(t.payment_status, '')) = 'PAID'
+                THEN 'PAID'
+                ELSE COALESCE(NULLIF(BTRIM(r.payment_status), ''), 'UNPAID')
+              END
+            ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), 'PAID')
+          END)::text AS payment_status,
+          (
+            (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0)) = 0
+            OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
+            OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
+            OR UPPER(COALESCE(po.status, '')) LIKE '%COMP%'
+            OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMP%'
+          )::boolean AS is_complimentary
+        FROM pos_order_items poi
+        JOIN pos_orders po ON po.id = poi.order_id
+        LEFT JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id AND pmi.property_id = po.property_id
+        LEFT JOIN pos_menu_categories pmc ON pmc.id = pmi.category_id AND pmc.property_id = po.property_id
+        LEFT JOIN reservations r ON r.id = po.reservation_id
+        LEFT JOIN bookings b ON b.id = r.booking_id
+        LEFT JOIN rooms rm ON rm.id = r.room_id AND rm.property_id = po.property_id
+        LEFT JOIN LATERAL (
+          SELECT t_cand.*
+          FROM transactions t_cand
+          WHERE t_cand.property_id = po.property_id
+            AND t_cand.deleted_at IS NULL
+            AND UPPER(COALESCE(t_cand.transaction_status, 'POSTED')) NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+            AND NOT EXISTS (
+              SELECT 1 FROM transactions t_rev
+              WHERE t_rev.property_id = t_cand.property_id
+                AND t_rev.reversal_of_transaction_id = t_cand.id
+                AND t_rev.deleted_at IS NULL
+            )
+            AND (
+              (UPPER(COALESCE(t_cand.source_type, '')) IN ('POS_ORDER', 'POS') AND (t_cand.source_id = po.id::text OR t_cand.source_reference = po.order_number))
+              OR (
+                UPPER(COALESCE(t_cand.source_type, '')) = 'FOLIO_ENTRY'
+                AND EXISTS (
+                  SELECT 1 FROM folio_entries fe
+                  WHERE fe.id::text = t_cand.source_id
+                    AND fe.property_id = po.property_id
+                    AND fe.source_type = 'POS_ORDER'
+                    AND fe.source_id = po.id::text
+                    AND COALESCE(fe.is_voided, FALSE) = FALSE
+                )
+              )
+            )
+          ORDER BY t_cand.id DESC
+          LIMIT 1
+        ) t ON TRUE
+        WHERE po.property_id = $1
+          AND UPPER(COALESCE(po.status, 'OPEN')) IN ('PAID', 'COMPLETED', 'POSTED', 'CLOSED', 'BILLED_TO_ROOM')
+          AND t.id IS NOT NULL
+          AND (
+            po.reservation_id IS NULL
+            OR (
+              UPPER(COALESCE(r.status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+              AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+              AND COALESCE(b.booking_status, '') != 'CANCELLED'
+            )
+          )
+          AND (
+            t.guest_id = $2
+            OR (
+              po.reservation_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM reservation_guests rg_po
+                WHERE rg_po.reservation_id = po.reservation_id
+                  AND rg_po.guest_id = $2
+              )
+            )
+            OR (
+              t.reservation_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM reservation_guests rg_tx
+                WHERE rg_tx.reservation_id = t.reservation_id
+                  AND rg_tx.guest_id = $2
+              )
+            )
+            OR (
+              $3 != ''
+              AND po.guest_name IS NOT NULL
+              AND BTRIM(po.guest_name) != ''
+              AND UPPER(BTRIM(po.guest_name)) = UPPER(BTRIM($3))
+            )
+          )
+
+        UNION ALL
+
+        SELECT
+          ('TX-' || t.id::text)::text AS id,
+          t.id::bigint AS order_id,
+          t.id::bigint AS sort_id,
+          COALESCE(NULLIF(BTRIM(t.transaction_no), ''), 'POS-' || LPAD(t.id::text, 6, '0'))::text AS booking_or_order_no,
+          to_char(t.transaction_date, 'YYYY-MM-DD')::text AS tx_date,
+          to_char(t.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI')::text AS tx_datetime,
+          COALESCE(NULLIF(BTRIM(t.room_number_snapshot), ''), '-')::text AS room_or_table,
+          COALESCE(NULLIF(BTRIM(t.description), ''), COALESCE(t.category_name, 'Penjualan POS'))::text AS item_name,
+          COALESCE(t.category_name, 'F&B / POS')::text AS category_name,
+          'POS'::text AS sale_source,
+          1::numeric(12,3) AS quantity,
+          COALESCE(t.amount, t.net_amount, 0)::numeric(14,2) AS unit_price,
+          COALESCE(t.discount_amount, 0)::numeric(14,2) AS discount_amount,
+          COALESCE(t.net_amount, 0)::numeric(14,2) AS line_total,
+          COALESCE(
+            NULLIF(BTRIM(t.payment_method), ''),
+            (
+              SELECT NULLIF(BTRIM(pt.payment_method), '')
+              FROM payment_transactions pt
+              WHERE pt.transaction_id = t.id
+                AND pt.status = 'SUCCESS'
+              ORDER BY pt.id DESC
+              LIMIT 1
+            ),
+            'Cash'
+          )::text AS payment_method,
+          COALESCE(NULLIF(BTRIM(t.payment_status), ''), 'PAID')::text AS payment_status,
+          (
+            COALESCE(t.net_amount, 0) <= 0
+            OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
+            OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
+          )::boolean AS is_complimentary
+        FROM transactions t
+        WHERE t.property_id = $1
+          AND t.transaction_type = 'SALE'
+          AND UPPER(COALESCE(t.category_code, '')) != 'MINIBAR_SALES'
+          AND UPPER(COALESCE(t.source_type, '')) != 'MINIBAR'
+          AND (
+            UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER', 'MANUAL_SALE', 'OTHER_SALE')
+            OR UPPER(COALESCE(t.category_code, '')) LIKE '%POS%'
+            OR UPPER(COALESCE(t.category_code, '')) LIKE '%FNB%'
+          )
+          AND t.deleted_at IS NULL
+          AND UPPER(COALESCE(t.transaction_status, 'POSTED')) NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+          AND NOT EXISTS (
+            SELECT 1 FROM transactions t_rev
+            WHERE t_rev.property_id = t.property_id
+              AND t_rev.reversal_of_transaction_id = t.id
+              AND t_rev.deleted_at IS NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM pos_orders po
+            WHERE po.property_id = t.property_id
+              AND (po.id::text = COALESCE(t.source_id, '') OR po.order_number = COALESCE(t.source_reference, ''))
+          )
+          AND (
+            t.guest_id = $2
+            OR (
+              t.reservation_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM reservation_guests rg_tx
+                WHERE rg_tx.reservation_id = t.reservation_id
+                  AND rg_tx.guest_id = $2
+              )
+            )
+            OR (
+              $3 != ''
+              AND t.guest_id IS NULL
+              AND t.reservation_id IS NULL
+              AND t.guest_name_snapshot IS NOT NULL
+              AND BTRIM(t.guest_name_snapshot) != ''
+              AND UPPER(BTRIM(t.guest_name_snapshot)) = UPPER(BTRIM($3))
+            )
+          )
+
+        UNION ALL
+
+        SELECT
+          ('MB-' || t.id::text || '-' || COALESCE(mb_item.item_idx, 0)::text)::text AS id,
+          t.id::bigint AS order_id,
+          (t.id * 1000 + COALESCE(mb_item.item_idx, 0))::bigint AS sort_id,
+          COALESCE(NULLIF(BTRIM(b.bid), ''), NULLIF(BTRIM(r.booking_number), ''), NULLIF(BTRIM(t.transaction_no), ''), 'MB-' || LPAD(t.id::text, 6, '0'))::text AS booking_or_order_no,
+          to_char(t.transaction_date, 'YYYY-MM-DD')::text AS tx_date,
+          to_char(t.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI')::text AS tx_datetime,
+          COALESCE(NULLIF(BTRIM(rm.room_number), ''), NULLIF(BTRIM(t.room_number_snapshot), ''), '-')::text AS room_or_table,
+          COALESCE(NULLIF(BTRIM(mb_item.item_name), ''), NULLIF(BTRIM(pmi_mb.name), ''), NULLIF(BTRIM(t.description), ''), 'Item Minibar')::text AS item_name,
+          'Minibar'::text AS category_name,
+          'MINIBAR'::text AS sale_source,
+          COALESCE(mb_item.qty, 1)::numeric(12,3) AS quantity,
+          COALESCE(mb_item.unit_price, t.amount, t.net_amount, 0)::numeric(14,2) AS unit_price,
+          (CASE WHEN COALESCE(mb_item.item_idx, 1) = 1 THEN COALESCE(t.discount_amount, 0) ELSE 0 END)::numeric(14,2) AS discount_amount,
+          COALESCE(mb_item.subtotal, t.net_amount, 0)::numeric(14,2) AS line_total,
+          COALESCE(
+            NULLIF(BTRIM(t.payment_method), ''),
+            NULLIF(BTRIM(ht_mb.minibar_billing_meta->>'payment_method'), ''),
+            (
+              SELECT NULLIF(BTRIM(pt.payment_method), '')
+              FROM payment_transactions pt
+              WHERE (pt.transaction_id = t.id OR (t.reservation_id IS NOT NULL AND pt.reservation_id = t.reservation_id))
+                AND pt.status = 'SUCCESS'
+              ORDER BY pt.id DESC
+              LIMIT 1
+            ),
+            'Tagihan Kamar'
+          )::text AS payment_method,
+          (CASE
+            WHEN t.reservation_id IS NOT NULL AND r.id IS NOT NULL THEN
+              CASE
+                WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
+                  OR UPPER(COALESCE(t.payment_status, '')) = 'PAID'
+                THEN 'PAID'
+                ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), NULLIF(BTRIM(r.payment_status), ''), 'PAID')
+              END
+            ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), 'PAID')
+          END)::text AS payment_status,
+          (
+            COALESCE(mb_item.subtotal, t.net_amount, 0) <= 0
+            OR UPPER(COALESCE(mb_item.item_role, '')) = 'COMPLIMENTARY'
+            OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
+            OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
+          )::boolean AS is_complimentary
+        FROM transactions t
+        LEFT JOIN reservations r ON r.id = t.reservation_id
+        LEFT JOIN bookings b ON b.id = COALESCE(t.booking_id, r.booking_id)
+        LEFT JOIN rooms rm ON rm.id = r.room_id AND rm.property_id = t.property_id
+        LEFT JOIN folio_entries fe_mb
+          ON UPPER(COALESCE(t.source_type, '')) IN ('FOLIO_ENTRY', 'MINIBAR')
+         AND fe_mb.id::text = COALESCE(t.source_id, '')
+         AND fe_mb.property_id = t.property_id
+        LEFT JOIN housekeeping_tasks ht_mb
+          ON ht_mb.property_id = t.property_id
+         AND (
+           ht_mb.id::text = fe_mb.source_id
+           OR (fe_mb.id IS NULL AND UPPER(COALESCE(t.source_type, '')) = 'MINIBAR' AND ht_mb.id::text = t.source_id)
+         )
+        LEFT JOIN LATERAL (
+          SELECT
+            (mb_el.ord)::int AS item_idx,
+            NULLIF(BTRIM(mb_el.val->>'menu_item_id'), '')::int AS menu_item_id,
+            NULLIF(BTRIM(mb_el.val->>'name'), '') AS item_name,
+            NULLIF(BTRIM(mb_el.val->>'sku'), '') AS item_sku,
+            NULLIF(BTRIM(mb_el.val->>'item_role'), '') AS item_role,
+            COALESCE(NULLIF(mb_el.val->>'quantity', '')::numeric, 1) AS qty,
+            COALESCE(NULLIF(mb_el.val->>'unit_price', '')::numeric, 0) AS unit_price,
+            COALESCE(
+              NULLIF(mb_el.val->>'subtotal', '')::numeric,
+              COALESCE(NULLIF(mb_el.val->>'quantity', '')::numeric, 1) * COALESCE(NULLIF(mb_el.val->>'unit_price', '')::numeric, 0)
+            ) AS subtotal
+          FROM jsonb_array_elements(
+            CASE
+              WHEN ht_mb.id IS NOT NULL AND jsonb_typeof(ht_mb.minibar_items_json) = 'array' AND jsonb_array_length(ht_mb.minibar_items_json) > 0
+              THEN ht_mb.minibar_items_json
+              ELSE '[]'::jsonb
+            END
+          ) WITH ORDINALITY AS mb_el(val, ord)
+        ) mb_item ON TRUE
+        LEFT JOIN pos_menu_items pmi_mb
+          ON pmi_mb.id = mb_item.menu_item_id
+         AND pmi_mb.property_id = t.property_id
+        WHERE t.property_id = $1
+          AND t.transaction_type = 'SALE'
+          AND (
+            UPPER(COALESCE(t.category_code, '')) = 'MINIBAR_SALES'
+            OR UPPER(COALESCE(t.source_type, '')) = 'MINIBAR'
+            OR (
+              UPPER(COALESCE(t.source_type, '')) = 'FOLIO_ENTRY'
+              AND fe_mb.id IS NOT NULL
+              AND (
+                UPPER(COALESCE(fe_mb.entry_type, '')) = 'MINIBAR'
+                OR UPPER(COALESCE(fe_mb.source_type, '')) = 'MINIBAR'
+                OR UPPER(COALESCE(fe_mb.revenue_category, '')) = 'MINIBAR_SALES'
+              )
+            )
+          )
+          AND t.deleted_at IS NULL
+          AND UPPER(COALESCE(t.transaction_status, 'POSTED')) NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+          AND NOT EXISTS (
+            SELECT 1 FROM transactions t_rev
+            WHERE t_rev.property_id = t.property_id
+              AND t_rev.reversal_of_transaction_id = t.id
+              AND t_rev.deleted_at IS NULL
+          )
+          AND (
+            t.reservation_id IS NULL
+            OR (
+              UPPER(COALESCE(r.status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+              AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW')
+              AND COALESCE(b.booking_status, '') != 'CANCELLED'
+            )
+          )
+          AND (
+            t.guest_id = $2
+            OR (
+              t.reservation_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM reservation_guests rg_mb
+                WHERE rg_mb.reservation_id = t.reservation_id
+                  AND rg_mb.guest_id = $2
+              )
+            )
+            OR (
+              $3 != ''
+              AND t.guest_id IS NULL
+              AND t.reservation_id IS NULL
+              AND t.guest_name_snapshot IS NOT NULL
+              AND BTRIM(t.guest_name_snapshot) != ''
+              AND UPPER(BTRIM(t.guest_name_snapshot)) = UPPER(BTRIM($3))
+            )
+          )
+      ) combined_guest_pos
+      ORDER BY tx_datetime DESC, order_id DESC, sort_id ASC
+      LIMIT 300
+      `,
+      [propertyId, guestId, cleanName]
+    );
+
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      booking_or_order_no: String(r.booking_or_order_no || '-'),
+      tx_date: String(r.tx_date || ''),
+      tx_datetime: String(r.tx_datetime || ''),
+      room_or_table: String(r.room_or_table || '-'),
+      item_name: String(r.item_name || 'Item POS'),
+      category_name: String(r.category_name || 'POS'),
+      sale_source: r.sale_source === 'MINIBAR' ? 'MINIBAR' : 'POS',
+      quantity: Number(r.quantity || 1),
+      unit_price: Number(r.unit_price || 0),
+      discount_amount: Number(r.discount_amount || 0),
+      line_total: Number(r.line_total || 0),
+      payment_method: String(r.payment_method || 'Cash'),
+      payment_status: String(r.payment_status || 'PAID'),
+      is_complimentary: Boolean(r.is_complimentary)
+    }));
+  } catch (err) {
+    console.error('[getGuestPosMinibarHistory] Error fetching POS/Minibar history for guest:', guestId, err);
+    return [];
+  }
+}
+
 export async function getGuestById(
   pool: Pool,
   guestId: number,
   propertyId: number
-): Promise<GuestWithStats & { stays: any[] }> {
+): Promise<GuestWithStats & { stays: any[]; pos_minibar_items: GuestPosMinibarHistoryItem[] }> {
   await assertPropertyExists(pool, propertyId);
   const guest = await assertGuestBelongsToProperty(pool, guestId, propertyId);
 
@@ -1989,6 +2639,7 @@ export async function getGuestById(
        rp.name AS rate_plan_name,
        r.check_in,
        r.check_out,
+       r.status AS status,
        r.status AS reservation_status,
        r.stay_type,
        r.total_price,
@@ -2029,9 +2680,17 @@ export async function getGuestById(
 
   const stats = statsRes.rows[0] || { visit_count: 0, room_nights: 0, first_stay: null, last_stay: null };
 
-  // Compute loyalty metrics for this guest
-  const { guests: matchedGuests } = await searchGuests(pool, propertyId, guest.full_name, 100, 0, undefined, true);
-  const enriched = matchedGuests.find((g) => Number(g.id) === Number(guestId));
+  // Compute loyalty metrics and fetch POS & Minibar purchase history in parallel
+  const [{ guests: matchedGuests }, posMinibarItems] = await Promise.all([
+    searchGuests(pool, propertyId, guest.guest_code || guest.full_name, 100, 0, undefined, true),
+    getGuestPosMinibarHistory(pool, guestId, propertyId, guest.full_name)
+  ]);
+
+  let enriched = matchedGuests.find((g) => Number(g.id) === Number(guestId));
+  if (!enriched) {
+    const fallbackSearch = await searchGuests(pool, propertyId, guest.full_name, 200, 0, undefined, true);
+    enriched = fallbackSearch.guests.find((g) => Number(g.id) === Number(guestId));
+  }
 
   return {
     ...guest,
@@ -2040,6 +2699,8 @@ export async function getGuestById(
     room_nights: stats.room_nights,
     first_stay: stats.first_stay,
     last_stay: stats.last_stay,
+    room_spend: enriched?.room_spend ?? 0,
+    pos_spend: enriched?.pos_spend ?? 0,
     total_spend: enriched?.total_spend ?? 0,
     earned_points: enriched?.earned_points ?? 0,
     bonus_points: enriched?.bonus_points ?? 0,
@@ -2049,7 +2710,8 @@ export async function getGuestById(
     loyalty_tier: enriched?.loyalty_tier ?? 'BRONZE',
     loyalty_tier_name: enriched?.loyalty_tier_name ?? 'Bronze',
     tier_discount_pct: enriched?.tier_discount_pct ?? 0,
-    stays: staysRes.rows
+    stays: staysRes.rows,
+    pos_minibar_items: posMinibarItems
   };
 }
 
@@ -2130,24 +2792,32 @@ export async function redeemPointsForReservation(
       throw httpError(403, 'PROPERTY_MISMATCH', 'Reservasi bukan milik properti ini');
     }
 
-    const currentTotal = Math.max(0, Number(resv.total_price || 0));
-    const amountPaid = Math.max(0, Number(resv.amount_paid || 0));
-    const currentRemaining = Math.max(0, Number(resv.remaining_balance ?? (currentTotal - amountPaid)));
+    const preCalc = await recalculateReservationFinancials(client, reservationId, propertyId);
+    const currentTotal = Math.max(0, Number(preCalc.total_price ?? resv.total_price ?? 0));
+    const amountPaid = Math.max(0, Number(preCalc.amount_paid ?? resv.amount_paid ?? 0));
+    const currentRemaining = Math.max(0, Number(preCalc.remaining_balance ?? 0));
 
-    const rawDiscountIdr = Math.round(pointsToRedeem * Number(settings.point_value_idr || 350));
-    const maxCuttable = currentRemaining > 0 ? currentRemaining : currentTotal;
-    if (maxCuttable <= 0) {
-      throw httpError(400, 'NOTHING_TO_DISCOUNT', 'Tagihan reservasi sudah Rp 0.');
+    if (currentRemaining <= 0) {
+      throw httpError(
+        400,
+        'ALREADY_PAID',
+        'Tagihan reservasi sudah lunas (Sisa Tagihan Rp 0). Potongan poin hanya dapat digunakan jika masih ada sisa tagihan.'
+      );
     }
-    const effectiveDiscountIdr = Math.min(rawDiscountIdr, maxCuttable);
+
+    const pointValueIdr = Math.max(1, Number(settings.point_value_idr || 350));
+    const maxPointsForRemaining = Math.max(1, Math.ceil(currentRemaining / pointValueIdr));
+    const effectivePointsToRedeem = Math.min(pointsToRedeem, maxPointsForRemaining);
+    const rawDiscountIdr = Math.round(effectivePointsToRedeem * pointValueIdr);
+    const effectiveDiscountIdr = Math.min(rawDiscountIdr, currentRemaining);
     const newTotalPrice = Math.max(0, currentTotal - effectiveDiscountIdr);
-    const newRemainingBalance = Math.max(0, newTotalPrice - amountPaid);
+    const newRemainingBalance = Math.max(0, currentRemaining - effectiveDiscountIdr);
     const newPaymentStatus =
       newRemainingBalance <= 0 && (amountPaid > 0 || newTotalPrice === 0)
         ? 'PAID'
         : resv.payment_status;
 
-    const noteTag = `[Redeem ${pointsToRedeem} Poin = -Rp ${effectiveDiscountIdr.toLocaleString('id-ID')}]`;
+    const noteTag = `[Redeem ${effectivePointsToRedeem} Poin = -Rp ${effectiveDiscountIdr.toLocaleString('id-ID')}]`;
     const updatedSpecialRequests = resv.special_requests
       ? `${resv.special_requests} ${noteTag}`
       : noteTag;
@@ -2171,7 +2841,7 @@ export async function redeemPointsForReservation(
       [
         propertyId,
         guestId,
-        -Math.abs(pointsToRedeem),
+        -Math.abs(effectivePointsToRedeem),
         `Potong Tagihan Reservasi ${resv.bid || '#' + reservationId} (-Rp ${effectiveDiscountIdr.toLocaleString('id-ID')})`,
         resv.bid || `RESV-${reservationId}`,
         input.created_by || 'Front Office',
@@ -2181,7 +2851,7 @@ export async function redeemPointsForReservation(
     const ledgerRow = ledgerRes.rows[0];
 
     // Insert Folio Credit Entry so Rincian Folio Transaksi & calculateReservationFinancials reflect the point redemption
-    const folioDesc = `Potong Tagihan Poin Loyalitas (${pointsToRedeem} Poin)`;
+    const folioDesc = `Potong Tagihan Poin Loyalitas (${effectivePointsToRedeem} Poin)`;
     await client.query(
       `INSERT INTO folio_entries (
          reservation_id, property_id, entry_type, source_type, source_id,
@@ -2189,10 +2859,10 @@ export async function redeemPointsForReservation(
          tax_amount, service_amount, status, notes, revenue_category,
          actor_user_id, actor_name_snapshot, actor_role_snapshot
        ) VALUES (
-         $1, $2, 'LOYALTY_REDEEM_REVERSAL', 'LOYALTY_REDEEM', $3,
-         $4, $5, 'CREDIT', $5, $5, 1,
-         0, 0, 'POSTED', $4, 'DISCOUNT',
-         $6, $7, 'STAFF'
+         $1::int, $2::int, 'LOYALTY_REDEEM_REVERSAL', 'LOYALTY_REDEEM', $3::varchar,
+         $4::varchar, $5::numeric, 'CREDIT', $6::numeric, $7::numeric, 1,
+         0, 0, 'POSTED', $8::text, 'DISCOUNT',
+         $9::varchar, $10::varchar, 'STAFF'
        )`,
       [
         reservationId,
@@ -2200,30 +2870,25 @@ export async function redeemPointsForReservation(
         String(ledgerRow.id),
         folioDesc,
         effectiveDiscountIdr,
+        effectiveDiscountIdr,
+        effectiveDiscountIdr,
+        folioDesc,
         actorUserId ? String(actorUserId) : null,
         input.created_by || 'Front Office',
       ]
     );
 
-    // Sync bookings.total_amount and transactions if present
-    await client.query(
-      `UPDATE bookings
-       SET total_amount = GREATEST(0, COALESCE(total_amount, 0) - $1),
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2`,
-      [effectiveDiscountIdr, resv.booking_id]
-    );
-
+    // Sync transactions if present (bookings table has no total_amount column; reservations & folio_entries are authoritative)
     await client.query(
       `UPDATE transactions
-       SET discount_amount = COALESCE(discount_amount, 0) + $1,
-           net_amount = GREATEST(0, COALESCE(net_amount, 0) - $1),
+       SET discount_amount = COALESCE(discount_amount, 0) + ROUND($1::numeric)::bigint,
+           net_amount = GREATEST(0, COALESCE(net_amount, 0) - ROUND($1::numeric)::bigint),
            updated_at = CURRENT_TIMESTAMP
-       WHERE property_id = $2
-         AND (reservation_id = $3 OR (reservation_id IS NULL AND booking_id = $4))
+       WHERE property_id = $2::int
+         AND (reservation_id = $3::int OR (reservation_id IS NULL AND booking_id = $4::int))
          AND transaction_type = 'SALE'
          AND deleted_at IS NULL`,
-      [effectiveDiscountIdr, propertyId, reservationId, resv.booking_id]
+      [effectiveDiscountIdr, propertyId, reservationId, Number(resv.booking_id)]
     );
 
     const recalcFin = await recalculateReservationFinancials(client, reservationId, propertyId);
@@ -2237,7 +2902,7 @@ export async function redeemPointsForReservation(
         action: 'REDEEM_FOR_RESERVATION',
         reservation_id: reservationId,
         bid: resv.bid,
-        points_redeemed: pointsToRedeem,
+        points_redeemed: effectivePointsToRedeem,
         discount_amount_idr: effectiveDiscountIdr,
         new_total_price: finalTotalPrice,
         new_remaining_balance: finalRemainingBalance,
@@ -2260,7 +2925,7 @@ export async function redeemPointsForReservation(
         created_by: ledgerRow.created_by,
         created_at: ledgerRow.created_at,
       },
-      redeemed_points: pointsToRedeem,
+      redeemed_points: effectivePointsToRedeem,
       discount_amount_idr: effectiveDiscountIdr,
       new_total_price: finalTotalPrice,
       new_remaining_balance: finalRemainingBalance,

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Crown,
   Download,
@@ -72,7 +72,7 @@ function normalizeWaPhone(raw: string | null | undefined): string | null {
 
 export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
   propertyId,
-  propertyName = 'OAK Hotel Lawang',
+  propertyName = 'OAK LAWANG',
   guests,
   loading,
   hotelDate,
@@ -86,18 +86,73 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
   onOpenWaTemplateModal,
 }) => {
   const [search, setSearch] = useState<string>('');
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [segment, setSegment] = useState<BehavioralSegment>('SEMUA');
   const [sortBy, setSortBy] = useState<SortOption>('SPEND_DESC');
   const [page, setPage] = useState<number>(1);
-  const pageSize = 25;
+  const pageSize = 30;
+
+  const [serverGuests, setServerGuests] = useState<Guest[]>([]);
+  const [serverTotal, setServerTotal] = useState<number>(0);
+  const [serverLoading, setServerLoading] = useState<boolean>(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search);
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
 
   useEffect(() => {
     if (externalSearchQuery !== undefined && externalSearchQuery !== '') {
       setSearch(externalSearchQuery);
+      setDebouncedSearch(externalSearchQuery);
       setSegment('SEMUA');
       setPage(1);
     }
   }, [externalSearchQuery]);
+
+  const fetchPage = useCallback(async () => {
+    if (!propertyId) return;
+    setServerLoading(true);
+    setFetchError(null);
+    try {
+      const offset = (page - 1) * pageSize;
+      const params = new URLSearchParams({
+        property_id: String(propertyId),
+        limit: String(pageSize),
+        offset: String(offset),
+      });
+      if (debouncedSearch.trim()) {
+        params.append('search', debouncedSearch.trim());
+      }
+      if (segment !== 'SEMUA') {
+        params.append('segment', segment);
+      }
+      if (sortBy) {
+        params.append('sort_by', sortBy);
+      }
+
+      const res = await authenticatedFetch(`/api/guests?${params.toString()}`);
+      if (!res.ok) {
+        throw new Error('Gagal memuat data pelanggan dari server.');
+      }
+      const json = await res.json();
+      const list: Guest[] = json.data || [];
+      setServerGuests(list);
+      setServerTotal(Number(json.meta?.total ?? list.length));
+    } catch (err: unknown) {
+      setFetchError(err instanceof Error ? err.message : 'Terjadi kesalahan sistem saat memuat pelanggan.');
+    } finally {
+      setServerLoading(false);
+    }
+  }, [propertyId, page, pageSize, debouncedSearch, segment, sortBy]);
+
+  useEffect(() => {
+    fetchPage();
+  }, [fetchPage, guests]);
 
   // Manual merge state
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
@@ -106,7 +161,10 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
   const [merging, setMerging] = useState<boolean>(false);
   const [mergeFeedback, setMergeFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const isServerPaged = Boolean(propertyId);
+
   const filteredGuests = useMemo(() => {
+    if (isServerPaged) return serverGuests;
     const bySeg = filterGuestsBySegment(guests, segment, hotelDate);
     const list = filterGuestsBySearch(bySeg, search);
     return [...list].sort((a, b) => {
@@ -123,19 +181,29 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
       const bDate = b.last_stay || b.updated_at || '';
       return String(bDate).localeCompare(String(aDate));
     });
-  }, [guests, search, segment, hotelDate, sortBy]);
+  }, [isServerPaged, serverGuests, guests, search, segment, hotelDate, sortBy]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredGuests.length / pageSize));
+  const displayTotal = isServerPaged ? serverTotal : filteredGuests.length;
+  const totalPages = Math.max(1, Math.ceil(displayTotal / pageSize));
   const currentPage = Math.min(page, totalPages);
+  const isLoading = isServerPaged ? serverLoading : loading;
 
   const paginatedGuests = useMemo(() => {
+    if (isServerPaged) return serverGuests;
     const start = (currentPage - 1) * pageSize;
     return filteredGuests.slice(start, start + pageSize);
-  }, [filteredGuests, currentPage, pageSize]);
+  }, [isServerPaged, serverGuests, filteredGuests, currentPage, pageSize]);
+
+  const allKnownGuests = useMemo(() => {
+    const map = new Map<number, Guest>();
+    for (const g of guests) map.set(g.id, g);
+    for (const g of serverGuests) map.set(g.id, g);
+    return Array.from(map.values());
+  }, [guests, serverGuests]);
 
   const selectedGuests = useMemo(
-    () => guests.filter((g) => selectedIds.includes(g.id)),
-    [guests, selectedIds]
+    () => allKnownGuests.filter((g) => selectedIds.includes(g.id)),
+    [allKnownGuests, selectedIds]
   );
 
   const toggleSelectGuest = (id: number) => {
@@ -206,7 +274,29 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
     window.open(`https://wa.me/${wa}?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
   };
 
-  const handleExportXlsx = () => {
+  const handleExportXlsx = async () => {
+    let exportSource = filteredGuests;
+    if (isServerPaged && propertyId && serverTotal > serverGuests.length) {
+      try {
+        const params = new URLSearchParams({
+          property_id: String(propertyId),
+          limit: '2000',
+          offset: '0',
+        });
+        if (debouncedSearch.trim()) params.append('search', debouncedSearch.trim());
+        if (segment !== 'SEMUA') params.append('segment', segment);
+        if (sortBy) params.append('sort_by', sortBy);
+        const res = await authenticatedFetch(`/api/guests?${params.toString()}`);
+        if (res.ok) {
+          const json = await res.json();
+          if (Array.isArray(json.data) && json.data.length > 0) {
+            exportSource = json.data;
+          }
+        }
+      } catch {
+        // fallback to filteredGuests
+      }
+    }
     const headers = [
       'Kode Tamu',
       'Nama Lengkap',
@@ -225,7 +315,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
       'Poin Loyalitas Aktif',
       'Stay Terakhir',
     ];
-    const rows = filteredGuests.map((g) => {
+    const rows = exportSource.map((g) => {
       const age = computeGuestTurningAge(g.birth_date, hotelDate);
       const rawCit = (g.citizenship || g.nationality || 'WNI').trim().toUpperCase();
       const citLabel =
@@ -272,7 +362,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
         <div className="flex items-center space-x-2">
           <Crown className="w-4 h-4 text-blue-600" />
           <h3 className="text-sm font-bold text-stone-900">
-            Database Pelanggan ({filteredGuests.length})
+            Database Pelanggan ({displayTotal})
           </h3>
         </div>
 
@@ -373,7 +463,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
             }}
             className="px-3.5 py-2 text-xs font-medium text-stone-700 bg-[#FAF8F3] border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-[#1E392A]/20 cursor-pointer"
           >
-            <option value="SEMUA">Semua Segmen ({guests.length})</option>
+            <option value="SEMUA">Semua Segmen ({displayTotal})</option>
             <option value="VIP">VIP</option>
             <option value="VVIP">VVIP</option>
             <option value="REPEAT">Repeat Guest</option>
@@ -450,7 +540,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-stone-100 text-xs">
-            {loading ? (
+            {isLoading ? (
               [1, 2, 3, 4, 5].map((i) => (
                 <tr key={i} className="animate-pulse">
                   <td className="py-3.5 px-4"><div className="h-3 bg-stone-200 rounded w-4 mx-auto"></div></td>
@@ -462,6 +552,20 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
                   <td className="py-3.5 px-4"><div className="h-3.5 bg-stone-200 rounded w-12 mx-auto"></div></td>
                 </tr>
               ))
+            ) : fetchError ? (
+              <tr>
+                <td colSpan={7} className="py-12 text-center">
+                  <p className="font-semibold text-stone-800">Gagal memuat data pelanggan</p>
+                  <p className="text-xs text-red-600 mt-1">{fetchError}</p>
+                  <button
+                    type="button"
+                    onClick={() => fetchPage()}
+                    className="mt-3 px-3 py-1.5 bg-stone-100 hover:bg-stone-200 text-stone-800 rounded-lg text-xs font-semibold cursor-pointer"
+                  >
+                    Coba Lagi
+                  </button>
+                </td>
+              </tr>
             ) : paginatedGuests.length === 0 ? (
               <tr>
                 <td colSpan={7} className="py-12 text-center text-stone-400">
@@ -620,7 +724,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
       </div>
 
       {/* Pagination Footer */}
-      {filteredGuests.length > 0 && (
+      {(displayTotal > 0 || paginatedGuests.length > 0) && (
         <div className="px-5 py-3 border-t border-stone-100 bg-stone-50/40 flex items-center justify-between text-xs text-stone-600 rounded-b-2xl">
           <div>
             Menampilkan{' '}
@@ -629,18 +733,18 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
             </span>{' '}
             –{' '}
             <span className="font-semibold text-stone-800">
-              {Math.min(currentPage * pageSize, filteredGuests.length)}
+              {Math.min(currentPage * pageSize, displayTotal)}
             </span>{' '}
             dari{' '}
             <span className="font-semibold text-stone-800">
-              {filteredGuests.length}
+              {displayTotal}
             </span>{' '}
-            pelanggan
+            pelanggan (30 per halaman)
           </div>
 
           <div className="flex items-center space-x-1.5">
             <button
-              disabled={currentPage <= 1}
+              disabled={currentPage <= 1 || isLoading}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
               className="px-2.5 py-1 rounded border border-stone-300 bg-white hover:bg-stone-50 disabled:opacity-40 disabled:cursor-not-allowed text-stone-700 font-medium transition-colors cursor-pointer"
             >
@@ -650,7 +754,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
               Hal {currentPage} / {totalPages}
             </span>
             <button
-              disabled={currentPage >= totalPages}
+              disabled={currentPage >= totalPages || isLoading}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
               className="px-2.5 py-1 rounded border border-stone-300 bg-white hover:bg-stone-50 disabled:opacity-40 disabled:cursor-not-allowed text-stone-700 font-medium transition-colors cursor-pointer"
             >
