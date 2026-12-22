@@ -13,6 +13,8 @@ import { buildAccountingSubledgerData, ensureAccountingSchema, fetchAccountingPa
 import { TRANSACTION_ATTACHMENT_UPLOAD_DIR, resolveSafeTransactionAttachmentPath } from '../transactions/transactionAttachmentAccess';
 import { verifyToken, isPlatformSuperAdmin } from '../auth/authService';
 import { getEvidenceFileBuffer } from '../payments/evidenceStorageService';
+import { ensureReservationNoShowColumns } from '../reservations/reservationNoShowService';
+import { syncAllMenuProductsHppFromRecipes } from '../pos/posFoodCostService';
 
 const payablesStorage = multer.diskStorage({
   destination: (_req: any, _file: any, cb: (error: Error | null, destination: string) => void) => {
@@ -101,6 +103,7 @@ export function createReportsRouter(pool: Pool): Router {
 
       const paymentEvidenceId = parsePositiveInt(req.query.payment_evidence_id);
       const attachmentId = parsePositiveInt(req.query.attachment_id);
+      const bookingEvidenceId = parsePositiveInt(req.query.booking_evidence_id ?? req.query.ota_voucher_id);
       const reservationId = parsePositiveInt(req.query.reservation_id);
 
       // 1. Try payment_evidences first
@@ -117,6 +120,28 @@ export function createReportsRouter(pool: Pool): Router {
           const buf = await getEvidenceFileBuffer(row.storage_key);
           const mime = row.mime_type || 'image/jpeg';
           const fname = encodeURIComponent(row.original_filename || `bukti-bayar-${paymentEvidenceId}.jpg`);
+          res.setHeader('Content-Type', mime);
+          res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${fname}"`);
+          res.setHeader('Content-Length', buf.length);
+          return res.send(buf);
+        }
+      }
+
+      // 1b. Try booking_evidences (e.g. OTA Vouchers)
+      if (bookingEvidenceId) {
+        const beRes = await pool.query(
+          `SELECT be.storage_key, be.mime_type, be.original_filename
+             FROM booking_evidences be
+             JOIN bookings b ON b.id = be.booking_id
+            WHERE be.id = $1 AND b.property_id = $2 AND be.is_active = TRUE
+            LIMIT 1`,
+          [bookingEvidenceId, propertyId]
+        );
+        if ((beRes.rowCount ?? 0) > 0) {
+          const row = beRes.rows[0];
+          const buf = await getEvidenceFileBuffer(row.storage_key);
+          const mime = row.mime_type || 'image/jpeg';
+          const fname = encodeURIComponent(row.original_filename || `voucher-ota-${bookingEvidenceId}.jpg`);
           res.setHeader('Content-Type', mime);
           res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${fname}"`);
           res.setHeader('Content-Length', buf.length);
@@ -218,6 +243,28 @@ export function createReportsRouter(pool: Pool): Router {
               return res.sendFile(uploadsCandidate);
             }
           }
+        }
+
+        // Fallback for reservation: check booking_evidences (active OTA voucher)
+        const resBe = await pool.query(
+          `SELECT be.storage_key, be.mime_type, be.original_filename
+             FROM booking_evidences be
+             JOIN reservations r ON r.booking_id = be.booking_id
+             JOIN bookings b ON b.id = r.booking_id
+            WHERE r.id = $1 AND b.property_id = $2 AND be.evidence_type = 'OTA_VOUCHER' AND be.is_active = TRUE
+            ORDER BY be.id DESC
+            LIMIT 1`,
+          [reservationId, propertyId]
+        );
+        if ((resBe.rowCount ?? 0) > 0) {
+          const row = resBe.rows[0];
+          const buf = await getEvidenceFileBuffer(row.storage_key);
+          const mime = row.mime_type || 'image/jpeg';
+          const fname = encodeURIComponent(row.original_filename || `voucher-ota-${reservationId}.jpg`);
+          res.setHeader('Content-Type', mime);
+          res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${fname}"`);
+          res.setHeader('Content-Length', buf.length);
+          return res.send(buf);
         }
       }
 
@@ -743,6 +790,9 @@ export function createReportsRouter(pool: Pool): Router {
         )
       `;
 
+      await ensureReservationNoShowColumns(pool);
+      await syncAllMenuProductsHppFromRecipes(pool, propertyId);
+
       // 1–6c. Run all independent operational report queries in parallel
       const [
         roomsRankingRes,
@@ -964,69 +1014,101 @@ export function createReportsRouter(pool: Pool): Router {
             COALESCE(pmc.name, 'F&B / POS') AS category_name,
             COALESCE(poi.quantity, 1)::numeric(12,3) AS quantity,
             COALESCE(poi.unit_price, 0)::numeric(14,2) AS unit_price,
-            0::numeric(14,2) AS discount_amount,
-            (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0))::numeric(14,2) AS line_total,
+            CASE
+              WHEN ROW_NUMBER() OVER (PARTITION BY po.id ORDER BY poi.id ASC) = 1
+              THEN COALESCE(t.discount_amount, 0)
+              ELSE 0
+            END::numeric(14,2) AS discount_amount,
+            GREATEST(
+              0,
+              (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0))
+              - CASE
+                  WHEN ROW_NUMBER() OVER (PARTITION BY po.id ORDER BY poi.id ASC) = 1
+                  THEN COALESCE(t.discount_amount, 0)
+                  ELSE 0
+                END
+            )::numeric(14,2) AS line_total,
             (
-              COALESCE(poi.quantity, 1) * COALESCE(
-                NULLIF(
-                  (
-                    SELECT SUM(
-                      (
-                        CASE
-                          WHEN (
-                            UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
-                            OR r_ing.quantity >= 5
-                          )
-                          AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
-                          THEN r_ing.quantity / 1000.0
-                          WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
-                          AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
-                          THEN r_ing.quantity / 10.0
-                          ELSE r_ing.quantity
-                        END
-                      ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
-                    )
-                    FROM pos_product_recipes r_ing
-                    JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
-                    LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
-                    WHERE r_ing.property_id = po.property_id AND r_ing.product_id = pmi.id
+              COALESCE(poi.quantity, 1) * CASE
+                WHEN COALESCE(pmi.is_recipe_active, TRUE) = FALSE THEN 0
+                ELSE COALESCE(
+                  NULLIF(pmi.average_cost, 0),
+                  NULLIF(pmi.last_cost, 0),
+                  NULLIF(
+                    (
+                      SELECT SUM(
+                        (
+                          CASE
+                            WHEN (
+                              UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
+                              OR r_ing.quantity >= 5
+                            )
+                            AND (
+                              UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
+                              OR COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0) >= 500
+                            )
+                            THEN r_ing.quantity / 1000.0
+                            WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
+                            AND (
+                              UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
+                              OR COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0) >= 500
+                            )
+                            THEN r_ing.quantity / 10.0
+                            ELSE r_ing.quantity
+                          END
+                        ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
+                      )
+                      FROM pos_product_recipes r_ing
+                      JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
+                      LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
+                      WHERE r_ing.property_id = po.property_id AND r_ing.product_id = pmi.id
+                    ),
+                    0
                   ),
                   0
-                ),
-                NULLIF(pmi.average_cost, 0),
-                NULLIF(pmi.last_cost, 0),
-                0
-              )
+                )
+              END
             )::numeric(14,2) AS total_hpp,
-            COALESCE(
-              NULLIF(
-                (
-                  SELECT SUM(
+            (
+              CASE
+                WHEN COALESCE(pmi.is_recipe_active, TRUE) = FALSE THEN 0
+                ELSE COALESCE(
+                  NULLIF(pmi.average_cost, 0),
+                  NULLIF(pmi.last_cost, 0),
+                  NULLIF(
                     (
-                      CASE
-                        WHEN (
-                          UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
-                          OR r_ing.quantity >= 5
-                        )
-                        AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
-                        THEN r_ing.quantity / 1000.0
-                        WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
-                        AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
-                        THEN r_ing.quantity / 10.0
-                        ELSE r_ing.quantity
-                      END
-                    ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
-                  )
-                  FROM pos_product_recipes r_ing
-                  JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
-                  LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
-                  WHERE r_ing.property_id = po.property_id AND r_ing.product_id = pmi.id
-                ),
-                0
-              ),
-              NULLIF(pmi.average_cost, 0),
-              NULLIF(pmi.last_cost, 0),
-              0
+                      SELECT SUM(
+                        (
+                          CASE
+                            WHEN (
+                              UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
+                              OR r_ing.quantity >= 5
+                            )
+                            AND (
+                              UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
+                              OR COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0) >= 500
+                            )
+                            THEN r_ing.quantity / 1000.0
+                            WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
+                            AND (
+                              UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
+                              OR COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0) >= 500
+                            )
+                            THEN r_ing.quantity / 10.0
+                            ELSE r_ing.quantity
+                          END
+                        ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
+                      )
+                      FROM pos_product_recipes r_ing
+                      JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
+                      LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
+                      WHERE r_ing.property_id = po.property_id AND r_ing.product_id = pmi.id
+                    ),
+                    0
+                  ),
+                  0
+                )
+              END
             )::numeric(14,2) AS unit_hpp,
             COALESCE(
               NULLIF(BTRIM(t.payment_method), ''),
@@ -1076,18 +1158,18 @@ export function createReportsRouter(pool: Pool): Router {
             CASE
               WHEN (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0)) = 0
                 OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
-                OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
-                OR UPPER(COALESCE(po.status, '')) LIKE '%COMP%'
-                OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMP%'
+                OR (UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%' AND UPPER(COALESCE(t.payment_status, '')) != 'COMPLETED')
+                OR UPPER(COALESCE(po.status, '')) IN ('COMP', 'COMPLIMENTARY')
+                OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMPLIMENT%'
               THEN 0
               ELSE COALESCE(t.tax_amount, po.tax_amount, 0)
             END::numeric(14,2) AS tax_amount,
             CASE
               WHEN (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0)) = 0
                 OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
-                OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
-                OR UPPER(COALESCE(po.status, '')) LIKE '%COMP%'
-                OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMP%'
+                OR (UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%' AND UPPER(COALESCE(t.payment_status, '')) != 'COMPLETED')
+                OR UPPER(COALESCE(po.status, '')) IN ('COMP', 'COMPLIMENTARY')
+                OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMPLIMENT%'
               THEN 0
               ELSE COALESCE(t.service_amount, po.service_amount, 0)
             END::numeric(14,2) AS service_amount,
@@ -1116,6 +1198,15 @@ export function createReportsRouter(pool: Pool): Router {
               ORDER BY CASE WHEN pe.reservation_id = po.reservation_id THEN 0 ELSE 1 END, pe.uploaded_at DESC NULLS LAST, pe.id DESC
               LIMIT 1
             ) AS payment_evidence_id,
+            (
+              SELECT be.id
+              FROM booking_evidences be
+              WHERE be.booking_id = b.id
+                AND be.evidence_type = 'OTA_VOUCHER'
+                AND be.is_active = TRUE
+              ORDER BY be.id DESC
+              LIMIT 1
+            ) AS ota_voucher_id,
             COALESCE(
               NULLIF(BTRIM(r.bukti_bayar_path), ''),
               (
@@ -1132,9 +1223,9 @@ export function createReportsRouter(pool: Pool): Router {
             (
               (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0)) = 0
               OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
-              OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
-              OR UPPER(COALESCE(po.status, '')) LIKE '%COMP%'
-              OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMP%'
+              OR (UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%' AND UPPER(COALESCE(t.payment_status, '')) != 'COMPLETED')
+              OR UPPER(COALESCE(po.status, '')) IN ('COMP', 'COMPLIMENTARY')
+              OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMPLIMENT%'
             ) AS is_complimentary,
             'POS'::text AS sale_source
           FROM pos_order_items poi
@@ -1248,6 +1339,7 @@ export function createReportsRouter(pool: Pool): Router {
               LIMIT 1
             ) AS attachment_id,
             NULL::bigint AS payment_evidence_id,
+            NULL::bigint AS ota_voucher_id,
             NULL::text AS bukti_bayar_path,
             t.reservation_id AS reservation_id,
             (
@@ -1372,6 +1464,15 @@ export function createReportsRouter(pool: Pool): Router {
               ORDER BY CASE WHEN pe.reservation_id = r.id THEN 0 ELSE 1 END, pe.uploaded_at DESC NULLS LAST, pe.id DESC
               LIMIT 1
             ) AS payment_evidence_id,
+            (
+              SELECT be.id
+              FROM booking_evidences be
+              WHERE be.booking_id = b.id
+                AND be.evidence_type = 'OTA_VOUCHER'
+                AND be.is_active = TRUE
+              ORDER BY be.id DESC
+              LIMIT 1
+            ) AS ota_voucher_id,
             COALESCE(
               NULLIF(BTRIM(r.bukti_bayar_path), ''),
               (
@@ -1517,66 +1618,86 @@ export function createReportsRouter(pool: Pool): Router {
                 )
             END::numeric(14,2) AS line_total,
             (
-              bf_item.qty * COALESCE(
-                NULLIF(
-                  (
-                    SELECT SUM(
-                      (
-                        CASE
-                          WHEN (
-                            UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
-                            OR r_ing.quantity >= 5
-                          )
-                          AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
-                          THEN r_ing.quantity / 1000.0
-                          WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
-                          AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
-                          THEN r_ing.quantity / 10.0
-                          ELSE r_ing.quantity
-                        END
-                      ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
-                    )
-                    FROM pos_product_recipes r_ing
-                    JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
-                    LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
-                    WHERE r_ing.property_id = b.property_id AND r_ing.product_id = pmi_bf.id
-                  ),
-                  0
-                ),
-                NULLIF(pmi_bf.average_cost, 0),
-                NULLIF(pmi_bf.last_cost, 0),
-                7500
-              )
-            )::numeric(14,2) AS total_hpp,
-            COALESCE(
-              NULLIF(
-                (
-                  SELECT SUM(
+              bf_item.qty * CASE
+                WHEN COALESCE(pmi_bf.is_recipe_active, TRUE) = FALSE THEN 0
+                ELSE COALESCE(
+                  NULLIF(pmi_bf.average_cost, 0),
+                  NULLIF(pmi_bf.last_cost, 0),
+                  NULLIF(
                     (
-                      CASE
-                        WHEN (
-                          UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
-                          OR r_ing.quantity >= 5
-                        )
-                        AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
-                        THEN r_ing.quantity / 1000.0
-                        WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
-                        AND UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
-                        THEN r_ing.quantity / 10.0
-                        ELSE r_ing.quantity
-                      END
-                    ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
-                  )
-                  FROM pos_product_recipes r_ing
-                  JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
-                  LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
-                  WHERE r_ing.property_id = b.property_id AND r_ing.product_id = pmi_bf.id
-                ),
-                0
-              ),
-              NULLIF(pmi_bf.average_cost, 0),
-              NULLIF(pmi_bf.last_cost, 0),
-              7500
+                      SELECT SUM(
+                        (
+                          CASE
+                            WHEN (
+                              UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
+                              OR r_ing.quantity >= 5
+                            )
+                            AND (
+                              UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
+                              OR COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0) >= 500
+                            )
+                            THEN r_ing.quantity / 1000.0
+                            WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
+                            AND (
+                              UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
+                              OR COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0) >= 500
+                            )
+                            THEN r_ing.quantity / 10.0
+                            ELSE r_ing.quantity
+                          END
+                        ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
+                      )
+                      FROM pos_product_recipes r_ing
+                      JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
+                      LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
+                      WHERE r_ing.property_id = b.property_id AND r_ing.product_id = pmi_bf.id
+                    ),
+                    0
+                  ),
+                  7500
+                )
+              END
+            )::numeric(14,2) AS total_hpp,
+            (
+              CASE
+                WHEN COALESCE(pmi_bf.is_recipe_active, TRUE) = FALSE THEN 0
+                ELSE COALESCE(
+                  NULLIF(pmi_bf.average_cost, 0),
+                  NULLIF(pmi_bf.last_cost, 0),
+                  NULLIF(
+                    (
+                      SELECT SUM(
+                        (
+                          CASE
+                            WHEN (
+                              UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('G', 'GR', 'GRAM', 'GRAMS', 'GRM', 'ML', 'MILILITER', 'MILLILITER', 'CC', 'MILI')
+                              OR r_ing.quantity >= 5
+                            )
+                            AND (
+                              UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS', 'L', 'LT', 'LTR', 'LITER', 'LITRE', 'LITERS')
+                              OR COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0) >= 500
+                            )
+                            THEN r_ing.quantity / 1000.0
+                            WHEN UPPER(BTRIM(COALESCE(u_ing.code, u_ing.name, ''))) IN ('ONS', 'ON')
+                            AND (
+                              UPPER(BTRIM(COALESCE(ing.canonical_base_unit_code, ing.base_unit, ''))) IN ('KG', 'KILO', 'KILOGRAM', 'KILOGRAMS')
+                              OR COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0) >= 500
+                            )
+                            THEN r_ing.quantity / 10.0
+                            ELSE r_ing.quantity
+                          END
+                        ) * COALESCE(NULLIF(ing.average_cost, 0), NULLIF(ing.last_cost, 0), 0)
+                      )
+                      FROM pos_product_recipes r_ing
+                      JOIN pos_menu_items ing ON ing.id = r_ing.ingredient_product_id
+                      LEFT JOIN pos_product_uoms u_ing ON u_ing.id = r_ing.uom_id
+                      WHERE r_ing.property_id = b.property_id AND r_ing.product_id = pmi_bf.id
+                    ),
+                    0
+                  ),
+                  7500
+                )
+              END
             )::numeric(14,2) AS unit_hpp,
             CASE
               WHEN UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT' THEN 'OTA COLLECT'
@@ -1616,6 +1737,17 @@ export function createReportsRouter(pool: Pool): Router {
             END AS payment_method,
             CASE
               WHEN UPPER(COALESCE(b.payment_responsibility, '')) = 'OTA_COLLECT' THEN 'PAID'
+              WHEN UPPER(COALESCE(r.status, r.stay_status, '')) IN ('CHECKED_OUT', 'CO') THEN 'PAID'
+              WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
+                AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
+              THEN 'PAID'
+              WHEN EXISTS (
+                SELECT 1 FROM payment_transactions pt_bf
+                WHERE (pt_bf.reservation_id = r.id OR pt_bf.booking_id = r.booking_id)
+                  AND pt_bf.status = 'SUCCESS'
+                  AND pt_bf.transaction_type IN ('PAYMENT', 'CORRECTION_REPLACEMENT')
+              ) AND COALESCE(r.remaining_balance, 0) <= 0
+              THEN 'PAID'
               ELSE COALESCE(r.payment_status, 'PAID')
             END AS payment_status,
             r.id AS transaction_id,
@@ -1644,6 +1776,15 @@ export function createReportsRouter(pool: Pool): Router {
               ORDER BY CASE WHEN pe.reservation_id = r.id THEN 0 ELSE 1 END, pe.uploaded_at DESC NULLS LAST, pe.id DESC
               LIMIT 1
             ) AS payment_evidence_id,
+            (
+              SELECT be.id
+              FROM booking_evidences be
+              WHERE be.booking_id = b.id
+                AND be.evidence_type = 'OTA_VOUCHER'
+                AND be.is_active = TRUE
+              ORDER BY be.id DESC
+              LIMIT 1
+            ) AS ota_voucher_id,
             COALESCE(
               NULLIF(BTRIM(r.bukti_bayar_path), ''),
               (
@@ -2213,6 +2354,15 @@ export function createReportsRouter(pool: Pool): Router {
               ORDER BY CASE WHEN pe.reservation_id = r.id THEN 0 ELSE 1 END, pe.uploaded_at DESC NULLS LAST, pe.id DESC
               LIMIT 1
             ) AS payment_evidence_id,
+            (
+              SELECT be.id
+              FROM booking_evidences be
+              WHERE be.booking_id = b.id
+                AND be.evidence_type = 'OTA_VOUCHER'
+                AND be.is_active = TRUE
+              ORDER BY be.id DESC
+              LIMIT 1
+            ) AS ota_voucher_id,
             COALESCE(
               NULLIF(BTRIM(r.bukti_bayar_path), ''),
               (
@@ -2306,6 +2456,7 @@ export function createReportsRouter(pool: Pool): Router {
           END::numeric(14,2) AS service_amount,
           attachment_id,
           payment_evidence_id,
+          ota_voucher_id,
           bukti_bayar_path,
           reservation_status,
           is_complimentary,
@@ -2316,7 +2467,7 @@ export function createReportsRouter(pool: Pool): Router {
         [propertyId, startDate, endDate]
       ),
 
-      // 6b. Cancelled Bookings / Reservations in [startDate, endDate]
+      // 6b. Cancelled & No-Show Bookings / Reservations in [startDate, endDate]
       pool.query(
         `
         SELECT
@@ -2329,26 +2480,36 @@ export function createReportsRouter(pool: Pool): Router {
           to_char(r.check_in::date, 'YYYY-MM-DD') AS check_in,
           to_char(r.check_out::date, 'YYYY-MM-DD') AS check_out,
           GREATEST(1, (r.check_out::date - r.check_in::date))::int AS nights,
-          to_char(COALESCE(r.cancelled_at, r.check_in) AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS cancelled_date,
+          to_char(COALESCE(r.no_show_at, r.cancelled_at, r.check_in) AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS cancelled_date,
           COALESCE(
             NULLIF(r.total_price, 0),
             (GREATEST(1, (r.check_out::date - r.check_in::date)) * COALESCE(rt.base_rate, 0)),
             0
           )::numeric(14,2) AS lost_revenue,
           COALESCE(os.name, NULLIF(BTRIM(r.booking_channel), ''), NULLIF(BTRIM(b.booking_channel), ''), 'Walk-In') AS booking_channel,
-          COALESCE(NULLIF(BTRIM(r.special_requests), ''), 'Dibatalkan') AS cancel_reason
+          UPPER(COALESCE(r.stay_status, 'CANCELLED')) AS stay_status,
+          (UPPER(COALESCE(r.stay_status, '')) = 'NO_SHOW') AS is_no_show,
+          COALESCE(r.no_show_penalty_amount, 0)::numeric(14,2) AS penalty_amount,
+          r.no_show_penalty_mode AS penalty_mode,
+          r.no_show_by AS actor_name,
+          COALESCE(
+            NULLIF(BTRIM(r.no_show_reason), ''),
+            NULLIF(BTRIM(r.special_requests), ''),
+            CASE WHEN UPPER(COALESCE(r.stay_status, '')) = 'NO_SHOW' THEN 'Tamu Tidak Hadir (No-Show)' ELSE 'Dibatalkan' END
+          ) AS cancel_reason
         FROM reservations r
         JOIN bookings b ON b.id = r.booking_id
         LEFT JOIN rooms rm ON rm.id = r.room_id AND rm.property_id = b.property_id
         LEFT JOIN room_types rt ON rt.id = COALESCE(rm.room_type_id, r.booked_room_type_id_snapshot) AND rt.property_id = b.property_id
         LEFT JOIN ota_sources os ON os.id = COALESCE(r.ota_source_id, b.ota_source_id)
         WHERE b.property_id = $1
-          AND (r.status = 'CANCELLED' OR COALESCE(b.booking_status, '') = 'CANCELLED' OR ${isReservationTxVoidedSql})
+          AND (r.status = 'CANCELLED' OR UPPER(COALESCE(r.stay_status, '')) IN ('CANCELLED', 'NO_SHOW') OR COALESCE(b.booking_status, '') = 'CANCELLED' OR ${isReservationTxVoidedSql})
           AND (
             (r.check_in::date >= $2::date AND r.check_in::date <= $3::date)
             OR (r.cancelled_at IS NOT NULL AND (r.cancelled_at AT TIME ZONE 'Asia/Jakarta')::date >= $2::date AND (r.cancelled_at AT TIME ZONE 'Asia/Jakarta')::date <= $3::date)
+            OR (r.no_show_at IS NOT NULL AND (r.no_show_at AT TIME ZONE 'Asia/Jakarta')::date >= $2::date AND (r.no_show_at AT TIME ZONE 'Asia/Jakarta')::date <= $3::date)
           )
-        ORDER BY COALESCE(r.cancelled_at, r.check_in) DESC, r.id DESC
+        ORDER BY COALESCE(r.no_show_at, r.cancelled_at, r.check_in) DESC, r.id DESC
         `,
         [propertyId, startDate, endDate]
       ),
@@ -2612,6 +2773,7 @@ export function createReportsRouter(pool: Pool): Router {
                 AND payment_status = 'PAID'
                 AND approval_status = 'APPROVED'
                 AND UPPER(COALESCE(department_code, '')) NOT LIKE '%MAINT%'
+                AND UPPER(COALESCE(department_code, '')) NOT IN ('EN', 'ENGINEERING')
                 AND UPPER(COALESCE(category_code, '')) NOT LIKE '%MAINT%'
             ), 0)::numeric(14,2) AS operating_expenses,
             COALESCE((
@@ -2620,7 +2782,11 @@ export function createReportsRouter(pool: Pool): Router {
                 AND transaction_type = 'EXPENSE'
                 AND payment_status = 'PAID'
                 AND approval_status = 'APPROVED'
-                AND (UPPER(COALESCE(department_code, '')) LIKE '%MAINT%' OR UPPER(COALESCE(category_code, '')) LIKE '%MAINT%')
+                AND (
+                  UPPER(COALESCE(department_code, '')) LIKE '%MAINT%'
+                  OR UPPER(COALESCE(department_code, '')) IN ('EN', 'ENGINEERING')
+                  OR UPPER(COALESCE(category_code, '')) LIKE '%MAINT%'
+                )
             ), 0)::numeric(14,2) AS maintenance_expenses,
             COALESCE((
               SELECT SUM(net_amount) FROM tx_cash

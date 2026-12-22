@@ -4,6 +4,9 @@ import {
   ErrorState,
   EmptyState,
   LaporanDropdown,
+  TablePaginationFooter,
+  paginateRows,
+  type ReportPageSize,
   formatIdr,
   formatNumber,
 } from './laporanUi';
@@ -30,6 +33,8 @@ export const LaporanTabPengeluaran: React.FC<LaporanTabPengeluaranProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [page, setPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<ReportPageSize>(20);
 
   if (loading && !data) return <LoadingState label="Memuat data pengeluaran..." />;
   if (error && !data) return <ErrorState message={error.message} onRetry={onRetry} />;
@@ -73,6 +78,7 @@ export const LaporanTabPengeluaran: React.FC<LaporanTabPengeluaranProps> = ({
 
   const totalTx = filteredItems.length;
   const totalAmount = filteredItems.reduce((s, i) => s + (Number(i.net_amount) || 0), 0);
+  const { paginatedRows, safePage } = paginateRows(filteredItems, page, pageSize);
 
   return (
     <div className="space-y-4">
@@ -82,7 +88,10 @@ export const LaporanTabPengeluaran: React.FC<LaporanTabPengeluaranProps> = ({
           <LaporanDropdown<string>
             value={categoryFilter}
             options={categoryOptions}
-            onChange={setCategoryFilter}
+            onChange={(val) => {
+              setCategoryFilter(val);
+              setPage(1);
+            }}
             variant="primary"
           />
         </div>
@@ -92,7 +101,10 @@ export const LaporanTabPengeluaran: React.FC<LaporanTabPengeluaranProps> = ({
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setPage(1);
+            }}
             placeholder="Cari ID, deskripsi, kategori..."
             className="w-full border border-slate-300 bg-white rounded-lg pl-9 pr-3.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:ring-1 focus:ring-emerald-600"
           />
@@ -170,7 +182,7 @@ export const LaporanTabPengeluaran: React.FC<LaporanTabPengeluaranProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredItems.map((item) => {
+                paginatedRows.map((item) => {
                   const isSelesai = String(item.operational_status).toLowerCase() === 'selesai';
                   return (
                     <tr key={item.id} className="hover:bg-slate-50/80 transition-colors">
@@ -235,9 +247,14 @@ export const LaporanTabPengeluaran: React.FC<LaporanTabPengeluaranProps> = ({
             </tbody>
           </table>
         </div>
-        <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between">
-          <span>Menampilkan {filteredItems.length} dari {allItems.length} data</span>
-        </div>
+        <TablePaginationFooter
+          totalFiltered={filteredItems.length}
+          totalAll={allItems.length}
+          page={safePage}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={setPageSize}
+        />
       </div>
     </div>
   );

@@ -8,15 +8,21 @@ export type MainNavKey =
   | 'Mobile Portal'
   | 'Employee Mobile'
   | 'Laporan'
+  | 'Log Aktivitas'
   | 'Akuntansi'
   | 'Daftar Purchase Order'
+  | 'Voucher Pembayaran'
+  | 'Supplier'
   | 'Master Kamar'
   | 'Master Produk'
   | 'Penerimaan Barang'
   | 'Produk & Inventori'
   | 'Analisis Food Cost'
+  | 'Kalkulator HPP Otomatis'
   | 'Pelanggan'
-  | 'Pengaturan';
+  | 'DOKU'
+  | 'Pengaturan'
+  | 'Pusat Bantuan';
 
 export interface NavItemDef {
   key: MainNavKey | string;

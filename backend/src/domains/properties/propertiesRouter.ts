@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { Pool } from 'pg';
+import { requireAuth } from '../auth/authMiddleware';
 import { seedBaselineStayChargeRules } from '../stayCharges/stayChargeRuleDefaults';
 
 export function createPropertiesRouter(pool: Pool): Router {
@@ -69,7 +70,7 @@ export function createPropertiesRouter(pool: Pool): Router {
   });
 
   // POST /api/properties - Create new property with foundational settings
-  router.post('/', async (req: Request, res: Response) => {
+  router.post('/', requireAuth, async (req: Request, res: Response) => {
     const client = await pool.connect();
     try {
       const {
@@ -205,7 +206,7 @@ export function createPropertiesRouter(pool: Pool): Router {
   });
 
   // PATCH /api/properties/:id - Update property details
-  router.patch('/:id', async (req: Request, res: Response) => {
+  router.patch('/:id', requireAuth, async (req: Request, res: Response) => {
     try {
       const { id } = req.params;
       const { name, property_code, address, phone, timezone, currency, is_active } = req.body;
@@ -260,7 +261,7 @@ export function createPropertiesRouter(pool: Pool): Router {
   });
 
   // DELETE /api/properties/:id - Delete property safely
-  router.delete('/:id', async (req: Request, res: Response) => {
+  router.delete('/:id', requireAuth, async (req: Request, res: Response) => {
     const client = await pool.connect();
     try {
       const { id } = req.params;

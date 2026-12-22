@@ -32,7 +32,7 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
 
   const json = await res.json();
   if (!res.ok || !json.success) {
-    throw new Error(json.error || 'Terjadi kesalahan pada sistem');
+    throw new Error(json.error || json.message || 'Terjadi kesalahan pada sistem');
   }
   return json.data;
 }
@@ -368,6 +368,7 @@ export async function createExpenseTransactionApi(data: {
   recipient_bank_name?: string | null;
   recipient_bank_account?: string | null;
   recipient_bank_holder?: string | null;
+  recipient_email?: string | null;
 }): Promise<TransactionRecord> {
   return await fetchJson<TransactionRecord>(`${API_BASE}/expenses`, {
     method: 'POST',
@@ -393,6 +394,7 @@ export async function updateExpenseTransactionApi(id: number | string, data: {
   recipient_bank_name?: string | null;
   recipient_bank_account?: string | null;
   recipient_bank_holder?: string | null;
+  recipient_email?: string | null;
   actor_name?: string | null;
   actor_user_id?: string | null;
 }): Promise<TransactionRecord> {
@@ -547,7 +549,7 @@ export async function uploadTransactionAttachmentApi(
 
   const json = await res.json();
   if (!res.ok || !json.success) {
-    throw new Error(json.error || 'Gagal mengunggah bukti transaksi');
+    throw new Error(json.error || json.message || 'Gagal mengunggah bukti transaksi');
   }
   return json.data;
 }
@@ -583,6 +585,26 @@ export async function softDeleteTransactionApi(
   });
 }
 
+export async function hardDeleteTransactionApi(
+  id: number | string,
+  payload: {
+    property_id: number;
+    actor_name?: string;
+    actor_user_id?: string | null;
+  }
+): Promise<{
+  deleted_transaction_id: number;
+  deleted_booking_id: number | null;
+  deleted_reservation_ids: number[];
+  deleted_pos_order_ids: number[];
+}> {
+  return await fetchJson(`${API_BASE}/${id}/hard-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function updatePurchaseLifecycleApi(
   id: number | string,
   data: {
@@ -609,7 +631,8 @@ export async function updateExpenseLifecycleApi(
   id: number | string,
   data: {
     property_id: number;
-    action: 'SET_VERIFICATION' | 'SET_WORKFLOW';
+    action: 'SET_VERIFICATION' | 'SET_WORKFLOW' | 'SET_APPROVAL';
+    approval_status?: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | null;
     verification_status?: string | null;
     workflow_status?: string | null;
     reason?: string | null;

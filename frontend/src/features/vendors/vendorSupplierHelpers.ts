@@ -1,5 +1,6 @@
 import type { SupplierEntityType, SupplierStatus } from './vendorSupplierTypes';
 import { normalizeRole } from '../auth/permissions';
+import type { EffectiveAccessResponse } from '../auth/accessControl';
 
 export interface VendorSupplierCapabilities {
   canView: boolean;
@@ -8,7 +9,34 @@ export interface VendorSupplierCapabilities {
   canDelete: boolean;
 }
 
-export function getVendorSupplierCapabilities(roleName?: string | null): VendorSupplierCapabilities {
+export function getVendorSupplierCapabilities(
+  roleName?: string | null,
+  effectiveAccess?: EffectiveAccessResponse | null
+): VendorSupplierCapabilities {
+  if (effectiveAccess?.is_platform_super_admin) {
+    return {
+      canView: true,
+      canCreateEdit: true,
+      canManageStatus: true,
+      canDelete: true,
+    };
+  }
+
+  const supplierAccess = effectiveAccess?.effective?.['Supplier'];
+  if (supplierAccess) {
+    const canView = supplierAccess.view?.allowed === true || supplierAccess.detail?.allowed === true;
+    const canCreate = supplierAccess.create?.allowed === true;
+    const canEdit = supplierAccess.edit?.allowed === true;
+    const canDelete = supplierAccess.delete?.allowed === true;
+
+    return {
+      canView,
+      canCreateEdit: canCreate || canEdit,
+      canManageStatus: canEdit,
+      canDelete,
+    };
+  }
+
   const norm = normalizeRole(roleName);
   switch (norm) {
     case 'Super Admin':

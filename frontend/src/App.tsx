@@ -69,6 +69,7 @@ const HelpCenterWorkspace = lazy(() => import('./features/help/HelpCenterWorkspa
 const ActivityLogWorkspace = lazy(() => import('./features/activityLogs/ActivityLogWorkspace.tsx').then((m) => ({ default: m.ActivityLogWorkspace })));
 import { DokuWorkspace } from './features/doku/DokuWorkspace.tsx';
 const RoomOrderPortal = lazy(() => import('./features/doku/RoomOrderPortal.tsx').then((m) => ({ default: m.RoomOrderPortal })));
+const TableOrderPortal = lazy(() => import('./features/doku/TableOrderPortal.tsx').then((m) => ({ default: m.TableOrderPortal })));
 import {
   InRoomOrderNotificationPopup,
   type InRoomOrderNotificationItem,
@@ -161,8 +162,30 @@ function localDateISO(value: Date | string | undefined) {
 
 function AppContent() {
   const { user, logout, authFetch, effectiveAccess, hasGranularPermission } = useAuth();
-  const [propertyId, setPropertyId] = useState<number | null>(null);
-  const [properties, setProperties] = useState<any[]>([]);
+  const [propertyId, setPropertyId] = useState<number | null>(() => {
+    try {
+      const cached = localStorage.getItem('oak_cached_properties');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0 && parsed[0]?.id) {
+          return Number(parsed[0].id);
+        }
+      }
+    } catch {}
+    return 1;
+  });
+  const [properties, setProperties] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem('oak_cached_properties');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {}
+    return [{ id: 1, name: 'OAK Lawang', code: 'LWG', is_active: true }];
+  });
   const [reservations, setReservations] = useState<any[]>([]);
   const [rooms, setRooms] = useState<any[]>([]);
   const [selectedRes, setSelectedRes] = useState<any>(null);
@@ -888,11 +911,14 @@ function AppContent() {
       .then(d => {
         if (d.status === 'OK' && Array.isArray(d.data)) {
           const list = d.data.filter((p: any) => p.is_active !== false);
-          setProperties(list);
-          if (list.length === 0) {
-            setPropertyId(null);
-          } else if (propertyId === null || !list.some((p: any) => p.id === propertyId)) {
-            setPropertyId(list[0].id);
+          if (list.length > 0) {
+            setProperties(list);
+            try {
+              localStorage.setItem('oak_cached_properties', JSON.stringify(list));
+            } catch {}
+            if (propertyId === null || !list.some((p: any) => p.id === propertyId)) {
+              setPropertyId(list[0].id);
+            }
           }
         }
       })
@@ -1749,7 +1775,6 @@ function AppContent() {
       if (financeData?.status === 'OK') setFinanceSummary(financeData.data || null);
       if (employeesData?.status === 'OK') setEmployees(employeesData.data || []);
       if (payrollData?.status === 'OK') setPayroll(payrollData.data || []);
-      void loadDailyKpisRef.current(targetPropertyId);
       // Warm cache pengaturan pricing POS agar modal POS langsung siap tanpa jeda loading
       void authFetch(`/api/pos/pricing-settings?property_id=${targetPropertyId}`)
         .then((r) => (r.ok ? r.json() : null))
@@ -1899,12 +1924,17 @@ function AppContent() {
     }
   }, [propertyId, authFetch]);
 
+  const fetchInRoomNotificationsRef = useRef<() => Promise<void>>(async () => {});
+  useEffect(() => {
+    fetchInRoomNotificationsRef.current = fetchInRoomNotifications;
+  }, [fetchInRoomNotifications]);
+
   useEffect(() => {
     if (propertyId === null) return;
     void fetchInRoomNotifications();
     const timer = setInterval(() => {
       void fetchInRoomNotifications();
-    }, 5000);
+    }, 30000);
     return () => clearInterval(timer);
   }, [propertyId, fetchInRoomNotifications]);
 
@@ -2898,6 +2928,9 @@ function AppContent() {
           'TransactionUpdated',
         ]);
 
+        let sseDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+        let pendingRoomStatusSync = false;
+
         const handleEvent = (eventName: string, data: any) => {
           console.log(`SSE ${eventName}`, data);
           // COMPLIMENTARY-RT: targeted-only event - must run BEFORE the generic
@@ -2912,15 +2945,14 @@ function AppContent() {
             }
             return;
           }
+          if (eventName === 'DokuPaymentSettled' || eventName === 'PosOrderCreated') {
+            void fetchInRoomNotificationsRef.current();
+          }
           if (!calendarEvents.has(eventName)) {
             return;
           }
-          void fetchDataRef.current();
-          void fetchTransactionReservationsRef.current();
-          void fetchDailyOperationsRef.current();
-          void loadDailyKpisRef.current();
           if (eventName === 'RoomStatusUpdated') {
-            void fetchOperationsData();
+            pendingRoomStatusSync = true;
             try {
               window.dispatchEvent(new CustomEvent('oak:room-status-updated', { detail: data }));
             } catch {
@@ -2939,6 +2971,27 @@ function AppContent() {
           if (eventName === 'TransactionUpdated') {
             setTransactionRefreshVersion((v) => v + 1);
           }
+
+          if (sseDebounceTimer) {
+            clearTimeout(sseDebounceTimer);
+          }
+          sseDebounceTimer = setTimeout(() => {
+            sseDebounceTimer = null;
+            void fetchDataRef.current();
+            const activeMenu = selectedMenuRef.current;
+            if (activeMenu === 'Transaksi') {
+              void fetchTransactionReservationsRef.current();
+            }
+            if (activeMenu === 'Laporan' || activeMenu === 'Akuntansi') {
+              void fetchDailyOperationsRef.current();
+            }
+            if (pendingRoomStatusSync) {
+              pendingRoomStatusSync = false;
+              if (activeMenu === 'Housekeeping' || activeMenu === 'Kalender') {
+                void fetchOperationsData();
+              }
+            }
+          }, 350);
         };
 
         while (true) {
@@ -6514,6 +6567,21 @@ export default function App() {
           }
         >
           <RoomOrderPortal qrToken={decodeURIComponent(m[1])} />
+        </Suspense>
+      );
+    }
+    const mTable = window.location.pathname.match(/^\/order\/table\/([^/?#]+)/i);
+    if (mTable && mTable[1]) {
+      return (
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#072418] flex flex-col items-center justify-center text-white px-4">
+              <div className="w-10 h-10 border-4 border-amber-400 border-t-transparent rounded-full animate-spin mb-4" />
+              <p className="text-sm font-medium tracking-wide text-amber-200">Memuat Menu Restoran OAK...</p>
+            </div>
+          }
+        >
+          <TableOrderPortal qrToken={decodeURIComponent(mTable[1])} />
         </Suspense>
       );
     }

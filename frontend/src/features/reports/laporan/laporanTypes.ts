@@ -77,6 +77,7 @@ export interface RoomSaleRow {
   tax_amount?: number | string;
   attachment_id?: number | null;
   payment_evidence_id?: number | null;
+  ota_voucher_id?: number | null;
   bukti_bayar_path?: string | null;
   reservation_status: string;
   is_complimentary: boolean;
@@ -97,6 +98,11 @@ export interface CancelledBookingRow {
   lost_revenue: number | string;
   booking_channel: string;
   cancel_reason: string;
+  stay_status?: string;
+  is_no_show?: boolean;
+  penalty_amount?: number | string;
+  penalty_mode?: string | null;
+  actor_name?: string | null;
 }
 
 export interface PricingSettingsData {
@@ -248,6 +254,7 @@ export interface PosItemSaleRow {
   guest_segment?: string;
   attachment_id?: number | null;
   payment_evidence_id?: number | null;
+  ota_voucher_id?: number | null;
   bukti_bayar_path?: string | null;
   reservation_id?: number | null;
   is_complimentary: boolean;

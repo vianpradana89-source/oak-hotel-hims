@@ -15,6 +15,7 @@ import type {
   FinancialsData,
 } from './laporanTypes';
 import type { DailyKpiData, DailyOperationsData } from './useDailyOperations';
+import { buildCanonicalPaymentMethodSummary } from './LaporanTabMetodeBayar';
 
 type ExportRow = Array<string | number>;
 
@@ -192,7 +193,9 @@ export function buildLaporanSheets(opts: {
   ];
   if (analytics) {
     for (const r of analytics.room_sales || []) {
-      const totalBiaya = money(r.total_price);
+      const netTotal = money(r.total_price);
+      const disc = money(r.discount_amount);
+      const totalBiaya = r.is_complimentary ? netTotal : netTotal + disc;
       const nights = Math.max(1, Number(r.period_nights ?? r.nights) || 1);
       const isDayUse =
         String(r.stay_type || '').toUpperCase().includes('DAY') ||
@@ -210,8 +213,8 @@ export function buildLaporanSheets(opts: {
         isDayUse ? 'Day Use' : `${nights} malam`,
         totalBiaya,
         roomRate,
-        money(r.discount_amount),
-        money(r.amount_paid),
+        disc,
+        r.is_complimentary ? 0 : money(r.amount_paid) > 0 ? money(r.amount_paid) : netTotal,
         r.reservation_status,
         r.payment_method,
       ]);
@@ -219,15 +222,21 @@ export function buildLaporanSheets(opts: {
   }
   sheets.push({ name: 'Penjualan Kamar', rows: roomSalesRows });
 
-  // Penjualan POS
+  // Penjualan POS & Minibar
   const salesRows: ExportRow[] = [
-    ['Tanggal', 'No. Order', 'Item', 'Kategori', 'Qty', 'Harga', 'Total', 'HPP', 'Metode'],
+    ['Tanggal', 'No. Order', 'Sumber', 'Kamar / Meja', 'Item', 'Kategori', 'Qty', 'Harga', 'Total', 'HPP', 'Metode'],
+  ];
+  const minibarRows: ExportRow[] = [
+    ['Tanggal', 'No. Booking / Ref', 'Kamar', 'Tamu', 'Item Minibar', 'Qty', 'Harga', 'Total', 'HPP', 'Metode'],
   ];
   if (analytics) {
     for (const s of analytics.pos_item_sales || []) {
+      const isMb = String(s.sale_source || '').toUpperCase() === 'MINIBAR';
       salesRows.push([
         s.tx_date,
         s.booking_or_order_no,
+        isMb ? 'Minibar' : 'POS',
+        s.room_or_table || '-',
         s.item_name,
         s.category_name,
         money(s.quantity),
@@ -236,25 +245,41 @@ export function buildLaporanSheets(opts: {
         money(s.total_hpp),
         s.payment_method,
       ]);
+      if (isMb) {
+        minibarRows.push([
+          s.tx_date,
+          s.booking_or_order_no,
+          s.room_or_table || '-',
+          s.customer_name || '-',
+          s.item_name,
+          money(s.quantity),
+          money(s.unit_price),
+          money(s.line_total),
+          money(s.total_hpp),
+          s.payment_method,
+        ]);
+      }
     }
   }
   sheets.push({ name: 'Penjualan', rows: salesRows });
+  sheets.push({ name: 'Penjualan Minibar', rows: minibarRows });
 
   // Metode Bayar
   const methodRows: ExportRow[] = [
-    ['Metode', 'Booking', 'POS', 'Income', 'Purchase', 'Expense', 'Grand Total', 'Grand Count'],
+    ['Metode', 'Booking Kamar', 'POS & Minibar', 'Pemasukan Lain', 'Grand Total Penjualan', 'Transaksi Penjualan', 'Info Pembelian (Keluar)', 'Info Pengeluaran (Keluar)'],
   ];
-  if (financials) {
-    for (const m of financials.payment_method_summary || []) {
+  if (financials || analytics) {
+    const canonicalMethods = buildCanonicalPaymentMethodSummary(financials, analytics);
+    for (const m of canonicalMethods) {
       methodRows.push([
         m.method,
         money(m.booking_total),
         money(m.pos_total),
         money(m.income_total),
-        money(m.purchase_total),
-        money(m.expense_total),
         money(m.grand_total),
         m.grand_count,
+        money(m.purchase_total),
+        money(m.expense_total),
       ]);
     }
   }

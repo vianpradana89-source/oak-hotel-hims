@@ -230,8 +230,35 @@ export interface PropertyLoyaltySettings {
   wa_birthday_message: string;
   wa_followup_message: string;
   wa_database_message: string;
+  wa_ota_review_message?: string;
+  wa_direct_review_message?: string;
+  google_review_link?: string;
+  wa_checkin_reminder_message?: string;
+  wa_gateway_provider?: 'FONNTE' | 'META_API';
+  wa_gateway_token?: string;
+  wa_auto_checkout_review_enabled?: boolean;
+  wa_auto_checkin_welcome_enabled?: boolean;
+  wa_checkin_welcome_message?: string;
   followup_threshold_days: number;
   updated_at?: string;
+}
+
+export interface GuestPosMinibarHistoryItem {
+  id: string;
+  booking_or_order_no: string;
+  tx_date: string;
+  tx_datetime: string;
+  room_or_table: string;
+  item_name: string;
+  category_name: string;
+  sale_source: 'POS' | 'MINIBAR';
+  quantity: number;
+  unit_price: number;
+  discount_amount: number;
+  line_total: number;
+  payment_method: string;
+  payment_status: string;
+  is_complimentary: boolean;
 }
 
 export interface GuestStayStatistics {
@@ -239,6 +266,8 @@ export interface GuestStayStatistics {
   room_nights: number;
   first_stay: string | null;
   last_stay: string | null;
+  room_spend?: number;
+  pos_spend?: number;
   total_spend?: number;
   earned_points?: number;
   bonus_points?: number;
@@ -248,6 +277,7 @@ export interface GuestStayStatistics {
   loyalty_tier?: LoyaltyTierCode;
   loyalty_tier_name?: string;
   tier_discount_pct?: number;
+  pos_minibar_items?: GuestPosMinibarHistoryItem[];
 }
 
 export interface GuestWithStats extends Guest, GuestStayStatistics {}
@@ -321,6 +351,25 @@ export interface GuestCrmDemographics {
   top_cities: GuestCrmCityStat[];
 }
 
+export interface GuestCrmRecentCheckoutReviewItem {
+  reservation_id: number;
+  booking_id: number;
+  booking_code: string;
+  guest_id: number;
+  guest_name: string;
+  guest_phone: string | null;
+  room_number: string | null;
+  room_type_name: string | null;
+  check_in: string;
+  check_out: string;
+  checked_out_at: string | null;
+  channel_type: 'OTA' | 'DIRECT';
+  ota_source_name: string | null;
+  review_platform: string;
+  is_contacted: boolean;
+  contacted_at: string | null;
+}
+
 export interface GuestCrmSummary {
   property_id: number;
   hotel_date: string;
@@ -336,6 +385,7 @@ export interface GuestCrmSummary {
   avg_customer_ltv?: number;
   birthdays_this_month: GuestCrmBirthdayItem[];
   follow_up_candidates: GuestCrmFollowUpItem[];
+  recent_checkout_reviews?: GuestCrmRecentCheckoutReviewItem[];
   demographics?: GuestCrmDemographics;
 }
 

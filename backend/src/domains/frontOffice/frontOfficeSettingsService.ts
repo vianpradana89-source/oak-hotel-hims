@@ -85,53 +85,65 @@ export const DEFAULT_DAY_USE_PRESETS = [
  * Fetch all quick booking rules for property (WALK_IN and OTA)
  */
 export async function getQuickBookingRules(pool: Pool, propertyId: number) {
-  const result = await pool.query<QuickBookingRuleRow>(
-    `SELECT id, property_id, channel_type, field_key, field_mode, created_by, created_at, updated_by, updated_at
-     FROM property_quick_booking_rules
-     WHERE property_id = $1
-     ORDER BY channel_type ASC, id ASC`,
-    [propertyId]
-  );
-
   const walkIn: Record<string, FieldMode> = { ...DEFAULT_WALK_IN_RULES };
   const ota: Record<string, FieldMode> = { ...DEFAULT_OTA_RULES };
 
-  if (result.rows.length > 0) {
-    for (const r of result.rows) {
-      if (r.channel_type === 'WALK_IN') {
-        walkIn[r.field_key] = r.field_mode;
-      } else if (r.channel_type === 'OTA') {
-        ota[r.field_key] = r.field_mode;
+  try {
+    const result = await pool.query<QuickBookingRuleRow>(
+      `SELECT id, property_id, channel_type, field_key, field_mode, created_by, created_at, updated_by, updated_at
+       FROM property_quick_booking_rules
+       WHERE property_id = $1
+       ORDER BY channel_type ASC, id ASC`,
+      [propertyId]
+    );
+
+    if (result.rows.length > 0) {
+      for (const r of result.rows) {
+        if (r.channel_type === 'WALK_IN') {
+          walkIn[r.field_key] = r.field_mode;
+        } else if (r.channel_type === 'OTA') {
+          ota[r.field_key] = r.field_mode;
+        }
+      }
+    } else {
+      // Seed defaults for property if none exist
+      for (const [key, mode] of Object.entries(DEFAULT_WALK_IN_RULES)) {
+        await pool.query(
+          `INSERT INTO property_quick_booking_rules (property_id, channel_type, field_key, field_mode)
+           VALUES ($1, 'WALK_IN', $2, $3)
+           ON CONFLICT (property_id, channel_type, field_key) DO NOTHING`,
+          [propertyId, key, mode]
+        ).catch(() => {});
+      }
+      for (const [key, mode] of Object.entries(DEFAULT_OTA_RULES)) {
+        await pool.query(
+          `INSERT INTO property_quick_booking_rules (property_id, channel_type, field_key, field_mode)
+           VALUES ($1, 'OTA', $2, $3)
+           ON CONFLICT (property_id, channel_type, field_key) DO NOTHING`,
+          [propertyId, key, mode]
+        ).catch(() => {});
       }
     }
-  } else {
-    // Seed defaults for property if none exist
-    for (const [key, mode] of Object.entries(DEFAULT_WALK_IN_RULES)) {
-      await pool.query(
-        `INSERT INTO property_quick_booking_rules (property_id, channel_type, field_key, field_mode)
-         VALUES ($1, 'WALK_IN', $2, $3)
-         ON CONFLICT (property_id, channel_type, field_key) DO NOTHING`,
-        [propertyId, key, mode]
-      );
-    }
-    for (const [key, mode] of Object.entries(DEFAULT_OTA_RULES)) {
-      await pool.query(
-        `INSERT INTO property_quick_booking_rules (property_id, channel_type, field_key, field_mode)
-         VALUES ($1, 'OTA', $2, $3)
-         ON CONFLICT (property_id, channel_type, field_key) DO NOTHING`,
-        [propertyId, key, mode]
-      );
-    }
-  }
 
-  return {
-    property_id: propertyId,
-    rules: {
-      WALK_IN: walkIn,
-      OTA: ota
-    },
-    raw: result.rows
-  };
+    return {
+      property_id: propertyId,
+      rules: {
+        WALK_IN: walkIn,
+        OTA: ota
+      },
+      raw: result.rows
+    };
+  } catch (err) {
+    console.warn('[getQuickBookingRules] fallback to default rules:', err);
+    return {
+      property_id: propertyId,
+      rules: {
+        WALK_IN: walkIn,
+        OTA: ota
+      },
+      raw: []
+    };
+  }
 }
 
 /**

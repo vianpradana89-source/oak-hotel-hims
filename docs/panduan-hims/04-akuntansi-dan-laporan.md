@@ -275,6 +275,9 @@ Di bilah atas modul Laporan terdapat kendali utama:
    - `Custom Tanggal`: Memilih rentang tanggal bebas melalui kalender (misal: untuk audit libur lebaran/akhir tahun).
 2. **Tombol Segarkan**: Mengambil pembaruan data terbaru langsung dari server tanpa perlu me-reload seluruh browser.
 3. **Tombol Export Excel**: Mengunduh seluruh data dari semua tab ke dalam satu berkas lembar kerja spreadsheet Excel (`.xls`) resmi berformat rapi untuk diolah lebih lanjut oleh Finance/Owner.
+4. **Paginasi Otomatis Tabel Laporan (`20 / halaman`, `50 / halaman`, `100 / halaman`, `Semua`)**:
+   - Di bagian bawah setiap tabel rincian pada tab **Penjualan**, **Pembelian**, **Pemasukan**, **Pengeluaran**, serta sub-tampilan **Akuntansi** (**Piutang**, **Data PPN**, **Data Service Charge**, **Jurnal**, **Hutang**, **Aset**), terdapat navigasi nomor halaman (`< 1 2 ... >`) dan pemilih jumlah baris per halaman (`20 / halaman`, `50 / halaman`, `100 / halaman`, atau `Semua`).
+   - Fitur ini menjaga tampilan browser tetap cepat dan ringan meskipun rentang periode yang dipilih mencakup ribuan transaksi, sementara kartu ringkasan total di bagian atas tabel tetap menghitung nilai keseluruhan dari seluruh data yang difilter secara utuh.
 
 ---
 

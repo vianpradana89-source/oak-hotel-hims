@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import { verifyToken, isPlatformSuperAdmin, type AuthUserPayload } from './authService';
+import { getUserOverridePermissionSets } from '../settings/accessControlService';
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUserPayload;
@@ -234,10 +235,36 @@ export async function hasPermission(
   const db = clientOrPool || resolvePool();
   if (!db) return false;
 
+  if (user.id) {
+    const activeCheck = await db.query(
+      `SELECT is_active, account_status FROM users WHERE id = $1 LIMIT 1`,
+      [user.id]
+    );
+    if (
+      activeCheck.rows.length === 0 ||
+      activeCheck.rows[0].is_active === false ||
+      activeCheck.rows[0].account_status === 'DISABLED'
+    ) {
+      return false;
+    }
+  }
+
   if (normalizeRoleName(user.role) === 'Super Admin' && await isPlatformSuperAdmin(db, user.id)) {
     return true;
   }
 
+  // 1. Check per-user permission overrides (Hak Akses Pengguna) first
+  if (user.id) {
+    const overrides = await getUserOverridePermissionSets(db, Number(user.id), user.property_id ? Number(user.property_id) : null);
+    if (overrides.allowed.has(permissionKey)) {
+      return true;
+    }
+    if (overrides.denied.has(permissionKey)) {
+      return false;
+    }
+  }
+
+  // 2. Fall back to role-level permissions (Hak Akses Role)
   if (user.role_id) {
     const res = await db.query(
       `SELECT rp.granted

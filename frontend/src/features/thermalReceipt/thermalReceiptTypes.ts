@@ -7,12 +7,22 @@
 
 // ─── Data Sources ────────────────────────────────────────────────────────────
 
+export interface ThermalChargeLineItem {
+  id?: number;
+  label: string;
+  amount: number;
+}
+
 export interface FolioFinancials {
   total_price: number;
   amount_paid: number;
   applied_deposit: number;
   remaining_balance: number;
   payment_status: 'UNPAID' | 'PARTIAL' | 'PAID';
+  room_charge?: number;
+  additional_charges?: ThermalChargeLineItem[];
+  discount_amount?: number;
+  stay_type?: string | null;
 }
 
 export interface ThermalDeposit {

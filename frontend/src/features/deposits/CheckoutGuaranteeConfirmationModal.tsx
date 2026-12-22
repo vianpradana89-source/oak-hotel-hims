@@ -517,24 +517,35 @@ export const CheckoutGuaranteeConfirmationModal: React.FC<CheckoutGuaranteeConfi
           <p>
             Apakah Anda yakin ingin memproses check-out untuk Kamar <strong className="font-semibold text-stone-900">{roomNumber}</strong> ({guestName})?
           </p>
-          {Number(decision.totalCharges ?? 0) > 0 && (
-            <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200 space-y-1">
-              <div className="flex justify-between">
-                <span className="text-stone-500">Total Tagihan:</span>
-                <strong className="text-stone-800">Rp {new Intl.NumberFormat('id-ID').format(Number(decision.totalCharges ?? 0))}</strong>
-              </div>
-              {Number(decision.appliedDeposit ?? 0) > 0 && (
-                <div className="flex justify-between">
-                  <span className="text-stone-500">Deposit Diterapkan:</span>
-                  <span className="text-emerald-700 font-semibold">- Rp {new Intl.NumberFormat('id-ID').format(Number(decision.appliedDeposit ?? 0))}</span>
-                </div>
-              )}
-              <div className="flex justify-between border-t border-stone-200 pt-1 mt-1">
-                <span className="text-stone-500">Sisa Pembayaran:</span>
-                <strong className="text-emerald-700 font-semibold">Rp 0</strong>
-              </div>
+          <div className="p-3 bg-emerald-50/80 rounded-xl border border-emerald-200/80 space-y-2 text-xs">
+            <div className="flex items-center justify-between pb-2 border-b border-emerald-200/60">
+              <span className="text-emerald-900 font-semibold flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span>
+                Status Pembayaran:
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 shadow-2xs flex items-center gap-1">
+                <span>✓</span> LUNAS (Rp 0)
+              </span>
             </div>
-          )}
+            {Number(decision.totalCharges ?? 0) > 0 && (
+              <div className="space-y-1 text-stone-600">
+                <div className="flex justify-between">
+                  <span className="text-stone-500">Total Transaksi Kamar & Ekstra:</span>
+                  <strong className="text-stone-800 font-mono">Rp {new Intl.NumberFormat('id-ID').format(Number(decision.totalCharges ?? 0))}</strong>
+                </div>
+                {Number(decision.appliedDeposit ?? 0) > 0 && (
+                  <div className="flex justify-between text-emerald-700">
+                    <span>Deposit Diterapkan:</span>
+                    <span className="font-semibold font-mono">- Rp {new Intl.NumberFormat('id-ID').format(Number(decision.appliedDeposit ?? 0))}</span>
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="flex justify-between items-center pt-1.5 border-t border-emerald-200/60 text-emerald-950 font-semibold">
+              <span className="text-emerald-900">Sisa Tagihan (Wajib Bayar):</span>
+              <strong className="text-emerald-700 font-bold font-mono text-sm">Rp 0</strong>
+            </div>
+          </div>
         </div>
       </Modal>
     );
@@ -553,18 +564,10 @@ export const CheckoutGuaranteeConfirmationModal: React.FC<CheckoutGuaranteeConfi
         closeOnEscape={submitting ? false : undefined}
         closeOnCloseClick={submitting ? false : undefined}
         footer={
-          <div className="flex gap-2">
+          <div className="flex items-center justify-end gap-3 w-full">
             <button
               type="button"
-              className="btn btn-ghost text-xs"
-              onClick={handleModalClose}
-              disabled={submitting}
-            >
-              Batal
-            </button>
-            <button
-              type="button"
-              className="btn btn-warning text-xs"
+              className="px-4 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
               onClick={() => onOpenGuaranteeSection?.(reservationId ?? 0)}
               disabled={submitting}
             >
@@ -572,7 +575,7 @@ export const CheckoutGuaranteeConfirmationModal: React.FC<CheckoutGuaranteeConfi
             </button>
             <button
               type="button"
-              className="btn btn-primary text-xs"
+              className="px-4 py-2 rounded-xl bg-[#123524] hover:bg-[#194731] text-white font-semibold text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-50"
               onClick={handleCheckout}
               disabled={submitting}
             >
@@ -612,18 +615,10 @@ export const CheckoutGuaranteeConfirmationModal: React.FC<CheckoutGuaranteeConfi
         closeOnEscape={submitting ? false : undefined}
         closeOnCloseClick={submitting ? false : undefined}
         footer={
-          <div className="flex gap-2">
+          <div className="flex items-center justify-end gap-3 w-full">
             <button
               type="button"
-              className="btn btn-ghost text-xs"
-              onClick={handleModalClose}
-              disabled={submitting}
-            >
-              Batal
-            </button>
-            <button
-              type="button"
-              className="btn btn-warning text-xs"
+              className="px-4 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
               onClick={() => onOpenGuaranteeSection?.(reservationId ?? 0)}
               disabled={submitting}
             >
@@ -631,7 +626,7 @@ export const CheckoutGuaranteeConfirmationModal: React.FC<CheckoutGuaranteeConfi
             </button>
             <button
               type="button"
-              className="btn btn-primary text-xs"
+              className="px-4 py-2 rounded-xl bg-[#123524] hover:bg-[#194731] text-white font-semibold text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-50"
               onClick={handleCheckout}
               disabled={submitting}
             >
@@ -669,18 +664,10 @@ export const CheckoutGuaranteeConfirmationModal: React.FC<CheckoutGuaranteeConfi
         closeOnEscape={submitting ? false : undefined}
         closeOnCloseClick={submitting ? false : undefined}
         footer={
-          <div className="flex gap-2">
+          <div className="flex items-center justify-end gap-3 w-full">
             <button
               type="button"
-              className="btn btn-ghost text-xs"
-              onClick={handleModalClose}
-              disabled={submitting}
-            >
-              Batal
-            </button>
-            <button
-              type="button"
-              className="btn btn-warning text-xs"
+              className="px-4 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
               onClick={() => onOpenGuaranteeSection?.(reservationId ?? 0)}
               disabled={submitting}
             >
@@ -688,7 +675,7 @@ export const CheckoutGuaranteeConfirmationModal: React.FC<CheckoutGuaranteeConfi
             </button>
             <button
               type="button"
-              className="btn btn-primary text-xs"
+              className="px-4 py-2 rounded-xl bg-[#123524] hover:bg-[#194731] text-white font-semibold text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-50"
               onClick={handleCheckout}
               disabled={submitting}
             >

@@ -3,7 +3,7 @@ export type TransactionStatus = 'POSTED' | 'VOIDED' | 'REVERSED' | 'CORRECTED';
 export type VerificationStatus = 'UNVERIFIED' | 'VERIFIED' | 'REJECTED';
 export type ReceivingStatus = 'BELUM_DITERIMA' | 'DITERIMA_SEBAGIAN' | 'DITERIMA' | 'DITERIMA_LENGKAP';
 export type AttachmentPurpose = 'RECEIPT' | 'PAYMENT_PROOF' | 'INVOICE' | 'OTHER';
-export type DepartmentCode = 'FRONT_OFFICE' | 'HOUSEKEEPING' | 'FNB' | 'MAINTENANCE' | 'ADMIN' | 'HRD' | 'GENERAL';
+export type DepartmentCode = 'FRONT_OFFICE' | 'HOUSEKEEPING' | 'FNB' | 'MAINTENANCE' | 'ADMIN' | 'HRD' | 'GENERAL' | (string & {});
 
 export type PurchaseApprovalStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
 
@@ -11,7 +11,7 @@ export type PurchaseApprovalStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED
 export type PurchaseLifecycleAction = 'SET_RECEIVING' | 'SET_VERIFICATION' | 'SET_WORKFLOW' | 'SET_APPROVAL' | 'ARCHIVE' | 'UNARCHIVE';
 
 /** EXPENSE-1C: canonical lifecycle action for inline expense controls. */
-export type ExpenseLifecycleAction = 'SET_VERIFICATION' | 'SET_WORKFLOW';
+export type ExpenseLifecycleAction = 'SET_VERIFICATION' | 'SET_WORKFLOW' | 'SET_APPROVAL';
 
 export type SupplierEntityType = 'SUPPLIER' | 'VENDOR' | 'BOTH';
 export type SupplierStatus = 'ACTIVE' | 'INACTIVE' | 'BLACKLISTED';
@@ -171,11 +171,25 @@ export interface TransactionRecord {
   supplier_bank_name?: string | null;
   supplier_bank_account?: string | null;
   supplier_bank_holder?: string | null;
+  supplier_email?: string | null;
   supplier_address?: string | null;
+  invoice_attachment?: {
+    id: number;
+    file_path?: string;
+    original_name?: string;
+    file_name?: string;
+    mime_type?: string;
+  } | null;
+  payment_proof_attachment?: {
+    id: number;
+    file_path: string;
+    original_name?: string;
+  } | null;
   /** EXPENSE-1B: recipient bank snapshot (manual per-transaction, independent of Supplier Master) */
   recipient_bank_name?: string | null;
   recipient_bank_account?: string | null;
   recipient_bank_holder?: string | null;
+  recipient_email?: string | null;
   /** EXPENSE-1B: expense operational workflow (PROSES/SELESAI). NULL for non-expense. */
   expense_workflow_status?: string | null;
   approval_status?: PurchaseApprovalStatus | null;
@@ -609,9 +623,32 @@ export function mapToOperationalStatus(tx: {
   }
 
   const type = String(tx.transaction_type || '').toUpperCase();
+  if (type === 'EXPENSE') {
+    if (String((tx as any).approval_status || '').toUpperCase() === 'REJECTED') {
+      return {
+        label: 'Ditolak / Batal',
+        group: 'BATAL',
+        badgeClass: 'bg-rose-50 text-rose-700 border-rose-200'
+      };
+    }
+    if (String((tx as any).expense_workflow_status || '').toUpperCase() === 'SELESAI') {
+      return {
+        label: 'Selesai',
+        group: 'SELESAI',
+        badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200'
+      };
+    }
+    return {
+      label: 'Proses',
+      group: 'PROSES',
+      badgeClass: 'bg-amber-50 text-amber-700 border-amber-200'
+    };
+  }
   if (type === 'PURCHASE') {
     const recStatus = String(tx.receiving_status || '').toUpperCase();
-    if (['DITERIMA', 'DITERIMA_LENGKAP'].includes(recStatus)) {
+    const verStatus = String((tx as any).verification_status || '').toUpperCase();
+    const wfStatus = String((tx as any).purchase_workflow_status || '').toUpperCase();
+    if (['DITERIMA', 'DITERIMA_LENGKAP'].includes(recStatus) || verStatus === 'VERIFIED' || wfStatus === 'SELESAI') {
       return {
         label: 'Selesai',
         group: 'SELESAI',

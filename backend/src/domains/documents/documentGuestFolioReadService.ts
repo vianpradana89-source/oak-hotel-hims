@@ -1083,6 +1083,8 @@ export async function getDocumentGuestFolio(
     const applyCommercialDiscount = shouldApplyPostedCommercialDiscount({
       roomChargePosted,
       persistedSubtotal: Number(row.persisted_subtotal || 0),
+      persistedTotalPrice: Number(row.persisted_total_price || 0),
+      persistedDiscountAmount: Number(row.discount_amount || 0),
     });
 
     // 8. Build Reconciled Charge, Discount, Adjustment, Payment, and Deposit-Apply Lines
@@ -1890,7 +1892,7 @@ export async function getDocumentGuestFolio(
       data: {
         property: {
           id: Number(propRow.id),
-          name: propRow.name || 'OAK Hotel',
+          name: propRow.name || 'OAK LAWANG',
           property_code: propRow.property_code ? String(propRow.property_code) : null,
           address: propRow.address ? String(propRow.address) : null,
           phone: propRow.phone ? String(propRow.phone) : null,
@@ -2014,7 +2016,7 @@ export async function getDocumentGuestFolio(
 
         print_metadata: {
           property_id: Number(propRow.id),
-          property_name: propRow.name || 'OAK Hotel',
+          property_name: propRow.name || 'OAK LAWANG',
           property_code: propRow.property_code ? String(propRow.property_code) : null,
           property_address: propRow.address ? String(propRow.address) : null,
           property_phone: propRow.phone ? String(propRow.phone) : null,

@@ -472,9 +472,11 @@ const handleConfirmRoomCharge = useCallback(async () => {
                     .join(', ')
                 : 'Detail item tidak tersedia';
             const methodLabel =
-              statusUpper === 'PAID'
+              statusUpper === 'PAID' || statusUpper === 'COMPLETED' || statusUpper === 'CLOSED' || statusUpper === 'POSTED'
                 ? (order.payment_method
-                    ? String(order.payment_method).charAt(0).toUpperCase() + String(order.payment_method).slice(1).toLowerCase()
+                    ? (String(order.payment_method).toUpperCase() === 'QRIS'
+                        ? 'QRIS'
+                        : String(order.payment_method).charAt(0).toUpperCase() + String(order.payment_method).slice(1).toLowerCase())
                     : 'Cash')
                 : statusUpper === 'BILLED_TO_ROOM'
                   ? 'Tagihan Kamar'
@@ -533,11 +535,15 @@ const handleConfirmRoomCharge = useCallback(async () => {
                   </span>
                 </div>
 
-                {/* Baris 2: Tanggal & Informasi Meja / Tamu */}
+                {/* Baris 2: Tanggal & Informasi Kamar / Meja / Tamu */}
                 <div className="text-[11px] text-stone-500">
                   {order.created_at ? formatDate(order.created_at) : '—'}
                   {' · '}
-                  {order.table_number ? `Meja ${order.table_number}` : 'Takeaway'}
+                  {roomNumber
+                    ? `Kamar ${roomNumber}`
+                    : order.table_number && !/^walk[\s_-]*in$/i.test(order.table_number.trim())
+                    ? `Meja ${order.table_number}`
+                    : 'Takeaway'}
                   {order.guest_name ? ` · ${order.guest_name}` : ''}
                 </div>
 

@@ -21,6 +21,7 @@ import {
   toggleCustomCategory,
   voidTransaction,
   softDeleteTransaction,
+  hardDeleteTransaction,
   reconcileHistoricalTransactions,
   addTransactionAttachment,
   deleteTransactionAttachment,
@@ -78,16 +79,61 @@ export function createTransactionsRouter(pool: Pool): Router {
 
   /**
    * GET /api/transactions/categories
-   * Returns list of transaction categories (system + active custom) and departments for UI dropdowns.
+   * Returns list of transaction categories (system + active custom) and HRD departments for UI dropdowns.
    */
   router.get('/categories', async (req: Request, res: Response) => {
     try {
       const propertyId = Number(req.query.property_id || (req as any).propertyId || 1);
+
+      let activeDepartments: Array<{ id?: number; code: string; name: string }> = DEPARTMENTS;
+      try {
+        const hrDeptRes = await pool.query(
+          `SELECT id, code, name
+             FROM hr_departments
+            WHERE property_id = $1
+              AND is_active = TRUE
+              AND COALESCE(is_test_data, FALSE) = FALSE
+            ORDER BY sort_order ASC, name ASC, id ASC`,
+          [propertyId]
+        );
+        if ((hrDeptRes.rowCount ?? 0) > 0) {
+          activeDepartments = hrDeptRes.rows.map((r: any) => ({
+            id: Number(r.id),
+            code: String(r.code),
+            name: String(r.name),
+          }));
+        }
+      } catch (_deptErr) {
+        // Fallback to static DEPARTMENTS if hr_departments table is unavailable
+      }
+
+      const legacyToHrMap: Record<string, string> = {
+        FRONT_OFFICE: 'FO',
+        HOUSEKEEPING: 'HK',
+        FNB: 'FB',
+        MAINTENANCE: 'EN',
+        ADMIN: 'FA',
+        HRD: 'HR',
+        GENERAL: 'GA',
+      };
+
+      const resolveDeptCode = (rawCode?: string | null): string => {
+        const code = String(rawCode || 'GENERAL').trim().toUpperCase();
+        if (activeDepartments.some((d) => d.code.toUpperCase() === code)) {
+          return activeDepartments.find((d) => d.code.toUpperCase() === code)!.code;
+        }
+        const mapped = legacyToHrMap[code];
+        if (mapped && activeDepartments.some((d) => d.code.toUpperCase() === mapped)) {
+          return activeDepartments.find((d) => d.code.toUpperCase() === mapped)!.code;
+        }
+        return rawCode || activeDepartments[0]?.code || 'GENERAL';
+      };
+
       const systemCategories = Object.entries(TRANSACTION_CATEGORIES).map(([code, meta]) => ({
         code,
         name: meta.name,
         type: meta.type,
-        default_department: meta.defaultDept,
+        default_department: resolveDeptCode(meta.defaultDept),
         allow_manual: meta.allowManual,
         is_custom: false,
         is_active: true
@@ -100,7 +146,7 @@ export function createTransactionsRouter(pool: Pool): Router {
           code: c.code,
           name: c.name,
           type: c.transaction_type as TransactionType,
-          default_department: c.department_code,
+          default_department: resolveDeptCode(c.department_code),
           allow_manual: true,
           is_custom: true,
           is_active: true
@@ -110,7 +156,7 @@ export function createTransactionsRouter(pool: Pool): Router {
         success: true,
         data: {
           categories: [...systemCategories, ...customCategories],
-          departments: DEPARTMENTS
+          departments: activeDepartments
         }
       });
     } catch (err: any) {
@@ -367,6 +413,10 @@ export function createTransactionsRouter(pool: Pool): Router {
         source_reference: req.body.source_reference,
         is_paid: req.body.is_paid !== false,
         notes: req.body.notes,
+        recipient_bank_name: req.body.recipient_bank_name || null,
+        recipient_bank_account: req.body.recipient_bank_account || null,
+        recipient_bank_holder: req.body.recipient_bank_holder || null,
+        recipient_email: req.body.recipient_email || null,
         actor_name: req.body.actor_name || (req as any).user?.name || 'Staff',
         actor_user_id: req.body.actor_user_id || (req as any).user?.id || null
       });
@@ -441,10 +491,20 @@ export function createTransactionsRouter(pool: Pool): Router {
       // For non-PURCHASE, retain legacy verify path without workflow side-effects.
       const txCheck = await getTransactionById(pool, propertyId, id).catch(() => null);
       const isPurchase = txCheck?.transaction_type === 'PURCHASE';
+      const isExpense = txCheck?.transaction_type === 'EXPENSE';
 
       let updated: any;
       if (isPurchase) {
         updated = await executePurchaseLifecycle(pool, id, {
+          property_id: propertyId,
+          action: 'SET_VERIFICATION',
+          verification_status,
+          reason: verification_note ? String(verification_note).trim() : null,
+          actor_name: actor_name || (req as any).user?.name || 'Supervisor',
+          actor_user_id: actor_user_id || (req as any).user?.id || null,
+        });
+      } else if (isExpense) {
+        updated = await executeExpenseLifecycle(pool, id, {
           property_id: propertyId,
           action: 'SET_VERIFICATION',
           verification_status,
@@ -607,6 +667,7 @@ export function createTransactionsRouter(pool: Pool): Router {
 
        const id = req.params.id;
        const action = req.body?.action;
+       const approvalStatus = req.body?.approval_status;
        const verificationStatus = req.body?.verification_status;
        const workflowStatus = req.body?.workflow_status;
        const reason = req.body?.reason ? String(req.body.reason).trim() : null;
@@ -620,6 +681,7 @@ export function createTransactionsRouter(pool: Pool): Router {
        const updated = await executeExpenseLifecycle(pool, id, {
          property_id: scoped.propertyId,
          action,
+         approval_status: approvalStatus,
          verification_status: verificationStatus,
          workflow_status: workflowStatus,
          reason,
@@ -797,22 +859,41 @@ export function createTransactionsRouter(pool: Pool): Router {
         scoped.attachment.storage_path,
         TRANSACTION_ATTACHMENT_UPLOAD_DIR
       );
-      if (!safePath || !fs.existsSync(safePath)) {
-        return res.status(404).json({
-          status: 'ERROR',
-          code: 'FILE_NOT_FOUND',
-          message: 'File lampiran tidak ditemukan.'
-        });
-      }
 
       const mimeType = scoped.attachment.mime_type || 'application/octet-stream';
       const downloadName = scoped.attachment.original_name || scoped.attachment.file_name || 'attachment';
-      res.setHeader('Content-Type', mimeType);
-      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadName)}"`);
-      res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Expires', '0');
-      return res.sendFile(safePath);
+
+      if (safePath && fs.existsSync(safePath)) {
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadName)}"`);
+        res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+        return res.sendFile(safePath);
+      }
+
+      if (scoped.attachment.file_data && Buffer.isBuffer(scoped.attachment.file_data)) {
+        if (safePath) {
+          try {
+            fs.mkdirSync(TRANSACTION_ATTACHMENT_UPLOAD_DIR, { recursive: true });
+            fs.writeFileSync(safePath, scoped.attachment.file_data);
+          } catch {
+            // non-fatal cache write
+          }
+        }
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloadName)}"`);
+        res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+        return res.send(scoped.attachment.file_data);
+      }
+
+      return res.status(404).json({
+        status: 'ERROR',
+        code: 'FILE_NOT_FOUND',
+        message: 'File lampiran tidak ditemukan. Silakan unggah ulang bukti bayar.'
+      });
     } catch (err: any) {
       const statusCode = err.statusCode || 500;
       return res.status(statusCode).json({
@@ -847,6 +928,14 @@ export function createTransactionsRouter(pool: Pool): Router {
         const purpose: AttachmentPurpose = req.body.attachment_purpose || 'RECEIPT';
 
         const storagePath = `/uploads/transactions/${req.file.filename}`;
+        let fileData: Buffer | null = null;
+        try {
+          if (req.file.path && fs.existsSync(req.file.path)) {
+            fileData = fs.readFileSync(req.file.path);
+          }
+        } catch {
+          // ignore cache read failure
+        }
 
         const createdAttachment = await addTransactionAttachment(pool, propertyId, transactionId, {
           fileName: req.file.filename,
@@ -855,7 +944,8 @@ export function createTransactionsRouter(pool: Pool): Router {
           fileSize: req.file.size,
           storagePath,
           uploadedBy: actorName,
-          attachmentPurpose: purpose
+          attachmentPurpose: purpose,
+          fileData,
         });
 
         return res.status(201).json({
@@ -969,6 +1059,42 @@ export function createTransactionsRouter(pool: Pool): Router {
       });
     }
   });
+
+  /**
+   * POST / DELETE /api/transactions/:id/hard-delete
+   * Permanently deletes a transaction (and its underlying booking/reservation/POS/folio records)
+   * so it disappears completely from Pusat Transaksi, Kalender, and Laporan.
+   */
+  const handleHardDelete = async (req: Request, res: Response) => {
+    try {
+      const propertyId = Number(req.body?.property_id || req.query?.property_id || (req as any).propertyId);
+      if (!propertyId || Number.isNaN(propertyId) || propertyId <= 0) {
+        return res.status(400).json({ success: false, error: 'property_id wajib diisi dan harus valid' });
+      }
+      const id = req.params.id;
+      const actorName = req.body?.actor_name || req.query?.actor_name || (req as any).user?.full_name || (req as any).user?.name || 'Staff';
+      const actorUserId = req.body?.actor_user_id || req.query?.actor_user_id || (req as any).user?.id || null;
+
+      const result = await hardDeleteTransaction(pool, propertyId, id, {
+        actorName: String(actorName),
+        actorUserId,
+      });
+
+      return res.json({
+        success: true,
+        message: 'Transaksi berhasil dihapus permanen',
+        data: result,
+      });
+    } catch (err: any) {
+      return res.status(err.statusCode || 500).json({
+        success: false,
+        code: err.code || undefined,
+        error: err.message || 'Gagal menghapus transaksi secara permanen',
+      });
+    }
+  };
+  router.post('/:id/hard-delete', handleHardDelete);
+  router.delete('/:id/hard-delete', handleHardDelete);
 
   /**
    * POST /api/transactions/reconcile
@@ -1085,6 +1211,7 @@ export function createTransactionsRouter(pool: Pool): Router {
         recipient_bank_name: body.recipient_bank_name || null,
         recipient_bank_account: body.recipient_bank_account || null,
         recipient_bank_holder: body.recipient_bank_holder || null,
+        recipient_email: body.recipient_email || null,
         actor_name: actorName,
         actor_user_id: actorUserId,
       });

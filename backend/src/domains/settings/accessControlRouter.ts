@@ -71,10 +71,19 @@ function parseAccessGrid(raw: any): AccessGrid {
   const grid: AccessGrid = {};
   for (const resource of ACCESS_RESOURCES) {
     const requested = raw?.[resource.key];
+    const viewVal = requested?.view === true;
+    const editVal = requested?.edit === true;
+    const deleteVal = requested?.delete === true;
+
     grid[resource.key] = {
-      view: requested?.view === true,
-      edit: requested?.edit === true,
-      delete: requested?.delete === true,
+      view: viewVal,
+      detail: requested?.detail !== undefined ? requested.detail === true : viewVal,
+      create: requested?.create !== undefined ? requested.create === true : editVal,
+      edit: editVal,
+      delete: deleteVal,
+      export: requested?.export !== undefined ? requested.export === true : viewVal,
+      import: requested?.import !== undefined ? requested.import === true : editVal,
+      approve: requested?.approve !== undefined ? requested.approve === true : editVal,
     };
   }
   return grid;
@@ -116,6 +125,20 @@ export function createAccessControlRouter(pool: Pool): Router {
         throw Object.assign(new Error('Akun tidak terkait properti yang valid.'), {
           statusCode: 403,
           code: 'PROPERTY_SCOPE_REQUIRED',
+        });
+      }
+      const activeRes = await pool.query(
+        `SELECT is_active, account_status FROM users WHERE id = $1 LIMIT 1`,
+        [Number(req.user?.id)]
+      );
+      if (
+        activeRes.rows.length === 0 ||
+        activeRes.rows[0].is_active === false ||
+        activeRes.rows[0].account_status === 'DISABLED'
+      ) {
+        throw Object.assign(new Error('Akun pengguna tidak aktif atau telah dinonaktifkan.'), {
+          statusCode: 401,
+          code: 'USER_INACTIVE',
         });
       }
       const effective = await resolveEffectiveAccess(pool, propertyId, Number(req.user?.id));

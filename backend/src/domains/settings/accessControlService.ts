@@ -2,88 +2,261 @@ import type { Pool, PoolClient } from 'pg';
 import { isPlatformSuperAdmin } from '../auth/authService';
 import { AVAILABLE_MENUS, type MenuDefinition } from './rolePermissionsService';
 
-export type AccessAction = 'view' | 'edit' | 'delete';
+export type AccessAction = 'view' | 'detail' | 'create' | 'edit' | 'delete' | 'export' | 'import' | 'approve';
 export type AccessEffect = 'ALLOW' | 'DENY';
 export type AccessSource = 'PLATFORM_SUPER_ADMIN' | 'USER_OVERRIDE' | 'ROLE_DEFAULT' | 'DEFAULT_DENY';
 
-export const ACCESS_ACTIONS: AccessAction[] = ['view', 'edit', 'delete'];
+export const ACCESS_ACTIONS: AccessAction[] = ['view', 'detail', 'create', 'edit', 'delete', 'export', 'import', 'approve'];
 
 export const PLATFORM_SUPER_ADMIN_ROLE_NAME = 'Super Admin';
 
 /**
- * Canonical View/Edit/Delete mapping.
+ * Canonical Action mapping across all navigation resources & approvals.
  *
  * The navigation resource list is NOT redefined here: it is taken from
  * AVAILABLE_MENUS. This table only declares which already-existing atomic
- * `permissions.key` rows back each operator-facing action, so the permissions
- * table stays the single source of truth for what a grant means.
- *
- * VIEW   - read/open the resource
- * EDIT   - create/update normal operational records for the resource
- * DELETE - perform the resource's allowed delete/remove actions. This never
- *          implies platform hard-delete authority, which stays behind the
- *          canonical Platform Super Admin check.
+ * `permissions.key` rows back each operator-facing action.
  */
 const RESOURCE_PERMISSION_KEYS: Record<string, Record<AccessAction, string[]>> = {
   'Kalender': {
     view: ['reservations.view', 'rooms.view'],
-    edit: ['reservations.create', 'reservations.edit'],
+    detail: ['reservations.view', 'rooms.view'],
+    create: ['reservations.create'],
+    edit: ['reservations.edit'],
     delete: ['reservations.delete'],
+    export: ['reservations.export', 'reservations.view'],
+    import: ['reservations.create'],
+    approve: ['reservations.approve'],
   },
-  'Transaksi': {
-    view: ['folios.view'],
-    edit: ['folios.create', 'folios.edit'],
-    delete: ['folios.delete'],
-  },
-  'Pelanggan': {
-    view: ['guests.view'],
-    edit: ['guests.create', 'guests.edit'],
-    delete: ['guests.delete'],
-  },
-  'Housekeeping': {
-    view: ['housekeeping.view'],
-    edit: ['housekeeping.create', 'housekeeping.edit'],
-    delete: ['housekeeping.delete'],
-  },
-  'HRD': {
-    view: ['hrd.employees.view', 'hrd.attendance.view'],
-    edit: ['hrd.employees.create', 'hrd.employees.edit', 'hrd.attendance.edit'],
-    delete: ['hrd.employees.delete'],
-  },
-  'POS': {
-    view: ['pos.view'],
-    edit: ['pos.create', 'pos.edit'],
-    delete: ['pos.delete'],
-  },
-  'Master Kamar': {
-    view: ['rooms.view'],
-    edit: ['rooms.create', 'rooms.edit'],
-    delete: ['rooms.delete'],
-  },
-  'Master Produk': {
-    view: ['inventory.view'],
-    edit: ['inventory.create', 'inventory.edit'],
-    delete: ['inventory.delete'],
-  },
-  'Laporan': {
-    view: ['reports.view'],
-    edit: ['reports.create', 'reports.edit'],
-    delete: ['reports.delete'],
-  },
-  'Employee Mobile': {
-    view: ['employee_mobile.view'],
-    edit: ['employee_mobile.create', 'employee_mobile.edit'],
-    delete: ['employee_mobile.delete'],
-  },
-  'Pengaturan': {
-    view: ['settings.view'],
-    edit: ['settings.create', 'settings.edit'],
-    delete: ['settings.delete'],
+  'Pemeriksaan Kamar Pre-Checkout': {
+    view: ['room_check.view'],
+    detail: ['room_check.view'],
+    create: ['room_check.create'],
+    edit: ['room_check.edit'],
+    delete: ['room_check.edit'],
+    export: ['room_check.view'],
+    import: ['room_check.create'],
+    approve: ['room_check.edit'],
   },
   'Dokumen & Print': {
     view: ['documents.view'],
-    edit: ['documents.create', 'documents.edit'],
+    detail: ['documents.view'],
+    create: ['documents.create'],
+    edit: ['documents.edit'],
     delete: ['documents.delete'],
+    export: ['documents.view'],
+    import: ['documents.create'],
+    approve: ['documents.edit'],
+  },
+  'Transaksi': {
+    view: ['folios.view'],
+    detail: ['folios.view'],
+    create: ['folios.create'],
+    edit: ['folios.edit'],
+    delete: ['folios.delete'],
+    export: ['folios.export', 'folios.view'],
+    import: ['folios.create'],
+    approve: ['folios.approve'],
+  },
+  'Pelanggan': {
+    view: ['guests.view'],
+    detail: ['guests.view'],
+    create: ['guests.create'],
+    edit: ['guests.edit'],
+    delete: ['guests.delete'],
+    export: ['guests.export', 'guests.view'],
+    import: ['guests.import', 'guests.create'],
+    approve: ['guests.approve'],
+  },
+  'Housekeeping': {
+    view: ['housekeeping.view'],
+    detail: ['housekeeping.view'],
+    create: ['housekeeping.create'],
+    edit: ['housekeeping.edit'],
+    delete: ['housekeeping.delete'],
+    export: ['housekeeping.view'],
+    import: ['housekeeping.create'],
+    approve: ['housekeeping.approve'],
+  },
+  'HRD': {
+    view: ['hrd.employees.view', 'hrd.attendance.view'],
+    detail: ['hrd.employees.view'],
+    create: ['hrd.employees.create'],
+    edit: ['hrd.employees.edit', 'hrd.attendance.edit'],
+    delete: ['hrd.employees.delete'],
+    export: ['hrd.employees.view'],
+    import: ['hrd.employees.create'],
+    approve: ['hrd.employees.approve'],
+  },
+  'POS': {
+    view: ['pos.view'],
+    detail: ['pos.view'],
+    create: ['pos.create'],
+    edit: ['pos.edit', 'pos.discount.edit'],
+    delete: ['pos.delete'],
+    export: ['pos.view'],
+    import: ['pos.create'],
+    approve: ['pos.approve'],
+  },
+  'Daftar Purchase Order': {
+    view: ['purchase_orders.view', 'pos.view'],
+    detail: ['purchase_orders.detail', 'purchase_orders.view', 'pos.view'],
+    create: ['purchase_orders.create', 'pos.create'],
+    edit: ['purchase_orders.edit', 'pos.edit'],
+    delete: ['purchase_orders.delete', 'pos.delete'],
+    export: ['purchase_orders.export', 'purchase_orders.view', 'pos.view'],
+    import: ['purchase_orders.create'],
+    approve: ['purchase_orders.approve', 'pos.approve'],
+  },
+  'Supplier': {
+    view: ['suppliers.view'],
+    detail: ['suppliers.detail', 'suppliers.view'],
+    create: ['suppliers.create'],
+    edit: ['suppliers.edit'],
+    delete: ['suppliers.delete'],
+    export: ['suppliers.export', 'suppliers.view'],
+    import: ['suppliers.create'],
+    approve: ['suppliers.approve', 'suppliers.edit'],
+  },
+  'Voucher Pembayaran': {
+    view: ['payment_vouchers.view'],
+    detail: ['payment_vouchers.detail', 'payment_vouchers.view'],
+    create: ['payment_vouchers.create'],
+    edit: ['payment_vouchers.edit'],
+    delete: ['payment_vouchers.delete'],
+    export: ['payment_vouchers.export', 'payment_vouchers.view'],
+    import: ['payment_vouchers.create'],
+    approve: ['payment_vouchers.approve', 'payment_vouchers.edit'],
+  },
+  'Penerimaan Barang': {
+    view: ['goods_receipts.view', 'inventory.view'],
+    detail: ['goods_receipts.detail', 'goods_receipts.view', 'inventory.view'],
+    create: ['goods_receipts.create', 'inventory.create'],
+    edit: ['goods_receipts.edit', 'inventory.edit'],
+    delete: ['goods_receipts.delete', 'inventory.delete'],
+    export: ['goods_receipts.view', 'inventory.view'],
+    import: ['goods_receipts.create'],
+    approve: ['goods_receipts.create'],
+  },
+  'Produk & Inventori': {
+    view: ['inventory.view'],
+    detail: ['inventory.view'],
+    create: ['inventory.create'],
+    edit: ['inventory.edit'],
+    delete: ['inventory.delete'],
+    export: ['inventory.export', 'inventory.view'],
+    import: ['inventory.import', 'inventory.create'],
+    approve: ['inventory.edit'],
+  },
+  'Master Produk': {
+    view: ['inventory.view'],
+    detail: ['inventory.view'],
+    create: ['inventory.create'],
+    edit: ['inventory.edit'],
+    delete: ['inventory.delete'],
+    export: ['inventory.export', 'inventory.view'],
+    import: ['inventory.import', 'inventory.create'],
+    approve: ['inventory.approve'],
+  },
+  'Analisis Food Cost': {
+    view: ['inventory.view', 'reports.view'],
+    detail: ['inventory.view', 'reports.view'],
+    create: ['inventory.create'],
+    edit: ['inventory.edit'],
+    delete: ['inventory.delete'],
+    export: ['reports.export', 'reports.view', 'inventory.view'],
+    import: ['inventory.create'],
+    approve: ['inventory.edit'],
+  },
+  'Master Kamar': {
+    view: ['rooms.view'],
+    detail: ['rooms.view'],
+    create: ['rooms.create'],
+    edit: ['rooms.edit'],
+    delete: ['rooms.delete'],
+    export: ['rooms.view'],
+    import: ['rooms.create'],
+    approve: ['rooms.approve'],
+  },
+  'Akuntansi': {
+    view: ['accounting.view', 'reports.view'],
+    detail: ['accounting.detail', 'accounting.view', 'reports.view'],
+    create: ['accounting.create', 'reports.create'],
+    edit: ['accounting.edit', 'reports.edit'],
+    delete: ['accounting.delete', 'reports.delete'],
+    export: ['accounting.export', 'accounting.view', 'reports.view'],
+    import: ['accounting.create'],
+    approve: ['accounting.edit'],
+  },
+  'Laporan': {
+    view: ['reports.view'],
+    detail: ['reports.view'],
+    create: ['reports.create'],
+    edit: ['reports.edit'],
+    delete: ['reports.delete'],
+    export: ['reports.export', 'reports.view'],
+    import: ['reports.create'],
+    approve: ['reports.approve'],
+  },
+  'Log Aktivitas': {
+    view: ['activity_logs.view', 'reports.view', 'settings.view'],
+    detail: ['activity_logs.view', 'reports.view', 'settings.view'],
+    create: ['settings.create'],
+    edit: ['settings.edit'],
+    delete: ['settings.delete'],
+    export: ['activity_logs.export', 'reports.export', 'reports.view', 'settings.view'],
+    import: ['settings.create'],
+    approve: ['settings.approve'],
+  },
+  'Employee Mobile': {
+    view: ['employee_mobile.view'],
+    detail: ['employee_mobile.view'],
+    create: ['employee_mobile.create'],
+    edit: ['employee_mobile.edit'],
+    delete: ['employee_mobile.delete'],
+    export: ['employee_mobile.view'],
+    import: ['employee_mobile.create'],
+    approve: ['employee_mobile.approve'],
+  },
+  'Pengaturan': {
+    view: ['settings.view'],
+    detail: ['settings.view'],
+    create: ['settings.create'],
+    edit: ['settings.edit'],
+    delete: ['settings.delete'],
+    export: ['settings.view'],
+    import: ['settings.create'],
+    approve: ['settings.approve'],
+  },
+  'DOKU': {
+    view: ['doku.view'],
+    detail: ['doku.detail', 'doku.view'],
+    create: ['doku.create'],
+    edit: ['doku.edit'],
+    delete: ['doku.delete'],
+    export: ['doku.export', 'doku.view'],
+    import: ['doku.create'],
+    approve: ['doku.approve', 'doku.edit'],
+  },
+  'Persetujuan PO': {
+    view: ['purchase_orders.view', 'pos.view'],
+    detail: ['purchase_orders.view', 'pos.view'],
+    create: ['purchase_orders.approve', 'pos.approve'],
+    edit: ['purchase_orders.approve', 'pos.approve'],
+    delete: ['purchase_orders.delete', 'pos.delete'],
+    export: ['purchase_orders.view'],
+    import: ['purchase_orders.create'],
+    approve: ['purchase_orders.approve', 'pos.approve'],
+  },
+  'Persetujuan Komplimentari': {
+    view: ['reservations.complimentary.view', 'reservations.view'],
+    detail: ['reservations.complimentary.view'],
+    create: ['reservations.complimentary.approve'],
+    edit: ['reservations.complimentary.approve'],
+    delete: ['reservations.complimentary.revoke'],
+    export: ['reservations.complimentary.view'],
+    import: ['reservations.complimentary.request'],
+    approve: ['reservations.complimentary.approve'],
   },
 };
 
@@ -109,13 +282,68 @@ export function getPermissionKeysFor(resource: string, action: AccessAction): st
   return ACCESS_RESOURCE_BY_KEY.get(resource)?.permission_keys[action] || [];
 }
 
+/**
+ * Resolves atomic permission keys explicitly ALLOWED or DENIED via `user_permission_overrides`
+ * for a given user (`userId`) and optional `propertyId`.
+ * If any resource+action override grants a shared atomic key (e.g. `inventory.create`),
+ * `allowed` takes precedence over `denied` on another resource sharing the same atomic key.
+ */
+export async function getUserOverridePermissionSets(
+  client: Pool | PoolClient,
+  userId: number,
+  propertyId?: number | null
+): Promise<{ allowed: Set<string>; denied: Set<string> }> {
+  const allowed = new Set<string>();
+  const denied = new Set<string>();
+  if (!Number.isInteger(Number(userId)) || Number(userId) <= 0) {
+    return { allowed, denied };
+  }
+  try {
+    const propFilter =
+      propertyId !== undefined && propertyId !== null && Number.isInteger(Number(propertyId)) && Number(propertyId) > 0
+        ? Number(propertyId)
+        : null;
+    const res = await client.query(
+      `SELECT resource, action, effect
+         FROM user_permission_overrides
+        WHERE user_id = $1
+          AND ($2::int IS NULL OR property_id = $2)`,
+      [Number(userId), propFilter]
+    );
+    for (const row of res.rows || []) {
+      if (!isKnownAccessResource(row.resource)) continue;
+      const keys = getPermissionKeysFor(row.resource, row.action as AccessAction);
+      if (row.effect === 'ALLOW') {
+        for (const k of keys) allowed.add(k);
+      } else if (row.effect === 'DENY') {
+        for (const k of keys) denied.add(k);
+      }
+    }
+    for (const k of allowed) {
+      denied.delete(k);
+    }
+  } catch {
+    // non-fatal if table does not exist yet
+  }
+  return { allowed, denied };
+}
+
 export type AccessGrid = Record<string, Record<AccessAction, boolean>>;
 export type EffectiveAccessGrid = Record<string, Record<AccessAction, { allowed: boolean; source: AccessSource }>>;
 
 function emptyGrid(value: boolean): AccessGrid {
   const grid: AccessGrid = {};
   for (const resource of ACCESS_RESOURCES) {
-    grid[resource.key] = { view: value, edit: value, delete: value };
+    grid[resource.key] = {
+      view: value,
+      detail: value,
+      create: value,
+      edit: value,
+      delete: value,
+      export: value,
+      import: value,
+      approve: value,
+    };
   }
   return grid;
 }
@@ -160,6 +388,147 @@ export interface AccessRoleSummary {
   access: AccessGrid;
 }
 
+let roomCheckPermissionsSeeded = false;
+export async function ensureRoomCheckPermissions(client: Pool | PoolClient): Promise<void> {
+  if (roomCheckPermissionsSeeded) return;
+  try {
+    await client.query(`
+      INSERT INTO permissions (resource, action, key, description, is_system)
+      VALUES
+        ('room_check', 'view',   'room_check.view',   'Hak akses VIEW pada Pemeriksaan Kamar Pre-Checkout', TRUE),
+        ('room_check', 'create', 'room_check.create', 'Hak akses CREATE pada Pemeriksaan Kamar Pre-Checkout', TRUE),
+        ('room_check', 'edit',   'room_check.edit',   'Hak akses EDIT pada Pemeriksaan Kamar Pre-Checkout', TRUE),
+        ('payment_vouchers', 'view',    'payment_vouchers.view',    'Hak akses VIEW pada Voucher Pembayaran', TRUE),
+        ('payment_vouchers', 'detail',  'payment_vouchers.detail',  'Hak akses DETAIL pada Voucher Pembayaran', TRUE),
+        ('payment_vouchers', 'create',  'payment_vouchers.create',  'Hak akses CREATE pada Voucher Pembayaran', TRUE),
+        ('payment_vouchers', 'edit',    'payment_vouchers.edit',    'Hak akses EDIT pada Voucher Pembayaran', TRUE),
+        ('payment_vouchers', 'delete',  'payment_vouchers.delete',  'Hak akses DELETE pada Voucher Pembayaran', TRUE),
+        ('payment_vouchers', 'export',  'payment_vouchers.export',  'Hak akses EXPORT pada Voucher Pembayaran', TRUE),
+        ('payment_vouchers', 'approve', 'payment_vouchers.approve', 'Hak akses APPROVE pada Voucher Pembayaran', TRUE),
+        ('suppliers', 'view',    'suppliers.view',    'Hak akses VIEW pada Supplier', TRUE),
+        ('suppliers', 'detail',  'suppliers.detail',  'Hak akses DETAIL pada Supplier', TRUE),
+        ('suppliers', 'create',  'suppliers.create',  'Hak akses CREATE pada Supplier', TRUE),
+        ('suppliers', 'edit',    'suppliers.edit',    'Hak akses EDIT pada Supplier', TRUE),
+        ('suppliers', 'delete',  'suppliers.delete',  'Hak akses DELETE pada Supplier', TRUE),
+        ('suppliers', 'export',  'suppliers.export',  'Hak akses EXPORT pada Supplier', TRUE),
+        ('suppliers', 'approve', 'suppliers.approve', 'Hak akses APPROVE pada Supplier', TRUE),
+        ('doku', 'view',    'doku.view',    'Hak akses VIEW pada DOKU', TRUE),
+        ('doku', 'detail',  'doku.detail',  'Hak akses DETAIL pada DOKU', TRUE),
+        ('doku', 'create',  'doku.create',  'Hak akses CREATE pada DOKU', TRUE),
+        ('doku', 'edit',    'doku.edit',    'Hak akses EDIT pada DOKU', TRUE),
+        ('doku', 'delete',  'doku.delete',  'Hak akses DELETE pada DOKU', TRUE),
+        ('doku', 'export',  'doku.export',  'Hak akses EXPORT pada DOKU', TRUE),
+        ('doku', 'approve', 'doku.approve', 'Hak akses APPROVE pada DOKU', TRUE)
+      ON CONFLICT (key) DO NOTHING;
+
+      INSERT INTO role_permissions (role_id, permission_id, granted, created_by)
+      SELECT r.id, p.id, TRUE, 'MIGRATION_ROOM_CHECK_FO_HK'
+      FROM roles r
+      CROSS JOIN permissions p
+      WHERE LOWER(BTRIM(r.name)) IN ('super admin', 'general manager', 'owner', 'admin', 'front office', 'receptionist', 'housekeeping')
+        AND p.key IN ('room_check.view', 'room_check.create', 'room_check.edit')
+      ON CONFLICT DO NOTHING;
+
+      DO $$
+      BEGIN
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version VARCHAR(255) PRIMARY KEY,
+          applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'payment_vouchers_rbac_seed_v1') THEN
+          INSERT INTO role_permissions (role_id, permission_id, granted, created_by)
+          SELECT r.id, p.id, TRUE, 'MIGRATION_PAYMENT_VOUCHERS_V1'
+          FROM roles r
+          CROSS JOIN permissions p
+          WHERE LOWER(BTRIM(r.name)) IN ('super admin', 'general manager', 'owner', 'admin', 'accounting', 'finance', 'purchasing')
+            AND p.key IN (
+              'payment_vouchers.view',
+              'payment_vouchers.detail',
+              'payment_vouchers.create',
+              'payment_vouchers.edit',
+              'payment_vouchers.delete',
+              'payment_vouchers.export',
+              'payment_vouchers.approve'
+            )
+          ON CONFLICT DO NOTHING;
+
+          INSERT INTO schema_migrations (version)
+          VALUES ('payment_vouchers_rbac_seed_v1')
+          ON CONFLICT (version) DO NOTHING;
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'suppliers_doku_rbac_seed_v1') THEN
+          INSERT INTO role_permissions (role_id, permission_id, granted, created_by)
+          SELECT r.id, p.id, TRUE, 'MIGRATION_SUPPLIERS_DOKU_V1'
+          FROM roles r
+          CROSS JOIN permissions p
+          WHERE LOWER(BTRIM(r.name)) IN ('super admin', 'general manager', 'owner', 'admin', 'accounting', 'finance', 'purchasing')
+            AND p.key IN (
+              'suppliers.view',
+              'suppliers.detail',
+              'suppliers.create',
+              'suppliers.edit',
+              'suppliers.delete',
+              'suppliers.export',
+              'suppliers.approve'
+            )
+          ON CONFLICT DO NOTHING;
+
+          INSERT INTO role_permissions (role_id, permission_id, granted, created_by)
+          SELECT r.id, p.id, TRUE, 'MIGRATION_SUPPLIERS_DOKU_V1'
+          FROM roles r
+          CROSS JOIN permissions p
+          WHERE LOWER(BTRIM(r.name)) IN ('super admin', 'general manager', 'owner', 'admin', 'accounting', 'finance', 'front office', 'receptionist')
+            AND p.key IN (
+              'doku.view',
+              'doku.detail',
+              'doku.create',
+              'doku.edit',
+              'doku.export',
+              'doku.approve'
+            )
+          ON CONFLICT DO NOTHING;
+
+          INSERT INTO schema_migrations (version)
+          VALUES ('suppliers_doku_rbac_seed_v1')
+          ON CONFLICT (version) DO NOTHING;
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'pos_discount_edit_grant_v1') THEN
+          INSERT INTO permissions (resource, action, key, description, is_system)
+          VALUES ('pos', 'discount.edit', 'pos.discount.edit', 'Hak memberikan diskon pada pesanan POS', TRUE)
+          ON CONFLICT (key) DO NOTHING;
+
+          -- Berikan pos.discount.edit ke role Front Office, General Manager, Super Admin, POS / Resto
+          INSERT INTO role_permissions (role_id, permission_id, granted, created_by)
+          SELECT r.id, p.id, TRUE, 'MIGRATION_POS_DISCOUNT_EDIT_V1'
+          FROM roles r
+          CROSS JOIN permissions p
+          WHERE LOWER(BTRIM(r.name)) IN ('super admin', 'general manager', 'front office', 'receptionist', 'pos / resto', 'resto')
+            AND p.key = 'pos.discount.edit'
+          ON CONFLICT (role_id, permission_id) DO UPDATE SET granted = TRUE;
+
+          -- Sinkronkan juga semua role yang telah memiliki pos.edit atau pos.create
+          INSERT INTO role_permissions (role_id, permission_id, granted, created_by)
+          SELECT DISTINCT rp.role_id, p_target.id, TRUE, 'MIGRATION_POS_DISCOUNT_EDIT_V1'
+          FROM role_permissions rp
+          JOIN permissions p_src ON p_src.id = rp.permission_id AND p_src.key IN ('pos.edit', 'pos.create')
+          JOIN permissions p_target ON p_target.key = 'pos.discount.edit'
+          WHERE rp.granted = TRUE
+          ON CONFLICT (role_id, permission_id) DO UPDATE SET granted = TRUE;
+
+          INSERT INTO schema_migrations (version)
+          VALUES ('pos_discount_edit_grant_v1')
+          ON CONFLICT (version) DO NOTHING;
+        END IF;
+      END $$;
+    `);
+    roomCheckPermissionsSeeded = true;
+  } catch {
+    // non-fatal
+  }
+}
+
 /**
  * Property-scoped role list: the property's own roles plus platform system
  * roles, which are visible everywhere but protected from property edits.
@@ -168,6 +537,7 @@ export async function getRoleAccessMatrix(
   client: Pool | PoolClient,
   propertyId: number
 ): Promise<{ property_id: number; resources: AccessResourceDefinition[]; roles: AccessRoleSummary[] }> {
+  await ensureRoomCheckPermissions(client);
   const rolesRes = await client.query(
     `SELECT id, name, description, property_id, is_system_role, is_active
      FROM roles
@@ -400,19 +770,31 @@ export async function resolveEffectiveAccess(
   propertyId: number,
   userId: number
 ): Promise<EffectiveAccessResult> {
+  await ensureRoomCheckPermissions(client);
   const user = await loadPropertyUser(client, propertyId, userId);
-  const platformSuperAdmin = await isPlatformSuperAdmin(client, userId);
+  const isUserActive = user.is_active !== false;
+  const platformSuperAdmin =
+    isUserActive &&
+    Boolean(user.role_id) &&
+    user.role_is_active === true &&
+    user.is_system_role === true &&
+    user.role_property_id === null &&
+    String(user.role_name || '').trim().toLowerCase() === 'super admin';
 
-  const roleAccess = user.role_id && user.role_is_active === true
-    ? await getRoleAccessGrid(client, Number(user.role_id))
-    : emptyGrid(false);
+  const roleAccess =
+    !platformSuperAdmin && isUserActive && user.role_id && user.role_is_active === true
+      ? await getRoleAccessGrid(client, Number(user.role_id))
+      : emptyGrid(platformSuperAdmin);
 
-  const overrideRes = await client.query(
-    `SELECT resource, action, effect, reason, updated_at, updated_by_name
-     FROM user_permission_overrides
-     WHERE property_id = $1 AND user_id = $2`,
-    [propertyId, userId]
-  );
+  const overrideRes =
+    !platformSuperAdmin
+      ? await client.query(
+          `SELECT resource, action, effect, reason, updated_at, updated_by_name
+           FROM user_permission_overrides
+           WHERE property_id = $1 AND user_id = $2`,
+          [propertyId, userId]
+        )
+      : { rows: [] as any[] };
   const overrides: UserOverrideRecord[] = overrideRes.rows
     .filter((row: any) => isKnownAccessResource(row.resource))
     .map((row: any) => ({
@@ -433,6 +815,10 @@ export async function resolveEffectiveAccess(
   for (const resource of ACCESS_RESOURCES) {
     effective[resource.key] = {} as EffectiveAccessGrid[string];
     for (const action of ACCESS_ACTIONS) {
+      if (!isUserActive) {
+        effective[resource.key][action] = { allowed: false, source: 'DEFAULT_DENY' };
+        continue;
+      }
       if (platformSuperAdmin) {
         effective[resource.key][action] = { allowed: true, source: 'PLATFORM_SUPER_ADMIN' };
         continue;
@@ -472,9 +858,11 @@ export async function hasEffectivePermission(
   resource: string,
   action: AccessAction
 ): Promise<boolean> {
-  if (await isPlatformSuperAdmin(client, userId)) return true;
-  if (!isKnownAccessResource(resource)) return false;
+  if (!isKnownAccessResource(resource)) {
+    return await isPlatformSuperAdmin(client, userId);
+  }
   const resolved = await resolveEffectiveAccess(client, propertyId, userId);
+  if (resolved.is_platform_super_admin) return true;
   return resolved.effective[resource]?.[action]?.allowed === true;
 }
 
@@ -485,9 +873,24 @@ export async function hasAnyEffectivePermission(
   resources: string[],
   action: AccessAction
 ): Promise<boolean> {
-  if (await isPlatformSuperAdmin(client, userId)) return true;
+  const resolved = await resolveEffectiveAccess(client, propertyId, userId);
+  if (resolved.is_platform_super_admin) return true;
+
+  // If the first resource is 'Pemeriksaan Kamar Pre-Checkout', 'Supplier', or 'DOKU' and the user has an explicit DENY override on it,
+  // respect the explicit user override even if fallback resources are allowed.
+  if (
+    resources[0] === 'Pemeriksaan Kamar Pre-Checkout' ||
+    resources[0] === 'Supplier' ||
+    resources[0] === 'DOKU'
+  ) {
+    const checkCell = resolved.effective[resources[0]]?.[action];
+    if (checkCell && checkCell.source === 'USER_OVERRIDE' && checkCell.allowed === false) {
+      return false;
+    }
+  }
+
   for (const resource of resources) {
-    if (await hasEffectivePermission(client, propertyId, userId, resource, action)) {
+    if (resolved.effective[resource]?.[action]?.allowed === true) {
       return true;
     }
   }

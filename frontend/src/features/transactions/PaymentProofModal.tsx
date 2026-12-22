@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { X } from 'lucide-react';
 import { useSecureDocumentBlob } from '../common/useSecureDocumentBlob';
 import { useAuth } from '../auth/AuthContext';
 
@@ -127,7 +128,7 @@ export const PaymentProofModal: React.FC<PaymentProofModalProps> = ({
             onClick={onClose}
             className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition cursor-pointer"
           >
-            ✕
+            <X className="w-4 h-4" />
           </button>
         </div>
 

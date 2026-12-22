@@ -1,16 +1,21 @@
 import { Router, Request, Response } from 'express';
 import type { Pool } from 'pg';
+import { requireAuth } from '../auth/authMiddleware';
 import {
+  applyBatchInlineRateUpdates,
   applyBulkRateOverrides,
   calculatePriceQuote,
   createMealPlan,
   createRatePlan,
   deleteMealPlan,
   deleteRateOverride,
+  resetRateOverridesForRoomType,
+  resetRateOverridesForRatePlan,
   deleteRatePlan,
   duplicateRatePlan,
   getMealPlanById,
   getPropertyPricingSettings,
+  getPropertyRateInventoryMatrix,
   getRateCalendarMatrix,
   getRatePlanById,
   getReservationRateSnapshots,
@@ -27,6 +32,7 @@ import {
 
 export function createPricingRouter(pool: Pool): Router {
   const router = Router();
+  router.use(requireAuth);
 
   // Helper to extract & validate property_id
   function getPropertyId(req: Request): number {
@@ -248,6 +254,32 @@ export function createPricingRouter(pool: Pool): Router {
   // RATE CALENDAR & OVERRIDES
   // ==========================================================================
 
+  router.get('/rate-matrix', async (req: Request, res: Response) => {
+    try {
+      const propertyId = getPropertyId(req);
+      const startDate = req.query.start_date as string;
+      const endDate = req.query.end_date as string;
+      if (!startDate || !endDate) {
+        return res.status(400).json({ error: 'start_date and end_date are required (YYYY-MM-DD).' });
+      }
+      const matrix = await getPropertyRateInventoryMatrix(pool, propertyId, startDate, endDate);
+      res.json(matrix);
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Failed to get property rate & inventory matrix' });
+    }
+  });
+
+  router.post('/rate-matrix/batch-save', async (req: Request, res: Response) => {
+    try {
+      const propertyId = getPropertyId(req);
+      const actor = (req as any).user?.username || req.body.actor || 'USER';
+      const result = await applyBatchInlineRateUpdates(pool, propertyId, req.body, actor);
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Failed to apply inline rate matrix updates' });
+    }
+  });
+
   router.post('/bulk-overrides/preview', async (req: Request, res: Response) => {
     try {
       const propertyId = getPropertyId(req);
@@ -318,6 +350,46 @@ export function createPricingRouter(pool: Pool): Router {
       res.json(result);
     } catch (err: any) {
       res.status(400).json({ error: err.message || 'Failed to delete rate override' });
+    }
+  });
+
+  router.post('/room-types/:roomTypeId/reset-overrides', async (req: Request, res: Response) => {
+    try {
+      const propertyId = getPropertyId(req);
+      const roomTypeId = Number(req.params.roomTypeId);
+      const actor = (req as any).user?.username || req.body.actor || 'USER';
+      const { start_date, end_date } = req.body || {};
+      const result = await resetRateOverridesForRoomType(
+        pool,
+        propertyId,
+        roomTypeId,
+        actor,
+        start_date as string | undefined,
+        end_date as string | undefined
+      );
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Gagal mereset override tarif tipe kamar' });
+    }
+  });
+
+  router.post('/rate-plans/:ratePlanId/reset-overrides', async (req: Request, res: Response) => {
+    try {
+      const propertyId = getPropertyId(req);
+      const ratePlanId = Number(req.params.ratePlanId);
+      const actor = (req as any).user?.username || req.body.actor || 'USER';
+      const { start_date, end_date } = req.body || {};
+      const result = await resetRateOverridesForRatePlan(
+        pool,
+        propertyId,
+        ratePlanId,
+        actor,
+        start_date as string | undefined,
+        end_date as string | undefined
+      );
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Gagal mereset override tarif paket' });
     }
   });
 

@@ -1,6 +1,14 @@
 const { Pool } = require('pg');
+const {
+  assertSafeTestDatabase,
+  resolveSuperAdminActor,
+  captureBaselineGuestFloor,
+  cleanupReservationDependencyTree
+} = require('./legacy_integration_fixture_support');
 
 const baseUrl = (process.argv[2] || 'http://localhost:5000').replace(/\/$/, '');
+let authToken = null;
+let baselineMaxGuestId = 0;
 
 let fetchFn = globalThis.fetch;
 if (!fetchFn) {
@@ -61,6 +69,9 @@ async function request(body, options = {}) {
     'Content-Type': 'application/json',
     'X-Correlation-Id': correlationId
   };
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
   if (options.idempotencyKey) {
     headers['Idempotency-Key'] = options.idempotencyKey;
   }
@@ -83,35 +94,64 @@ async function request(body, options = {}) {
 }
 
 async function cleanupCorrelation(correlationId) {
+  if (!correlationId) return;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const reservations = await client.query(
-      `SELECT r.id, r.check_in, r.check_out, COALESCE(rt.name, rm.name) AS room_type
+      `SELECT r.id, r.booking_id, r.check_in, r.check_out,
+              rm.room_type_id, COALESCE(rt.name, rm.name) AS room_type
        FROM reservations r
        JOIN rooms rm ON rm.id = r.room_id
        LEFT JOIN room_types rt ON rt.id = rm.room_type_id
        WHERE r.correlation_id = $1`,
       [correlationId]
     );
+    const bookings = await client.query(
+      'SELECT id FROM bookings WHERE correlation_id = $1',
+      [correlationId]
+    );
 
     for (const reservation of reservations.rows) {
       const dates = enumerateDates(reservation.check_in, reservation.check_out);
       for (const date of dates) {
-        await client.query(
-          `UPDATE availability_dates
-           SET reserved_qty = GREATEST(0, reserved_qty - 1)
-           WHERE room_type = $1 AND date = $2`,
-          [reservation.room_type, date]
-        );
+        if (reservation.room_type_id) {
+          await client.query(
+            `UPDATE availability_dates
+             SET reserved_qty = GREATEST(0, reserved_qty - 1)
+             WHERE room_type_id = $1 AND date = $2`,
+            [Number(reservation.room_type_id), date]
+          );
+        } else {
+          await client.query(
+            `UPDATE availability_dates
+             SET reserved_qty = GREATEST(0, reserved_qty - 1)
+             WHERE room_type = $1 AND date = $2`,
+            [reservation.room_type, date]
+          );
+        }
       }
     }
 
-    await client.query('DELETE FROM folio_entries WHERE reservation_id IN (SELECT id FROM reservations WHERE correlation_id = $1)', [correlationId]);
-    await client.query('DELETE FROM audit_logs WHERE correlation_id = $1', [correlationId]);
+    const reservationIds = reservations.rows.map((r) => Number(r.id));
+    const bookingIds = Array.from(
+      new Set([
+        ...reservations.rows.map((r) => Number(r.booking_id)).filter((id) => id > 0),
+        ...bookings.rows.map((b) => Number(b.id)).filter((id) => id > 0)
+      ])
+    );
+
+    const cleanupPlan = await cleanupReservationDependencyTree(client, {
+      reservationIds,
+      bookingIds,
+      correlationIds: [correlationId],
+      baselineMaxGuestId,
+      ownedGuestNamePrefixes: ['RES-COMP-']
+    });
     await client.query('DELETE FROM reservations WHERE correlation_id = $1', [correlationId]);
     await client.query('DELETE FROM bookings WHERE correlation_id = $1', [correlationId]);
     await client.query('COMMIT');
+    await cleanupPlan.flushEvidenceFiles();
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -204,12 +244,21 @@ function assertLegacyReservationShape(response) {
 }
 
 async function main() {
-  const scenario = await findScenario();
   const correlationId = `RES-COMP-${Date.now()}`;
-  const dates = enumerateDates(scenario.checkIn, scenario.checkOut);
-  const beforeAvailability = await captureAvailability(scenario.roomType, dates);
+  let mainError = null;
 
   try {
+    await assertSafeTestDatabase(pool);
+    baselineMaxGuestId = await captureBaselineGuestFloor(pool);
+    const scenario = await findScenario();
+    const superAdmin = await resolveSuperAdminActor(pool, {
+      propertyId: scenario.propertyId
+    });
+    authToken = superAdmin.token;
+
+    const dates = enumerateDates(scenario.checkIn, scenario.checkOut);
+    const beforeAvailability = await captureAvailability(scenario.roomType, dates);
+
     const payload = {
       room_id: scenario.roomId,
       guest_name: `${correlationId} Guest`,
@@ -262,13 +311,23 @@ async function main() {
     expect(Number(violationCount.rows[0]?.count || 0) === 0, 'Inventory drift detected');
 
     console.log('PASS: legacy reservation create compatibility checks passed');
+  } catch (err) {
+    mainError = err;
   } finally {
+    let cleanupError = null;
     try {
       await cleanupCorrelation(correlationId);
-    } catch (_e) {
-      // ignore cleanup failures in test shutdown
+    } catch (err) {
+      cleanupError = err;
     }
     await pool.end();
+    if (mainError && cleanupError) {
+      mainError.message = `${mainError.message} | Cleanup also failed: ${cleanupError.message}`;
+      throw mainError;
+    }
+    if (mainError || cleanupError) {
+      throw mainError || cleanupError;
+    }
   }
 }
 

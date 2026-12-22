@@ -181,6 +181,7 @@ export interface BulkRateOverrideDto {
   end_date: string;
   override_rate: number;
   days_of_week?: number[] | null;
+  excluded_dates?: string[] | null;
   reason?: string | null;
   preview_token?: string;
 }
@@ -206,8 +207,49 @@ export interface BulkRateOverridePreviewResult {
   property_id: number;
   affected_dates_count: number;
   replacements_count: number;
+  excluded_dates_count?: number;
   preview_token: string;
   breakdown: BulkRateOverridePreviewItem[];
+}
+
+export interface RateInventoryMatrixDayHeader {
+  date: string;
+  day_of_week: number;
+  day_name: string;
+}
+
+export interface RateInventoryMatrixRoomTypeGroup {
+  room_type_id: number;
+  code: string;
+  name: string;
+  display_order: number;
+  room_category_id: number | null;
+  room_category_name: string | null;
+  total_active_rooms: number;
+  availability_by_date: Record<string, number>;
+  rate_plans: Array<{
+    rate_plan: RatePlan;
+    days: Record<string, RateCalendarDay>;
+  }>;
+}
+
+export interface RateInventoryMatrixResponse {
+  property_id: number;
+  start_date: string;
+  end_date: string;
+  dates: RateInventoryMatrixDayHeader[];
+  room_types: RateInventoryMatrixRoomTypeGroup[];
+}
+
+export interface BatchInlineRateUpdateItem {
+  rate_plan_id: number;
+  date: string;
+  override_rate: number | null;
+  reason?: string | null;
+}
+
+export interface BatchInlineRateUpdateDto {
+  changes: BatchInlineRateUpdateItem[];
 }
 
 export interface RateCalendarDay {
@@ -445,6 +487,32 @@ export const pricingApi = {
     return handleResponse<{ deleted: boolean; archived: boolean; message: string }>(res);
   },
 
+  async getRateInventoryMatrix(
+    propertyId: number,
+    startDate: string,
+    endDate: string
+  ): Promise<RateInventoryMatrixResponse> {
+    const params = new URLSearchParams({
+      property_id: String(propertyId),
+      start_date: startDate,
+      end_date: endDate
+    });
+    const res = await authenticatedFetch(`${API_BASE}/rate-matrix?${params.toString()}`);
+    return handleResponse<RateInventoryMatrixResponse>(res);
+  },
+
+  async batchSaveInlineRates(
+    propertyId: number,
+    data: BatchInlineRateUpdateDto
+  ): Promise<{ success: boolean; updated_count: number; message: string }> {
+    const res = await authenticatedFetch(`${API_BASE}/rate-matrix/batch-save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-property-id': String(propertyId) },
+      body: JSON.stringify({ ...data, property_id: propertyId })
+    });
+    return handleResponse<{ success: boolean; updated_count: number; message: string }>(res);
+  },
+
   async getRateCalendar(propertyId: number, ratePlanId: number, startDate: string, endDate: string): Promise<RateCalendarMatrix> {
     const params = new URLSearchParams({
       property_id: String(propertyId),
@@ -471,6 +539,32 @@ export const pricingApi = {
       method: 'DELETE'
     });
     return handleResponse<{ success: boolean; message: string }>(res);
+  },
+
+  async resetRoomTypeRateOverrides(
+    propertyId: number,
+    roomTypeId: number,
+    options?: { start_date?: string; end_date?: string }
+  ): Promise<{ success: boolean; reset_count: number; message: string }> {
+    const res = await authenticatedFetch(`${API_BASE}/room-types/${roomTypeId}/reset-overrides`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-property-id': String(propertyId) },
+      body: JSON.stringify({ property_id: propertyId, ...options })
+    });
+    return handleResponse<{ success: boolean; reset_count: number; message: string }>(res);
+  },
+
+  async resetRatePlanRateOverrides(
+    propertyId: number,
+    ratePlanId: number,
+    options?: { start_date?: string; end_date?: string }
+  ): Promise<{ success: boolean; reset_count: number; message: string; rate_plan_name?: string; base_rate?: number }> {
+    const res = await authenticatedFetch(`${API_BASE}/rate-plans/${ratePlanId}/reset-overrides`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-property-id': String(propertyId) },
+      body: JSON.stringify({ property_id: propertyId, ...options })
+    });
+    return handleResponse<{ success: boolean; reset_count: number; message: string; rate_plan_name?: string; base_rate?: number }>(res);
   },
 
   async previewBulkRateOverrides(propertyId: number, data: BulkRateOverrideDto): Promise<BulkRateOverridePreviewResult> {

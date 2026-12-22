@@ -1,4 +1,13 @@
 const { Pool } = require('pg');
+const {
+  assertSafeTestDatabase,
+  captureBaselineGuestFloor,
+  resolveSuperAdminActor,
+  createCanonicalMultiRoomFixture,
+  cleanupCanonicalMultiRoomFixture,
+  cleanupOwnedGuestRows,
+  cleanupReservationDependencyTree
+} = require('./legacy_integration_fixture_support');
 
 const baseUrl = (process.argv[2] || 'http://localhost:5000').replace(/\/$/, '');
 const pool = new Pool({
@@ -12,11 +21,50 @@ const pool = new Pool({
 const fetchFn = globalThis.fetch || require('node-fetch');
 
 let propertyId = null;
+let roomFixture = null;
+let authToken = null;
+let baselineMaxGuestId = 0;
+
+const SUITE_OWNED_GUEST_NAMES = Object.freeze([
+  'Booked Exclusion',
+  'Checked In Exclusion',
+  'Second Checked In Booking',
+  'Cancelled Block',
+  'Cancelled Reuse',
+  'Historical Check Out',
+  'Historical Reuse',
+  'Maintenance Exclusion',
+  'Boundary Previous',
+  'Boundary Next',
+  'Boundary Checkout',
+  'Boundary Next Sequence',
+  'Multi Night First',
+  'Multi Night Second',
+  'Booking Multi Room Overlap',
+  'R01',
+  'R02',
+  'Stale Booking Guard',
+  'Stale Guard Guest'
+]);
 
 async function discoverProperty() {
+  await assertSafeTestDatabase(pool);
+  baselineMaxGuestId = await captureBaselineGuestFloor(pool);
+
   const result = await pool.query('SELECT id FROM properties ORDER BY id LIMIT 1');
   expect(result.rows.length >= 1, 'No properties found');
-  propertyId = Number(result.rows[0].id);
+
+  roomFixture = await createCanonicalMultiRoomFixture(pool, {
+    runId: runCorrelationPrefix,
+    roomCount: 3,
+    baseRate: 300000,
+    startOffset: -5,
+    endOffset: 300
+  });
+  propertyId = Number(roomFixture.propertyId);
+
+  const superAdmin = await resolveSuperAdminActor(pool, { propertyId });
+  authToken = superAdmin.token;
 }
 
 const runCorrelationPrefix = `AVAILREG-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
@@ -69,6 +117,9 @@ function request(method, path, body, correlationIdSuffix = '') {
   const headers = { 'Content-Type': 'application/json' };
   const correlationId = `${runCorrelationPrefix}${correlationIdSuffix ? `-${correlationIdSuffix}` : ''}`;
   headers['X-Correlation-Id'] = correlationId;
+  if (authToken) {
+    headers['Authorization'] = `Bearer ${authToken}`;
+  }
   issuedCorrelationIds.add(correlationId);
   let effectiveBody = body;
   if (method === 'POST' && effectiveBody && typeof effectiveBody === 'object' && propertyId) {
@@ -127,17 +178,46 @@ async function cleanupCorrelation(correlationId) {
   try {
     await client.query('BEGIN');
     const reservations = await client.query(
-      'SELECT id, room_id, check_in, check_out, status FROM reservations WHERE correlation_id = $1 FOR UPDATE',
+      'SELECT id, booking_id, room_id, check_in, check_out, status FROM reservations WHERE correlation_id = $1 FOR UPDATE',
       [correlationId]
     );
+    const reservationIds = [];
+    const bookingIdSet = new Set();
     for (const reservation of reservations.rows) {
+      reservationIds.push(Number(reservation.id));
+      if (reservation.booking_id) {
+        bookingIdSet.add(Number(reservation.booking_id));
+      }
       await releaseReservationNights(client, reservation);
     }
-    await client.query('DELETE FROM folio_entries WHERE reservation_id IN (SELECT id FROM reservations WHERE correlation_id = $1)', [correlationId]);
-    await client.query('DELETE FROM audit_logs WHERE correlation_id = $1', [correlationId]);
-    await client.query('DELETE FROM reservations WHERE correlation_id = $1', [correlationId]);
-    await client.query('DELETE FROM bookings WHERE correlation_id = $1', [correlationId]);
+    const bookings = await client.query(
+      'SELECT id FROM bookings WHERE correlation_id = $1 FOR UPDATE',
+      [correlationId]
+    );
+    for (const row of bookings.rows) {
+      bookingIdSet.add(Number(row.id));
+    }
+
+    const propGuests = propertyId
+      ? await client.query(
+          'SELECT id FROM guests WHERE id > $1 AND created_property_id = $2',
+          [baselineMaxGuestId, propertyId]
+        )
+      : { rows: [] };
+    const propGuestIds = propGuests.rows.map((r) => Number(r.id)).filter((id) => id > 0);
+
+    const cleanupPlan = await cleanupReservationDependencyTree(client, {
+      reservationIds,
+      bookingIds: Array.from(bookingIdSet),
+      correlationIds: [correlationId],
+      baselineMaxGuestId,
+      propertyId,
+      ownedGuestIds: propGuestIds,
+      ownedGuestNames: SUITE_OWNED_GUEST_NAMES,
+      evidenceFilePaths: []
+    });
     await client.query('COMMIT');
+    await cleanupPlan.flushEvidenceFiles();
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -533,17 +613,19 @@ async function testBackendBookingCreateRejectsStaleDoubleBookingAttempt() {
 }
 
 async function main() {
-  await pool.query('SELECT 1');
-  await discoverProperty();
-  let response = null;
   try {
-    response = await fetchFn(`${baseUrl}/api/rooms?property_id=${propertyId}`);
-  } catch (_error) {
-    throw new Error(`Backend server is not reachable at ${baseUrl}. Start the backend before running these tests.`);
-  }
-  expect(response.ok, `Server responded with ${response.status} at ${baseUrl}`);
+    await pool.query('SELECT 1');
+    await discoverProperty();
+    let response = null;
+    try {
+      response = await fetchFn(`${baseUrl}/api/rooms?property_id=${propertyId}`, {
+        headers: authToken ? { 'Authorization': `Bearer ${authToken}` } : undefined
+      });
+    } catch (_error) {
+      throw new Error(`Backend server is not reachable at ${baseUrl}. Start the backend before running these tests.`);
+    }
+    expect(response.ok, `Server responded with ${response.status} at ${baseUrl}`);
 
-  try {
     await testAvailableRoomReturned();
     await testBookedRoomExcluded();
     await testCheckedInRoomExcluded();
@@ -559,12 +641,39 @@ async function main() {
 
     console.log('Availability regression tests passed (12 scenarios).');
   } finally {
+    let cleanupFailure = null;
     for (const correlationId of issuedCorrelationIds) {
       try {
         await cleanupCorrelation(correlationId);
       } catch (cleanupError) {
+        cleanupFailure = cleanupFailure || cleanupError;
         console.error(`Cleanup failed for correlation ${correlationId}: ${cleanupError.message}`);
       }
+    }
+    if (roomFixture && roomFixture.propertyId) {
+      try {
+        const remGuests = await pool.query(
+          'SELECT id FROM guests WHERE id > $1 AND created_property_id = $2',
+          [baselineMaxGuestId, roomFixture.propertyId]
+        );
+        const remGuestIds = remGuests.rows.map((r) => Number(r.id)).filter((id) => id > 0);
+        if (remGuestIds.length > 0) {
+          await cleanupOwnedGuestRows(pool, remGuestIds, {
+            baselineMaxGuestId,
+            ownedGuestIds: remGuestIds,
+            ownedGuestNames: SUITE_OWNED_GUEST_NAMES,
+            propertyId: roomFixture.propertyId
+          });
+        }
+        await cleanupCanonicalMultiRoomFixture(pool, roomFixture);
+        roomFixture = null;
+      } catch (fixtureCleanupError) {
+        cleanupFailure = cleanupFailure || fixtureCleanupError;
+        console.error(`Cleanup failed for canonical room fixture: ${fixtureCleanupError.message}`);
+      }
+    }
+    if (cleanupFailure) {
+      throw cleanupFailure;
     }
   }
 }

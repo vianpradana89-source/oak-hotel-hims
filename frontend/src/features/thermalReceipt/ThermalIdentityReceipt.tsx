@@ -21,7 +21,7 @@ export default function ThermalIdentityReceipt({ data }: Props) {
         {property.logoUrl && (
           <img src={property.logoUrl} alt="Logo" className="thermal-logo" />
         )}
-        <div className="thermal-hotel-name">{property.displayName || 'OAK HOTEL'}</div>
+        <div className="thermal-hotel-name">{property.displayName || 'OAK LAWANG'}</div>
         {property.tagline && (
           <div className="thermal-hotel-tagline">{property.tagline}</div>
         )}

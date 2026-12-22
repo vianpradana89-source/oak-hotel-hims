@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import type { CustomCategory, TransactionType } from './transactionDomainTypes';
+import type { CustomCategory, DepartmentOption, TransactionType } from './transactionDomainTypes';
 import {
+  fetchCategoriesApi,
   fetchCustomCategoriesApi,
   createCustomCategoryApi,
   toggleCustomCategoryApi
@@ -24,9 +25,10 @@ export const ExpenseCategoryManagerModal: React.FC<ExpenseCategoryManagerModalPr
   onCategoriesUpdated
 }) => {
   const [categories, setCategories] = useState<CustomCategory[]>([]);
+  const [departments, setDepartments] = useState<DepartmentOption[]>([]);
   const [loading, setLoading] = useState(false);
   const [newName, setNewName] = useState('');
-  const [newDept, setNewDept] = useState('GENERAL');
+  const [newDept, setNewDept] = useState('GA');
   const [creating, setCreating] = useState(false);
   const [togglingId, setTogglingId] = useState<string | number | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -41,8 +43,20 @@ export const ExpenseCategoryManagerModal: React.FC<ExpenseCategoryManagerModalPr
   const loadCategories = async () => {
     setLoading(true);
     try {
-      const data = await fetchCustomCategoriesApi(propertyId, transactionType);
+      const [data, catMeta] = await Promise.all([
+        fetchCustomCategoriesApi(propertyId, transactionType),
+        fetchCategoriesApi(propertyId).catch(() => null),
+      ]);
       setCategories(data);
+      if (catMeta && Array.isArray(catMeta.departments) && catMeta.departments.length > 0) {
+        setDepartments(catMeta.departments);
+        setNewDept((prev) =>
+          catMeta.departments.some((d) => d.code === prev)
+            ? prev
+            : catMeta.departments.find((d) => d.code === 'GA')?.code ||
+              catMeta.departments[0].code
+        );
+      }
     } catch (err: any) {
       setError(err.message || 'Gagal memuat daftar kategori kustom');
     } finally {
@@ -143,12 +157,22 @@ export const ExpenseCategoryManagerModal: React.FC<ExpenseCategoryManagerModalPr
                 onChange={(e) => setNewDept(e.target.value)}
                 className="px-2 py-1.5 bg-white border border-slate-200 rounded-lg focus:border-emerald-600 outline-none text-xs"
               >
-                <option value="GENERAL">Umum (General)</option>
-                <option value="FRONT_OFFICE">Front Office</option>
-                <option value="HOUSEKEEPING">Housekeeping</option>
-                <option value="FNB">F&B Restoran</option>
-                <option value="MAINTENANCE">Engineering</option>
-                <option value="ADMIN">Keuangan / Admin</option>
+                {departments.length > 0 ? (
+                  departments.map((d) => (
+                    <option key={d.code} value={d.code}>
+                      {d.name}
+                    </option>
+                  ))
+                ) : (
+                  <>
+                    <option value="GENERAL">Umum (General)</option>
+                    <option value="FRONT_OFFICE">Front Office</option>
+                    <option value="HOUSEKEEPING">Housekeeping</option>
+                    <option value="FNB">F&amp;B Restoran</option>
+                    <option value="MAINTENANCE">Engineering</option>
+                    <option value="ADMIN">Keuangan / Admin</option>
+                  </>
+                )}
               </select>
             </div>
             <button
@@ -183,7 +207,16 @@ export const ExpenseCategoryManagerModal: React.FC<ExpenseCategoryManagerModalPr
                       <span>{cat.name}</span>
                       <span className="text-[10px] text-slate-400 font-mono">({cat.code})</span>
                     </div>
-                    <div className="text-[10px] text-slate-500">Dept: {cat.department_code || 'GENERAL'}</div>
+                    <div className="text-[10px] text-slate-500">
+                      Dept:{' '}
+                      {departments.find(
+                        (d) =>
+                          d.code.toUpperCase() ===
+                          String(cat.department_code || 'GENERAL').toUpperCase()
+                      )?.name ||
+                        cat.department_code ||
+                        'GENERAL'}
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-2">

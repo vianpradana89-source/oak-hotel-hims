@@ -14,7 +14,8 @@ export type GuestCommunicationScope =
   | 'CRM_CAMPAIGN'
   | 'BIRTHDAY'
   | 'POST_STAY'
-  | 'PROMOTION';
+  | 'PROMOTION'
+  | 'CHECKIN_WELCOME';
 
 export type GuestCommunicationCategory =
   | 'CHECKOUT_REMINDER'
@@ -25,6 +26,7 @@ export type GuestCommunicationCategory =
   | 'BIRTHDAY'
   | 'PROMOTION'
   | 'POST_STAY'
+  | 'CHECKIN_WELCOME'
   | 'CUSTOM';
 
 export type GuestCommunicationStatus = 'INITIATED' | 'OPENED_WHATSAPP';

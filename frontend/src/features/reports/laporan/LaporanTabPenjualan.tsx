@@ -4,6 +4,9 @@ import {
   ErrorState,
   EmptyState,
   LaporanDropdown,
+  TablePaginationFooter,
+  paginateRows,
+  type ReportPageSize,
   formatIdr,
   formatNumber,
 } from './laporanUi';
@@ -110,7 +113,7 @@ export const SALES_MODE_OPTIONS: {
   },
   {
     value: 'dibatalkan',
-    label: 'Laporan Dibatalkan',
+    label: 'Laporan Dibatalkan & No-Show',
     icon: <IconXCircle className="w-3.5 h-3.5" />,
   },
   {
@@ -161,6 +164,7 @@ interface UnifiedSaleRow {
   roomLabel: string;
   durationOrQty: string;
   grossTotal: number;
+  netTotal: number;
   roomRate: number;
   discountAmount: number;
   amountPaid: number;
@@ -168,6 +172,7 @@ interface UnifiedSaleRow {
   paymentMethod: string;
   attachmentId: number | null;
   paymentEvidenceId: number | null;
+  otaVoucherId: number | null;
   buktiBayarPath: string | null;
   reservationId: number | null;
   hpp: number;
@@ -223,6 +228,8 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
     null
   );
   const [buktiModal, setBuktiModal] = useState<BuktiBayarModalInfo | null>(null);
+  const [page, setPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<ReportPageSize>(20);
 
   if (loading && !data) return <LoadingState label="Memuat data penjualan..." />;
   if (error && !data) return <ErrorState message={error.message} onRetry={onRetry} />;
@@ -258,6 +265,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       roomLabel: i.room_or_table && i.room_or_table !== '-' ? i.room_or_table : '-',
       durationOrQty: `${qty} item`,
       grossTotal,
+      netTotal,
       roomRate: unitPrice,
       discountAmount: disc,
       amountPaid,
@@ -265,6 +273,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       paymentMethod: i.payment_method || 'Cash',
       attachmentId: i.attachment_id ?? null,
       paymentEvidenceId: i.payment_evidence_id ?? null,
+      otaVoucherId: (i as any).ota_voucher_id ?? null,
       buktiBayarPath: i.bukti_bayar_path ?? null,
       reservationId: i.reservation_id ?? null,
       hpp,
@@ -323,6 +332,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       roomLabel,
       durationOrQty: durationLabel,
       grossTotal,
+      netTotal,
       roomRate,
       discountAmount: disc,
       amountPaid,
@@ -330,6 +340,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       paymentMethod: r.payment_method || 'Cash',
       attachmentId: r.attachment_id ?? null,
       paymentEvidenceId: r.payment_evidence_id ?? null,
+      otaVoucherId: r.ota_voucher_id ?? null,
       buktiBayarPath: r.bukti_bayar_path ?? null,
       reservationId: r.reservation_id ?? null,
       hpp: 0,
@@ -439,7 +450,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
       case 'paymentMethod':
         return r.paymentMethod || '-';
       case 'buktiBayar':
-        return r.paymentEvidenceId || r.attachmentId || (r.buktiBayarPath && r.buktiBayarPath.trim())
+        return r.paymentEvidenceId || r.attachmentId || (r as any).otaVoucherId || (r.buktiBayarPath && r.buktiBayarPath.trim())
           ? 'Ada Bukti'
           : 'Tanpa Bukti';
       case 'hpp':
@@ -515,7 +526,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
 
   const commercialRows = filteredRows.filter((r) => !r.isComplimentary);
   const totalTxCount = filteredRows.length;
-  const totalGrossAmount = commercialRows.reduce((s, r) => s + r.grossTotal, 0);
+  const totalNetAmount = commercialRows.reduce((s, r) => s + r.netTotal, 0);
   const totalPaidAmount = commercialRows.reduce((s, r) => s + r.amountPaid, 0);
   const totalHppAmount = filteredRows.reduce((s, r) => s + r.hpp, 0);
   const totalProfitAmount = commercialRows.reduce((s, r) => s + r.profit, 0);
@@ -523,7 +534,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
   const displayedDiscountTotal = isFiltered
     ? commercialRows.reduce((s, r) => s + r.discountAmount, 0)
     : totalDiscountAmount;
-  const totalNetAmount = Math.max(0, totalGrossAmount - displayedDiscountTotal);
+  const totalGrossAmount = totalNetAmount + displayedDiscountTotal;
   const totalUnpaidAmount = Math.max(0, totalNetAmount - totalPaidAmount);
   const displayedCompCount = isFiltered
     ? filteredRows.filter((r) => r.isComplimentary).length
@@ -544,6 +555,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
   const isRoomOnlyView = reportMode === 'penjualan_kamar';
 
   const colVals = (colKey: string) => modeRows.map((r) => getColumnDisplayValue(r, colKey));
+  const { paginatedRows, safePage } = paginateRows(filteredRows, page, pageSize);
 
   return (
     <div className="space-y-4 min-w-0">
@@ -553,7 +565,10 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
           <LaporanDropdown<SalesReportMode>
             value={reportMode}
             options={SALES_MODE_OPTIONS}
-            onChange={setReportMode}
+            onChange={(m) => {
+              setReportMode(m);
+              setPage(1);
+            }}
             variant="primary"
           />
         )}
@@ -563,7 +578,10 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setPage(1);
+            }}
             placeholder="Cari No. Booking, pelanggan, item, kamar..."
             className="w-full border border-slate-300 bg-white rounded-lg pl-9 pr-3.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:ring-1 focus:ring-emerald-600"
           />
@@ -577,6 +595,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
             onClick={() => {
               setColumnFilters({});
               setActiveSortCol(null);
+              setPage(1);
             }}
             className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50 cursor-pointer"
           >
@@ -776,7 +795,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filteredRows.map((row) => (
+                  paginatedRows.map((row) => (
                     <tr key={row.key} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-2.5 px-3 font-mono text-[11px] text-blue-700 font-semibold whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
@@ -836,6 +855,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                             reservationId: row.reservationId,
                             attachmentId: row.attachmentId,
                             paymentEvidenceId: row.paymentEvidenceId,
+                            otaVoucherId: (row as any).otaVoucherId,
                             buktiBayarPath: row.buktiBayarPath,
                           }}
                           onOpenModal={setBuktiModal}
@@ -1003,7 +1023,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filteredRows.map((row) => (
+                  paginatedRows.map((row) => (
                     <tr key={row.key} className="hover:bg-slate-50/80 transition-colors">
                       {/* 1. No. Booking */}
                       <td className="py-2.5 px-3 font-mono text-[11px] text-blue-700 font-semibold whitespace-nowrap">
@@ -1116,6 +1136,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                             reservationId: row.reservationId,
                             attachmentId: row.attachmentId,
                             paymentEvidenceId: row.paymentEvidenceId,
+                            otaVoucherId: (row as any).otaVoucherId,
                             buktiBayarPath: row.buktiBayarPath,
                           }}
                           onOpenModal={setBuktiModal}
@@ -1138,11 +1159,14 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
             </table>
           )}
         </div>
-        <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between">
-          <span>
-            Menampilkan {filteredRows.length} dari {modeRows.length} data
-          </span>
-        </div>
+        <TablePaginationFooter
+          totalFiltered={filteredRows.length}
+          totalAll={modeRows.length}
+          page={safePage}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={setPageSize}
+        />
       </div>
 
       {/* Modal Bukti Bayar */}

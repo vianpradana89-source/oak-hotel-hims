@@ -2,6 +2,20 @@ import React, { useState, useEffect, useRef } from 'react';
 import { AttendanceGateScreen } from './AttendanceGateScreen';
 import { HousekeepingMobileCrewView } from './HousekeepingMobileCrewView';
 import { EmployeeNotificationCenter } from './EmployeeNotificationCenter';
+import {
+  EmployeeTodayMovementsCard,
+  type TodayMovementsData
+} from './EmployeeTodayMovementsCard';
+import {
+  updateMobileAppBadge,
+  triggerUrgentMobileNotification,
+  unlockMobileAudioContext,
+  requestMobileNotificationPermission,
+  playUrgentHousekeepingAlarm,
+  stopUrgentHousekeepingAlarm,
+  setMobileAlarmRepeatMode,
+  type MobileAlarmRepeatMode,
+} from './mobileAlarmAndBadge';
 import type { EmployeeAttendanceStatus } from './attendanceTypes';
 import {
   attendanceEligibilityReasonText,
@@ -32,57 +46,21 @@ import {
   resolveManualLogoutEnabled,
   shouldLogoutAfterCheckOutResponse
 } from './employeeMobileLogoutUi';
-
-const Home = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
-  </svg>
-);
-const ClipboardList = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />
-  </svg>
-);
-const Building2 = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
-  </svg>
-);
-const Bell = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
-  </svg>
-);
-const User = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-  </svg>
-);
-const LogOut = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
-  </svg>
-);
-const CheckCircle2 = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-  </svg>
-);
-const RefreshCw = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-  </svg>
-);
-const Sparkles = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z" />
-  </svg>
-);
-const ChevronRight = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5l7 7-7 7" />
-  </svg>
-);
+import {
+  Home,
+  ClipboardList,
+  Building2,
+  Bell,
+  User,
+  LogOut,
+  CheckCircle2,
+  RefreshCw,
+  Sparkles,
+  ChevronRight,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 
 function EmployeeMobileLogoutConfirm({
   open,
@@ -132,7 +110,7 @@ interface EmployeeMobileWorkspaceProps {
 
 export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = ({
   propertyId,
-  propertyName = 'OAK Hotel Grand',
+  propertyName = 'OAK LAWANG',
   isPreview = false,
   initialTab = 'TASKS',
   onBackToDesktop,
@@ -213,6 +191,15 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
     done_today: 0,
     checkout_urgent: 0
   });
+  const [todayMovements, setTodayMovements] = useState<TodayMovementsData | null>(null);
+  const [movementsLoading, setMovementsLoading] = useState<boolean>(false);
+  const [urgentAlarmBanner, setUrgentAlarmBanner] = useState<{
+    title: string;
+    message: string;
+    roomNumber?: string;
+  } | null>(null);
+  const seenUrgentSignaturesRef = useRef<Set<string>>(new Set());
+  const initialTasksLoadedRef = useRef<boolean>(false);
 
   // WIB Live Clock
   useEffect(() => {
@@ -305,25 +292,107 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
     }
   };
 
-  // Fetch task statistics
+  const fetchTodayMovements = async (silent = false) => {
+    try {
+      if (!silent) setMovementsLoading(true);
+      const res = await authenticatedFetch(`/api/employee-mobile/today-movements?property_id=${propertyId}`);
+      if (res.ok) {
+        const json = await res.json();
+        if (json.status === 'OK' && json.data) {
+          setTodayMovements(json.data);
+        }
+      }
+    } catch (err) {
+      console.error('Failed to fetch today movements:', err);
+    } finally {
+      if (!silent) setMovementsLoading(false);
+    }
+  };
+
+  // Fetch task statistics & trigger alarm/badge for urgent FO requests
   const fetchTaskStats = async () => {
     try {
-      const [activeRes, histRes] = await Promise.all([
+      const [activeRes, histRes, hkSettingsRes] = await Promise.all([
         authenticatedFetch(`/api/housekeeping/tasks?property_id=${propertyId}&scope=active`),
-        authenticatedFetch(`/api/housekeeping/tasks?property_id=${propertyId}&scope=history`)
+        authenticatedFetch(`/api/housekeeping/tasks?property_id=${propertyId}&scope=history`),
+        authenticatedFetch(`/api/housekeeping/settings?property_id=${propertyId}`).catch(() => null),
       ]);
       const activeData = await activeRes.json();
       const histData = await histRes.json();
+      if (hkSettingsRes && hkSettingsRes.ok) {
+        try {
+          const hkSettingsJson = await hkSettingsRes.json();
+          const propAlarmMode = hkSettingsJson?.data?.alarm_repeat_mode as MobileAlarmRepeatMode | undefined;
+          if (propAlarmMode) {
+            setMobileAlarmRepeatMode(propAlarmMode);
+          }
+        } catch {
+          // ignore
+        }
+      }
 
       const activeTasks = activeRes.ok && activeData.status === 'OK' ? (activeData.data || []) : [];
       const historyTasks = histRes.ok && histData.status === 'OK' ? (histData.data || []) : [];
 
       const assigned = activeTasks.filter((t: any) => t.status === 'ASSIGNED' || t.status === 'ACKNOWLEDGED').length;
       const in_progress = activeTasks.filter((t: any) => t.status === 'IN_PROGRESS').length;
-      const done_today = historyTasks.length;
-      const checkout_urgent = activeTasks.filter((t: any) => t.task_type === 'CHECKOUT_ROOM_CHECK').length;
+
+      const todayJakarta = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date());
+      const done_today = historyTasks.filter((t: any) => {
+        const rawTs = t.completed_at || t.verified_at || t.updated_at || t.created_at;
+        if (!rawTs) return false;
+        try {
+          const d = new Date(rawTs);
+          if (Number.isNaN(d.getTime())) return false;
+          return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(d) === todayJakarta;
+        } catch {
+          return false;
+        }
+      }).length;
+
+      const urgentTasks = activeTasks.filter(
+        (t: any) =>
+          t.task_type === 'CHECKOUT_ROOM_CHECK' ||
+          t.priority === 'CRITICAL' ||
+          t.priority === 'URGENT' ||
+          String(t.title || '').includes('[FO MENUNGGU CHECK-IN]')
+      );
+      const checkout_urgent = urgentTasks.length;
+      const totalActiveBadge = assigned + in_progress;
 
       setTaskStats({ assigned, in_progress, done_today, checkout_urgent });
+      updateMobileAppBadge(totalActiveBadge);
+
+      for (const ut of urgentTasks) {
+        const sig = `${ut.id}:${ut.priority || ''}:${ut.updated_at || ut.created_at || ''}`;
+        if (!seenUrgentSignaturesRef.current.has(sig)) {
+          seenUrgentSignaturesRef.current.add(sig);
+          const isFoCheckinPing = String(ut.title || '').includes('[FO MENUNGGU CHECK-IN]') || String(ut.notes || '').includes('FO PERIKSA KAMAR');
+          const notifTitle = isFoCheckinPing
+            ? `⚡ FO Periksa Kamar ${ut.room_number || ''} (Tamu Check-in)`
+            : ut.task_type === 'CHECKOUT_ROOM_CHECK'
+            ? `🚨 Pemeriksaan Checkout Kamar ${ut.room_number || ''}`
+            : `🔔 Tugas Prioritas Kamar ${ut.room_number || ''}`;
+          const notifBody = isFoCheckinPing
+            ? `Front Office meminta percepatan kesiapan Kamar ${ut.room_number || ''} untuk tamu check-in sekarang.`
+            : ut.title || `Segera periksa Kamar ${ut.room_number || ''}.`;
+
+          if (initialTasksLoadedRef.current || isFoCheckinPing || ut.task_type === 'CHECKOUT_ROOM_CHECK') {
+            setUrgentAlarmBanner({
+              title: notifTitle,
+              message: notifBody,
+              roomNumber: ut.room_number ? String(ut.room_number) : undefined
+            });
+            void triggerUrgentMobileNotification({
+              title: notifTitle,
+              body: notifBody,
+              tag: `oak-urgent-${ut.id}`,
+              badgeCount: Math.max(1, totalActiveBadge)
+            });
+          }
+        }
+      }
+      initialTasksLoadedRef.current = true;
     } catch (err) {
       console.error('Failed to fetch task stats:', err);
     }
@@ -336,12 +405,35 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
       if (cancelled) return;
       await fetchAttendanceStatus(identity);
       await fetchOwnSchedule();
-      await fetchTaskStats();
+      await Promise.all([
+        fetchTaskStats(),
+        fetchTodayMovements(false),
+      ]);
     })();
+    const pollInterval = setInterval(() => {
+      if (!cancelled && typeof document !== 'undefined' && !document.hidden) {
+        void fetchTaskStats();
+        void fetchTodayMovements(true);
+      }
+    }, 15000);
     return () => {
       cancelled = true;
+      clearInterval(pollInterval);
     };
   }, [propertyId]);
+
+  useEffect(() => {
+    const handleFirstInteraction = () => {
+      unlockMobileAudioContext();
+      void requestMobileNotificationPermission();
+    };
+    window.addEventListener('click', handleFirstInteraction, { once: true });
+    window.addEventListener('touchstart', handleFirstInteraction, { once: true });
+    return () => {
+      window.removeEventListener('click', handleFirstInteraction);
+      window.removeEventListener('touchstart', handleFirstInteraction);
+    };
+  }, []);
 
   // Handle Clock-Out (Absen Pulang)
   const handleClockOut = async () => {
@@ -434,9 +526,10 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
                 <button
                   type="button"
                   onClick={requestLogoutConfirm}
-                  className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-transparent border border-red-300 text-red-700 hover:bg-red-50 transition cursor-pointer"
+                  className="w-full py-2.5 px-4 rounded-xl text-xs font-bold bg-white border border-red-300 text-red-700 hover:bg-red-50 transition shadow-2xs flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  {EMPLOYEE_MOBILE_LOGOUT_LABEL}
+                  <LogOut className="w-4 h-4" />
+                  <span>{EMPLOYEE_MOBILE_LOGOUT_LABEL} (Logout)</span>
                 </button>
               )}
             </div>
@@ -519,10 +612,10 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
   );
 
   return (
-    <div className="min-h-screen bg-stone-50 text-neutral-900 flex flex-col justify-between max-w-md mx-auto select-none shadow-xl">
+    <div className="h-screen h-[100dvh] max-h-[100dvh] bg-stone-50 text-neutral-900 flex flex-col max-w-md mx-auto select-none shadow-xl overflow-hidden">
       {/* Mode Pratinjau Banner */}
       {isPreview && (
-        <div className="bg-amber-500 text-neutral-950 px-3 py-1.5 text-[11px] font-bold text-center flex items-center justify-between border-b border-amber-600 shadow-xs">
+        <div className="shrink-0 bg-amber-500 text-neutral-950 px-3 py-1.5 text-[11px] font-bold text-center flex items-center justify-between border-b border-amber-600 shadow-xs">
           <div className="flex items-center gap-1.5">
             <span className="bg-black/20 px-1.5 py-0.5 rounded text-[9px] uppercase tracking-wider font-extrabold">MODE PRATINJAU</span>
             <span>Pratinjau Manajemen (Tidak Mengubah Status Absensi)</span>
@@ -540,7 +633,7 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
       )}
 
       {/* Compact Top Header (Dark Charcoal with Gold/Green Accent) */}
-      <header className="sticky top-0 z-40 bg-[#1c2321] border-b border-neutral-800 px-3.5 py-2.5 shadow-xs">
+      <header className="shrink-0 z-40 bg-[#1c2321] border-b border-neutral-800 px-3.5 py-2.5 shadow-xs">
         <div className="flex items-center justify-between gap-2">
           {/* Left: Brand & Department Title */}
           <div className="flex items-center gap-2 min-w-0">
@@ -591,12 +684,61 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
       </header>
 
       {/* Main Tab Content */}
-      <main className="flex-1 p-3.5 overflow-y-auto">
+      {urgentAlarmBanner && (
+        <div className="shrink-0 z-40 bg-rose-700 text-white px-3.5 py-2.5 border-b border-rose-500 shadow-md animate-pulse">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-extrabold tracking-wide">{urgentAlarmBanner.title}</div>
+              <p className="text-[11px] text-rose-100 mt-0.5 leading-snug">{urgentAlarmBanner.message}</p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => stopUrgentHousekeepingAlarm()}
+                className="p-1.5 rounded-lg bg-rose-800 hover:bg-rose-900 border border-rose-400 text-white cursor-pointer flex items-center justify-center"
+                title="Matikan Suara Alarm"
+              >
+                <VolumeX className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => playUrgentHousekeepingAlarm()}
+                className="p-1.5 rounded-lg bg-rose-800 hover:bg-rose-900 border border-rose-400 text-white cursor-pointer flex items-center justify-center"
+                title="Bunyikan Ulang Alarm"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopUrgentHousekeepingAlarm();
+                  setUrgentAlarmBanner(null);
+                  setActiveTab('TASKS');
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white text-rose-900 hover:bg-rose-50 text-[10px] font-extrabold shadow-xs cursor-pointer"
+              >
+                Buka Kamar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopUrgentHousekeepingAlarm();
+                  setUrgentAlarmBanner(null);
+                }}
+                className="p-1 rounded-lg text-rose-200 hover:text-white cursor-pointer flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      <main className="flex-1 p-3.5 overflow-y-auto overscroll-contain [-webkit-overflow-scrolling:touch]">
         {activeTab === 'HOME' && (
-          <div className="space-y-3.5 pb-20">
-            {/* Welcome Summary Card (White Surface) */}
-            <div className="bg-white border border-neutral-200/90 rounded-2xl p-4 shadow-xs">
-              <div className="flex items-center justify-between mb-2">
+          <div className="space-y-3 pb-20">
+            {/* Blok 1: Kartu Sapaan & Shift Terpadu (Compact Hero Card) */}
+            <div className="bg-white border border-neutral-200/90 rounded-2xl p-3.5 shadow-xs space-y-2.5">
+              <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold text-[#1b4332] uppercase tracking-wider bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-100">
                   Ringkasan Shift
                 </span>
@@ -604,26 +746,60 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
                   {currentTimeWib}
                 </span>
               </div>
-              <h3 className="font-serif font-bold text-base text-neutral-900 mb-1">
-                Halo, {employeeIdentity.employeeName}
-              </h3>
-              <p className="text-xs text-neutral-600 leading-relaxed mb-3">
-                {activeTaskCount > 0
-                  ? `Terdapat ${activeTaskCount} tugas kamar aktif yang perlu dikerjakan hari ini.`
-                  : 'Seluruh tugas kamar aktif hari ini telah selesai dibersihkan.'}
-              </p>
 
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800 font-semibold">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                <span>
-                  {attendanceStatus?.has_checked_in ? 'Absen Masuk: Terverifikasi' : 'Belum Absen'}
-                </span>
+              <div>
+                <h3 className="font-serif font-bold text-base text-neutral-900 leading-snug">
+                  Halo, {employeeIdentity.employeeName}
+                </h3>
+                <p className="text-xs text-neutral-600 leading-relaxed mt-0.5">
+                  {activeTaskCount > 0
+                    ? `Terdapat ${activeTaskCount} tugas kamar aktif yang perlu dikerjakan hari ini.`
+                    : 'Seluruh tugas kamar aktif hari ini telah selesai dibersihkan.'}
+                </p>
               </div>
+
+              {/* Baris Terpadu: Status Absensi & Jadwal Shift Hari Ini */}
+              <div className="flex items-center justify-between gap-2 flex-wrap pt-2 border-t border-neutral-100">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800 font-semibold">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>
+                    {attendanceStatus?.has_checked_in ? 'Absen Masuk: Terverifikasi' : 'Belum Absen'}
+                  </span>
+                </div>
+
+                <div className="text-[11px] text-neutral-600 font-medium truncate">
+                  {todaySchedule ? (
+                    <span>
+                      {todaySchedule.work_status === 'WORK'
+                        ? (todaySchedule.shift_name || todaySchedule.shift_code || 'Shift Aktif')
+                        : nonWorkingScheduleLabel(todaySchedule.work_status)}
+                      {todaySchedule.work_status === 'WORK' && (todaySchedule.shift_start || todaySchedule.shift_end) && (
+                        <span className="font-mono text-[10px] text-neutral-500 ml-1">
+                          ({todaySchedule.shift_start ? new Date(todaySchedule.shift_start).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : '—'}
+                          –
+                          {todaySchedule.shift_end ? new Date(todaySchedule.shift_end).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : '—'})
+                        </span>
+                      )}
+                    </span>
+                  ) : (
+                    <span className="text-neutral-400">Jadwal: Reguler ({hotelDate || 'Hari Ini'})</span>
+                  )}
+                </div>
+              </div>
+
+              {!attendanceStatus?.has_checked_in && (
+                <button
+                  type="button"
+                  onClick={() => setAttendanceGateOpen(true)}
+                  disabled={clockInBlocked || !employeeIdentity}
+                  className="w-full py-2 px-4 rounded-xl font-bold text-xs bg-[#1b4332] text-white hover:bg-[#143225] shadow-xs transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Clock In Sekarang
+                </button>
+              )}
             </div>
 
-            {renderSelfSchedulePanel()}
-
-            {/* Quick Metrics */}
+            {/* Blok 2: Tiga Kotak Statistik Tugas Harian */}
             <div className="grid grid-cols-3 gap-2 text-center">
               <div className="bg-white border border-neutral-200/90 rounded-xl p-2.5 shadow-2xs">
                 <span className="text-lg font-bold text-amber-600">{taskStats.assigned}</span>
@@ -635,48 +811,54 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
               </div>
               <div className="bg-white border border-neutral-200/90 rounded-xl p-2.5 shadow-2xs">
                 <span className="text-lg font-bold text-emerald-700">{taskStats.done_today}</span>
-                <p className="text-[10px] font-medium text-neutral-500 mt-0.5">Selesai</p>
+                <p className="text-[10px] font-medium text-neutral-500 mt-0.5">Selesai Hari Ini</p>
               </div>
             </div>
 
-            {/* Quick Action Shortcuts */}
-            <div className="space-y-2">
+            {/* Blok 3: Panel Pergerakan Tamu Hari Ini (Belum Check-in, Sudah Check-in, Check-out) */}
+            <EmployeeTodayMovementsCard
+              data={todayMovements}
+              loading={movementsLoading}
+              onOpenTasksTab={() => setActiveTab('TASKS')}
+              onRefresh={() => void fetchTodayMovements(false)}
+            />
+
+            {/* Blok 4: Tombol Pintas Operasional (2 Kolom Kompak) */}
+            <div className="space-y-1.5">
               <h4 className="text-[11px] font-bold text-neutral-500 uppercase tracking-wider px-1">
                 Akses Operasional
               </h4>
-              <button
-                type="button"
-                onClick={() => setActiveTab('TASKS')}
-                className="w-full p-3.5 rounded-2xl bg-white border border-neutral-200/90 hover:border-[#1b4332]/40 flex items-center justify-between shadow-xs transition group text-left cursor-pointer"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#1b4332] border border-emerald-200 flex items-center justify-center shrink-0">
-                    <ClipboardList className="w-4.5 h-4.5" />
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('TASKS')}
+                  className="p-2.5 rounded-2xl bg-white border border-neutral-200/90 hover:border-[#1b4332]/40 flex items-center gap-2 shadow-xs transition group text-left cursor-pointer"
+                >
+                  <div className="w-8 h-8 rounded-xl bg-emerald-50 text-[#1b4332] border border-emerald-200 flex items-center justify-center shrink-0">
+                    <ClipboardList className="w-4 h-4" />
                   </div>
-                  <div>
-                    <p className="font-bold text-xs text-neutral-900">Buka Daftar Tugas Housekeeping</p>
-                    <p className="text-[11px] text-neutral-500">Mulai pembersihan & verifikasi checkout</p>
+                  <div className="min-w-0 flex-1">
+                    <p className="font-bold text-[11px] leading-tight text-neutral-900">Daftar Tugas HK</p>
+                    <p className="text-[10px] leading-tight text-neutral-500 mt-0.5">Kamar & Checkout</p>
                   </div>
-                </div>
-                <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:text-neutral-700" />
-              </button>
+                  <ChevronRight className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 shrink-0" />
+                </button>
 
-              <button
-                type="button"
-                onClick={() => setActiveTab('NOTIF')}
-                className="w-full p-3.5 rounded-2xl bg-white border border-neutral-200/90 hover:border-amber-400/40 flex items-center justify-between shadow-xs transition group text-left cursor-pointer"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 flex items-center justify-center shrink-0">
-                    <Bell className="w-4.5 h-4.5" />
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('NOTIF')}
+                  className="p-2.5 rounded-2xl bg-white border border-neutral-200/90 hover:border-amber-400/40 flex items-center gap-2 shadow-xs transition group text-left cursor-pointer"
+                >
+                  <div className="w-8 h-8 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 flex items-center justify-center shrink-0">
+                    <Bell className="w-4 h-4" />
                   </div>
-                  <div>
-                    <p className="font-bold text-xs text-neutral-900">Notifikasi & Permintaan FO</p>
-                    <p className="text-[11px] text-neutral-500">Pemeriksaan checkout express & pesan tamu</p>
+                  <div className="min-w-0 flex-1">
+                    <p className="font-bold text-[11px] leading-tight text-neutral-900">Notifikasi FO</p>
+                    <p className="text-[10px] leading-tight text-neutral-500 mt-0.5">Pesan & Panggilan</p>
                   </div>
-                </div>
-                <ChevronRight className="w-4 h-4 text-neutral-400 group-hover:text-neutral-700" />
-              </button>
+                  <ChevronRight className="w-3.5 h-3.5 text-neutral-400 group-hover:text-neutral-700 shrink-0" />
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -761,8 +943,15 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
               <div className="p-3 rounded-xl bg-neutral-50 border border-neutral-200 text-left text-xs space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-neutral-600 font-medium">Status Absen Masuk:</span>
-                  <span className="text-emerald-700 font-bold">
-                    {attendanceStatus?.has_checked_in ? '✓ Sudah Masuk' : 'Belum Absen'}
+                  <span className="text-emerald-700 font-bold inline-flex items-center gap-1">
+                    {attendanceStatus?.has_checked_in ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Sudah Masuk</span>
+                      </>
+                    ) : (
+                      'Belum Absen'
+                    )}
                   </span>
                 </div>
                 {attendanceStatus?.today_check_in && (
@@ -775,8 +964,15 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
                 )}
                 <div className="flex items-center justify-between">
                   <span className="text-neutral-600 font-medium">Status Absen Pulang:</span>
-                  <span className="text-amber-700 font-bold">
-                    {attendanceStatus?.has_checked_out ? '✓ Sudah Pulang' : 'Belum Pulang'}
+                  <span className="text-amber-700 font-bold inline-flex items-center gap-1">
+                    {attendanceStatus?.has_checked_out ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5 text-amber-600" />
+                        <span>Sudah Pulang</span>
+                      </>
+                    ) : (
+                      'Belum Pulang'
+                    )}
                   </span>
                 </div>
               </div>
@@ -817,9 +1013,10 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
                 <button
                   type="button"
                   onClick={requestLogoutConfirm}
-                  className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-transparent border border-red-300 text-red-700 hover:bg-red-50 transition cursor-pointer"
+                  className="w-full py-2.5 px-4 rounded-xl text-xs font-bold bg-white border border-red-300 text-red-700 hover:bg-red-50 transition shadow-2xs flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  {EMPLOYEE_MOBILE_LOGOUT_LABEL}
+                  <LogOut className="w-4 h-4" />
+                  <span>{EMPLOYEE_MOBILE_LOGOUT_LABEL} (Logout)</span>
                 </button>
               )}
             </div>
@@ -892,7 +1089,7 @@ export const EmployeeMobileWorkspace: React.FC<EmployeeMobileWorkspaceProps> = (
       )}
 
       {/* Bottom 5-Tab Touch-friendly Navigation (Compact Charcoal Bar) */}
-      <nav className="sticky bottom-0 z-40 bg-[#1c2321] border-t border-neutral-800 px-2 py-1.5 shadow-2xl">
+      <nav className="shrink-0 z-40 bg-[#1c2321] border-t border-neutral-800 px-2 py-1.5 shadow-2xl">
         <div className="grid grid-cols-5 gap-1">
           <button
             type="button"

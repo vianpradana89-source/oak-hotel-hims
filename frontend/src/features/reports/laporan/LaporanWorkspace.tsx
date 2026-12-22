@@ -16,7 +16,7 @@ import {
   AKUNTANSI_SUBVIEW_OPTIONS,
   type AkuntansiSubView,
 } from './LaporanTabAkuntansi';
-import { useLaporanWorkspace } from './useLaporanWorkspace';
+import { useLaporanWorkspace, clearLaporanWorkspaceCache } from './useLaporanWorkspace';
 import { useDailyOperations } from './useDailyOperations';
 import { downloadExportXml, buildLaporanSheets } from './exportLaporan';
 import { formatInclusiveRangeDisplay } from './laporanPeriods';
@@ -152,7 +152,7 @@ export const LaporanWorkspace: React.FC<LaporanWorkspaceProps> = ({
 
   const dailyHotelDate = range ? range.start : todayHotelDate;
   const { dailyOps, dailyKpis, dailyOpsError, loading: dailyLoading } = useDailyOperations(
-    propertyId,
+    isAkuntansiOnly ? null : propertyId,
     dailyHotelDate,
     lastReloadToken
   );
@@ -160,6 +160,7 @@ export const LaporanWorkspace: React.FC<LaporanWorkspaceProps> = ({
   const loadingAll = loading || dailyLoading;
 
   const onRetry = () => {
+    clearLaporanWorkspaceCache();
     refresh();
   };
 
@@ -300,6 +301,7 @@ export const LaporanWorkspace: React.FC<LaporanWorkspaceProps> = ({
         return (
           <LaporanTabMetodeBayar
             data={financials}
+            analytics={analytics}
             loading={loading}
             error={financialsError}
             onRetry={onRetry}
@@ -316,6 +318,7 @@ export const LaporanWorkspace: React.FC<LaporanWorkspaceProps> = ({
             financials={financials}
             financialsError={financialsError}
             analytics={analytics}
+            analyticsError={analyticsError}
             loading={loadingAll}
             onRetry={onRetry}
             subView={akuntansiSubView}
@@ -331,21 +334,24 @@ export const LaporanWorkspace: React.FC<LaporanWorkspaceProps> = ({
     <div className="laporan-workspace space-y-4 min-w-0">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="text-xs uppercase tracking-wider text-emerald-800 font-bold">
-            {isAkuntansiOnly
-              ? 'Keuangan & Akuntansi Terpadu'
-              : 'Laporan & Analitik Operasional'}
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+            {isAkuntansiOnly ? (
+              <IconScale className="w-5 h-5" />
+            ) : (
+              <IconBarChart3 className="w-5 h-5" />
+            )}
           </div>
-          <h3 className="text-xl font-bold text-gray-900 mt-0.5">
-            {isAkuntansiOnly ? 'Akuntansi' : 'Laporan'}
-          </h3>
-          <p className="text-xs text-gray-500 mt-1">
-            {range
-              ? formatInclusiveRangeDisplay(range.start, range.end)
-              : 'Pilih periode untuk memuat laporan'}
-            {propertyId ? '' : ' — pilih properti dulu'}
-          </p>
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 leading-tight">
+              {isAkuntansiOnly ? 'Akuntansi' : 'Laporan'}
+            </h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {isAkuntansiOnly
+                ? 'Buku pencatatan jurnal akuntansi, hutang usaha, piutang, dan rekonsiliasi keuangan.'
+                : 'Laporan operasional harian, analitik okupansi kamar, penjualan, pembelian, dan arus kas.'}
+            </p>
+          </div>
         </div>
         <div className="flex items-center gap-2">
           <button

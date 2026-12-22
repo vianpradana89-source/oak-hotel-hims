@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import type {
   QuotationDraft,
   QuotationDraftItem,
@@ -10,6 +10,7 @@ import {
   calculateQuotationItemDiscount,
 } from './quotationDraft';
 import { formatHotelCurrency } from './GuestDocumentContent';
+import { authenticatedFetch } from '../../lib/authenticatedFetch';
 
 function formatThousandDots(val: number | string | undefined | null): string {
   if (val === undefined || val === null || val === '') return '';
@@ -25,12 +26,492 @@ function parseThousandDots(raw: string): number {
   return Number.isFinite(num) ? num : 0;
 }
 
+function formatIndoDateShort(dateStr: string): string {
+  try {
+    const d = new Date(dateStr + 'T00:00:00');
+    return d.toLocaleDateString('id-ID', {
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+    });
+  } catch {
+    return dateStr;
+  }
+}
+
+interface RoomTypeOption {
+  id: number;
+  code: string;
+  name: string;
+  base_rate: number;
+  is_active?: boolean;
+}
+
+interface RatePlanOption {
+  id: number;
+  room_type_id: number;
+  code: string;
+  name: string;
+  meal_plan: string;
+  base_rate: number;
+  is_active?: boolean;
+  inclusion?: string;
+}
+
+interface NightlyBreakdownItem {
+  stay_date: string;
+  day_of_week: number;
+  final_room_rate: number;
+  base_rate: number;
+}
+
+interface QuoteCacheItem {
+  nights: number;
+  room_subtotal: number;
+  effective_average_nightly_rate: number;
+  nightly_breakdown: NightlyBreakdownItem[];
+  has_varying_rates: boolean;
+}
+
+interface AvailableRoom {
+  id: number;
+  room_number: string;
+  floor: string | null;
+  name: string | null;
+}
+
+interface AvailableRoomTypeGroup {
+  id: number;
+  code: string;
+  name: string;
+  rooms: AvailableRoom[];
+}
+
 export interface QuotationEditorProps {
   draft: QuotationDraft;
   onChange: (draft: QuotationDraft) => void;
+  propertyId?: number;
+  authFetch?: (input: string, init?: RequestInit) => Promise<Response>;
 }
 
-export default function QuotationEditor({ draft, onChange }: QuotationEditorProps) {
+export default function QuotationEditor({ draft, onChange, propertyId, authFetch }: QuotationEditorProps) {
+  const fetchFn = authFetch || authenticatedFetch;
+
+  // Master Room Types & Rate Plans
+  const [roomTypes, setRoomTypes] = useState<RoomTypeOption[]>([]);
+  const [ratePlans, setRatePlans] = useState<RatePlanOption[]>([]);
+  const [masterLoading, setMasterLoading] = useState<boolean>(false);
+
+  // Active autocomplete popover index (which item row is currently active)
+  const [activeAutocompleteIndex, setActiveAutocompleteIndex] = useState<number | null>(null);
+
+  // Cache for price quotes: key = `${propertyId}_${roomTypeId}_${ratePlanId}_${checkIn}_${checkOut}`
+  const [quotesCache, setQuotesCache] = useState<Record<string, QuoteCacheItem>>({});
+  const [quotesLoading, setQuotesLoading] = useState<boolean>(false);
+
+  // Ref for handling clicks outside
+  const autocompleteContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Available physical rooms for Pro Forma mode
+  const [showRoomPicker, setShowRoomPicker] = useState<boolean>(false);
+  const [availableRoomsData, setAvailableRoomsData] = useState<AvailableRoomTypeGroup[] | null>(null);
+  const [availableRoomsLoading, setAvailableRoomsLoading] = useState<boolean>(false);
+  const [availableRoomsError, setAvailableRoomsError] = useState<string | null>(null);
+
+  // Auto-close room picker when switching back to quotation mode
+  useEffect(() => {
+    if (draft.docType !== 'proforma') {
+      setShowRoomPicker(false);
+    }
+  }, [draft.docType]);
+
+  const fetchAvailableRooms = async () => {
+    if (!propertyId || !draft.checkIn || !draft.checkOut || draft.checkIn >= draft.checkOut) {
+      return;
+    }
+    setAvailableRoomsLoading(true);
+    setAvailableRoomsError(null);
+    try {
+      const res = await fetchFn(
+        `/api/bookings/create-availability?property_id=${propertyId}&check_in=${draft.checkIn}&check_out=${draft.checkOut}&stay_type=OVERNIGHT`
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const roomTypesList: AvailableRoomTypeGroup[] = Array.isArray(json?.data?.room_types)
+          ? json.data.room_types
+          : [];
+        setAvailableRoomsData(roomTypesList);
+      } else {
+        const errJson = await res.json().catch(() => null);
+        setAvailableRoomsError(errJson?.message || 'Gagal memuat ketersediaan kamar.');
+      }
+    } catch (err: any) {
+      setAvailableRoomsError(err?.message || 'Gagal menghubungi server.');
+    } finally {
+      setAvailableRoomsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (
+      draft.checkIn &&
+      draft.checkOut &&
+      draft.checkIn < draft.checkOut &&
+      propertyId
+    ) {
+      fetchAvailableRooms();
+    }
+  }, [draft.checkIn, draft.checkOut, propertyId]);
+
+  const selectedRooms = useMemo(() => {
+    if (!draft.roomNumber) return [];
+    return draft.roomNumber
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }, [draft.roomNumber]);
+
+  const toggleRoomSelection = (roomNum: string) => {
+    const current = draft.roomNumber
+      ? draft.roomNumber.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const index = current.indexOf(roomNum);
+    let updated: string[];
+    if (index >= 0) {
+      updated = current.filter((r) => r !== roomNum);
+    } else {
+      updated = [...current, roomNum];
+    }
+    updateDraftField('roomNumber', updated.join(', '));
+  };
+
+  // Click outside & Escape listener
+  useEffect(() => {
+    function handleClickOutside(event: MouseEvent) {
+      if (
+        autocompleteContainerRef.current &&
+        !autocompleteContainerRef.current.contains(event.target as Node)
+      ) {
+        setActiveAutocompleteIndex(null);
+      }
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setActiveAutocompleteIndex(null);
+      }
+    }
+
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
+
+  // Fetch Master Room Types and Rate Plans on mount or when propertyId changes
+  useEffect(() => {
+    if (!propertyId) return;
+    let cancelled = false;
+
+    async function loadMasterData() {
+      setMasterLoading(true);
+      try {
+        const [rtRes, rpRes] = await Promise.all([
+          fetchFn(`/api/room-types?property_id=${propertyId}&active=true`),
+          fetchFn(`/api/pricing/rate-plans?property_id=${propertyId}&is_active=true`),
+        ]);
+
+        if (!cancelled && rtRes.ok) {
+          const rtJson = await rtRes.json();
+          const rts: RoomTypeOption[] = Array.isArray(rtJson?.data)
+            ? rtJson.data
+            : Array.isArray(rtJson)
+            ? rtJson
+            : [];
+          setRoomTypes(rts.filter((r) => r.is_active !== false));
+        }
+
+        if (!cancelled && rpRes.ok) {
+          const rpJson = await rpRes.json();
+          const rps: RatePlanOption[] = Array.isArray(rpJson)
+            ? rpJson
+            : Array.isArray(rpJson?.data)
+            ? rpJson.data
+            : [];
+          setRatePlans(rps.filter((p) => p.is_active !== false));
+        }
+      } catch (err) {
+        console.error('Gagal memuat master tipe kamar atau rate plan untuk quotation:', err);
+      } finally {
+        if (!cancelled) setMasterLoading(false);
+      }
+    }
+
+    loadMasterData();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [propertyId, fetchFn]);
+
+  // Valid stay dates check
+  const hasValidDates = Boolean(
+    draft.checkIn &&
+    draft.checkOut &&
+    draft.checkIn < draft.checkOut
+  );
+
+  const stayNightsCount = useMemo(() => {
+    if (!hasValidDates || !draft.checkIn || !draft.checkOut) return 0;
+    try {
+      const dIn = new Date(draft.checkIn + 'T00:00:00');
+      const dOut = new Date(draft.checkOut + 'T00:00:00');
+      const diffMs = dOut.getTime() - dIn.getTime();
+      const n = Math.round(diffMs / (1000 * 60 * 60 * 24));
+      return n > 0 ? n : 1;
+    } catch {
+      return 1;
+    }
+  }, [hasValidDates, draft.checkIn, draft.checkOut]);
+
+  // Fetch quotes for room types when autocomplete is active and dates are valid
+  useEffect(() => {
+    if (!propertyId || !hasValidDates || activeAutocompleteIndex === null || roomTypes.length === 0) {
+      return;
+    }
+
+    const checkIn = draft.checkIn!;
+    const checkOut = draft.checkOut!;
+    const activeItem = draft.items[activeAutocompleteIndex];
+    const query = (activeItem?.description || '').trim().toLowerCase();
+
+    // Matching room types for current input
+    const matchingRts = roomTypes.filter(
+      (rt) => !query || rt.name.toLowerCase().includes(query) || rt.code.toLowerCase().includes(query)
+    );
+
+    // Collect pairs needing quote
+    const pairsToQuote: { rt: RoomTypeOption; plan: RatePlanOption }[] = [];
+    for (const rt of matchingRts) {
+      const plans = ratePlans.filter((p) => p.room_type_id === rt.id && p.is_active !== false);
+      const effectivePlans = plans.length > 0 ? plans : [
+        { id: 0, room_type_id: rt.id, code: 'STD', name: 'Room Only', meal_plan: 'EP', base_rate: rt.base_rate, is_active: true }
+      ];
+      for (const plan of effectivePlans) {
+        const cacheKey = `${propertyId}_${rt.id}_${plan.id || 0}_${checkIn}_${checkOut}`;
+        if (!quotesCache[cacheKey]) {
+          pairsToQuote.push({ rt, plan });
+        }
+      }
+    }
+
+    if (pairsToQuote.length === 0) return;
+
+    let cancelled = false;
+    setQuotesLoading(true);
+
+    (async () => {
+      try {
+        const results: Record<string, QuoteCacheItem> = {};
+        await Promise.all(
+          pairsToQuote.map(async ({ rt, plan }) => {
+            const cacheKey = `${propertyId}_${rt.id}_${plan.id || 0}_${checkIn}_${checkOut}`;
+            try {
+              const res = await fetchFn('/api/pricing/quote', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  property_id: propertyId,
+                  room_type_id: rt.id,
+                  rate_plan_id: plan.id > 0 ? plan.id : undefined,
+                  check_in: checkIn,
+                  check_out: checkOut,
+                  stay_type: 'OVERNIGHT',
+                }),
+              });
+              if (!res.ok) return;
+              const json = await res.json();
+              const quoteData = json.data || json;
+              const breakdown: NightlyBreakdownItem[] = (quoteData.nightly_breakdown || []).map((n: any) => ({
+                stay_date: n.stay_date,
+                day_of_week: n.day_of_week,
+                final_room_rate: Number(n.final_room_rate || n.base_rate || 0),
+                base_rate: Number(n.base_rate || 0),
+              }));
+              const distinctRates = new Set(breakdown.map((n) => n.final_room_rate));
+              const hasVaryingRates = distinctRates.size > 1;
+              const nights = quoteData.nights || breakdown.length || 1;
+              const roomSubtotal = Number(quoteData.room_subtotal || breakdown.reduce((acc, b) => acc + b.final_room_rate, 0));
+              const effectiveAvg = nights > 0 ? Math.round(roomSubtotal / nights) : (plan.base_rate || rt.base_rate);
+
+              results[cacheKey] = {
+                nights,
+                room_subtotal: roomSubtotal,
+                effective_average_nightly_rate: effectiveAvg,
+                nightly_breakdown: breakdown,
+                has_varying_rates: hasVaryingRates,
+              };
+            } catch {
+              // ignore single quote error
+            }
+          })
+        );
+
+        if (!cancelled && Object.keys(results).length > 0) {
+          setQuotesCache((prev) => ({ ...prev, ...results }));
+        }
+      } finally {
+        if (!cancelled) setQuotesLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [propertyId, hasValidDates, activeAutocompleteIndex, draft.checkIn, draft.checkOut, draft.items, roomTypes, ratePlans, quotesCache, fetchFn]);
+
+  // Handler: Select single rate or uniform rate
+  const handleSelectSingleRate = (
+    itemIndex: number,
+    rt: RoomTypeOption,
+    plan: RatePlanOption,
+    ratePerNight: number,
+    nights: number
+  ) => {
+    const mealLabel =
+      plan.meal_plan === 'EP' || plan.code.toUpperCase().includes('RO')
+        ? 'ROOM ONLY'
+        : 'WITH BREAKFAST';
+
+    const itemDescription = `${rt.name} — ${plan.name}`;
+    const finalNote = plan.inclusion?.trim() ? plan.inclusion.trim() : mealLabel;
+    const finalQty = nights > 0 ? nights : 1;
+    const finalUnit = 'malam';
+
+    const updatedItems = draft.items.map((it, i) =>
+      i === itemIndex
+        ? {
+            ...it,
+            description: itemDescription,
+            qty: finalQty,
+            unit: finalUnit,
+            unitPrice: ratePerNight,
+            note: finalNote,
+          }
+        : it
+    );
+
+    let nextRoomNumber = draft.roomNumber;
+    if (draft.docType === 'proforma' && !nextRoomNumber?.trim()) {
+      const availableRooms =
+        availableRoomsData?.find(
+          (g) => g.id === rt.id || g.code.toUpperCase() === rt.code.toUpperCase()
+        )?.rooms || [];
+      if (availableRooms.length > 0) {
+        nextRoomNumber = availableRooms[0].room_number;
+      }
+    }
+
+    onChange({
+      ...draft,
+      items: updatedItems,
+      roomNumber: nextRoomNumber,
+    });
+
+    setActiveAutocompleteIndex(null);
+  };
+
+  // Handler: Select Average Daily Rate (ADR) - 1 row with detailed breakdown note
+  const handleSelectAverageDailyRate = (
+    itemIndex: number,
+    rt: RoomTypeOption,
+    plan: RatePlanOption,
+    quote: QuoteCacheItem
+  ) => {
+    const breakdownDetails = quote.nightly_breakdown
+      .map((b) => `${formatIndoDateShort(b.stay_date)}: ${formatHotelCurrency(b.final_room_rate)}`)
+      .join(', ');
+
+    const itemDescription = `${rt.name} — ${plan.name}`;
+    const finalNote = `Rata-rata ${quote.nights} Malam: ${formatHotelCurrency(quote.effective_average_nightly_rate)}/malam (${breakdownDetails})`;
+    const finalQty = quote.nights > 0 ? quote.nights : 1;
+    const finalUnit = 'malam';
+
+    const updatedItems = draft.items.map((it, i) =>
+      i === itemIndex
+        ? {
+            ...it,
+            description: itemDescription,
+            qty: finalQty,
+            unit: finalUnit,
+            unitPrice: quote.effective_average_nightly_rate,
+            note: finalNote,
+          }
+        : it
+    );
+
+    let nextRoomNumber = draft.roomNumber;
+    if (draft.docType === 'proforma' && !nextRoomNumber?.trim()) {
+      const availableRooms =
+        availableRoomsData?.find(
+          (g) => g.id === rt.id || g.code.toUpperCase() === rt.code.toUpperCase()
+        )?.rooms || [];
+      if (availableRooms.length > 0) {
+        nextRoomNumber = availableRooms[0].room_number;
+      }
+    }
+
+    onChange({
+      ...draft,
+      items: updatedItems,
+      roomNumber: nextRoomNumber,
+    });
+
+    setActiveAutocompleteIndex(null);
+  };
+
+  // Handler: Select Itemized Nights - Splice row into N rows (one per stay date)
+  const handleSelectItemizedNights = (
+    itemIndex: number,
+    rt: RoomTypeOption,
+    plan: RatePlanOption,
+    quote: QuoteCacheItem
+  ) => {
+    const newItemsList = [...draft.items];
+    const generatedRows: QuotationDraftItem[] = quote.nightly_breakdown.map((b) =>
+      createQuotationDraftItem({
+        description: `${rt.name} - ${formatIndoDateShort(b.stay_date)}`,
+        qty: 1,
+        unit: 'malam',
+        unitPrice: b.final_room_rate,
+        discountType: 'amount',
+        discountValue: 0,
+        note: `${plan.name} (Tarif tgl ${formatIndoDateShort(b.stay_date)})`,
+      })
+    );
+
+    // Replace single row with itemized rows
+    newItemsList.splice(itemIndex, 1, ...generatedRows);
+
+    let nextRoomNumber = draft.roomNumber;
+    if (draft.docType === 'proforma' && !nextRoomNumber) {
+      const availableForRt = availableRoomsData?.find(
+        (g) => g.id === rt.id || g.code.toUpperCase() === rt.code.toUpperCase()
+      )?.rooms;
+      if (availableForRt && availableForRt.length > 0) {
+        nextRoomNumber = availableForRt[0].room_number;
+      }
+    }
+
+    onChange({
+      ...draft,
+      items: newItemsList,
+      roomNumber: nextRoomNumber,
+    });
+
+    setActiveAutocompleteIndex(null);
+  };
   // Update helpers ensuring immutable updates
   const updateDraftField = <K extends keyof QuotationDraft>(key: K, value: QuotationDraft[K]) => {
     onChange({
@@ -74,27 +555,101 @@ export default function QuotationEditor({ draft, onChange }: QuotationEditorProp
 
   return (
     <div className="space-y-4 text-stone-800 text-xs sm:text-sm">
-      {/* 1. Mode Header */}
-      <div className="bg-white border border-stone-200 rounded-lg p-3 sm:p-4 shadow-sm">
-        <div className="flex items-center justify-between mb-1.5">
+      {/* 1. Format Dokumen & Mode Header */}
+      <div className="bg-white border border-stone-200 rounded-lg p-3 sm:p-4 shadow-sm space-y-3">
+        <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-stone-500 uppercase tracking-wider">
-            Mode Penawaran
+            Format Dokumen
           </span>
           <span
-            className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
+            className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium ${
               draft.mode === 'reservation'
                 ? 'bg-emerald-100 text-emerald-800'
                 : 'bg-stone-100 text-stone-700'
             }`}
           >
-            {draft.mode === 'reservation' ? 'Dari Reservasi' : 'Manual'}
+            {draft.mode === 'reservation' ? 'Sumber: Reservasi' : 'Sumber: Manual'}
           </span>
         </div>
-        <p className="text-xs text-stone-500 leading-relaxed">
-          {draft.mode === 'reservation'
-            ? 'Data awal diambil dari reservasi. Perubahan di dokumen ini tidak mengubah reservasi.'
-            : 'Penawaran manual — tidak terhubung ke reservasi.'}
-        </p>
+
+        {/* Format Selector Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              onChange({
+                ...draft,
+                docType: 'quotation',
+                showFinancialSummary: false,
+                showPaymentInstructions: false,
+              });
+            }}
+            className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+              draft.docType !== 'proforma'
+                ? 'border-emerald-600 bg-emerald-50/60 ring-1 ring-emerald-600 text-emerald-950 shadow-xs'
+                : 'border-stone-200 bg-stone-50/40 text-stone-700 hover:bg-stone-50'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-xs font-bold text-stone-900">Quotation / Penawaran Tarif</span>
+              {draft.docType !== 'proforma' && (
+                <span className="w-2 h-2 rounded-full bg-emerald-600"></span>
+              )}
+            </div>
+            <p className="text-[11px] text-stone-500 leading-snug">
+              Informasi tipe kamar &amp; tarif per satuan tanpa total kalkulasi dan tanpa nomor kamar (katalog penawaran awal).
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onChange({
+                ...draft,
+                docType: 'proforma',
+                showFinancialSummary: true,
+                showPaymentInstructions: true,
+              });
+            }}
+            className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+              draft.docType === 'proforma'
+                ? 'border-emerald-600 bg-emerald-50/60 ring-1 ring-emerald-600 text-emerald-950 shadow-xs'
+                : 'border-stone-200 bg-stone-50/40 text-stone-700 hover:bg-stone-50'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-xs font-bold text-stone-900">Pro Forma Invoice</span>
+              {draft.docType === 'proforma' && (
+                <span className="w-2 h-2 rounded-full bg-emerald-600"></span>
+              )}
+            </div>
+            <p className="text-[11px] text-stone-500 leading-snug">
+              Tagihan sementara pemesanan teralokasi: mencantumkan nomor kamar, total tagihan, dan rekening transfer.
+            </p>
+          </button>
+        </div>
+
+        {/* Display Options Toggles */}
+        <div className="pt-2 border-t border-stone-100 flex flex-wrap gap-4 text-xs">
+          <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              className="rounded border-stone-300 text-emerald-600 focus:ring-emerald-500"
+              checked={draft.showFinancialSummary ?? draft.docType === 'proforma'}
+              onChange={(e) => updateDraftField('showFinancialSummary', e.target.checked)}
+            />
+            <span className="text-stone-700 font-medium">Tampilkan Ringkasan &amp; Total Tagihan</span>
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              className="rounded border-stone-300 text-emerald-600 focus:ring-emerald-500"
+              checked={draft.showPaymentInstructions ?? draft.docType === 'proforma'}
+              onChange={(e) => updateDraftField('showPaymentInstructions', e.target.checked)}
+            />
+            <span className="text-stone-700 font-medium">Tampilkan Rekening Transfer Bank</span>
+          </label>
+        </div>
       </div>
 
       {/* Customer Section + Quotation Meta - side by side on large screens */}
@@ -281,16 +836,52 @@ export default function QuotationEditor({ draft, onChange }: QuotationEditorProp
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-stone-600 mb-1">
-              Nomor Kamar
-            </label>
-            <input
-              type="text"
-              className="w-full min-w-0 rounded border border-stone-300 px-2.5 py-1.5 text-xs text-stone-800 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600"
-              placeholder="Contoh: 101"
-              value={draft.roomNumber || ''}
-              onChange={(e) => updateDraftField('roomNumber', e.target.value)}
-            />
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-medium text-stone-600">
+                Nomor Kamar
+              </label>
+              <div className="flex items-center gap-1.5">
+                {draft.docType !== 'proforma' && (
+                  <span className="text-[10px] text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
+                    Disembunyikan di cetak
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowRoomPicker((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded border transition-colors ${
+                    showRoomPicker
+                      ? 'bg-emerald-700 text-white border-emerald-800 shadow-xs'
+                      : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                  }`}
+                  title="Cek dan pilih kamar fisik yang tersedia di tanggal ini"
+                >
+                  <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
+                  </svg>
+                  {showRoomPicker ? 'Tutup Pilihan' : 'Pilih Kamar Tersedia'}
+                </button>
+              </div>
+            </div>
+            <div className="relative">
+              <input
+                type="text"
+                className="w-full min-w-0 rounded border border-stone-300 px-2.5 py-1.5 text-xs text-stone-800 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 pr-6"
+                placeholder={draft.docType !== 'proforma' ? 'Opsional (tidak dicetak pada penawaran tarif)' : 'Contoh: 101, 102 (atau klik tombol di atas)'}
+                value={draft.roomNumber || ''}
+                onChange={(e) => updateDraftField('roomNumber', e.target.value)}
+              />
+              {draft.docType === 'proforma' && Boolean(draft.roomNumber) && (
+                <button
+                  type="button"
+                  onClick={() => updateDraftField('roomNumber', '')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-600 text-xs font-bold leading-none"
+                  title="Hapus nomor kamar"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
           </div>
           <div className="sm:col-span-2">
             <label className="block text-xs font-medium text-stone-600 mb-1">
@@ -304,15 +895,187 @@ export default function QuotationEditor({ draft, onChange }: QuotationEditorProp
               onChange={(e) => updateDraftField('roomType', e.target.value)}
             />
           </div>
+
+          {/* Pro Forma Available Room Picker Panel */}
+          {draft.docType === 'proforma' && showRoomPicker && (
+            <div className="sm:col-span-2 bg-stone-50 border border-emerald-300 rounded-lg p-3 space-y-2.5 shadow-sm">
+              <div className="flex items-center justify-between pb-1.5 border-b border-stone-200">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-stone-800">
+                    <svg className="w-3.5 h-3.5 text-emerald-700" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
+                    </svg>
+                    <span>PILIH NOMOR KAMAR TERSEDIA (PRO FORMA)</span>
+                  </div>
+                  <div className="text-[11px] text-stone-500">
+                    {draft.checkIn && draft.checkOut && draft.checkIn < draft.checkOut ? (
+                      <span>
+                        Periode: <strong className="text-stone-700">{formatIndoDateShort(draft.checkIn)}</strong> s/d <strong className="text-stone-700">{formatIndoDateShort(draft.checkOut)}</strong>
+                      </span>
+                    ) : (
+                      <span className="text-amber-700 font-medium">
+                        Tentukan tanggal Check-in dan Check-out di atas terlebih dahulu.
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {draft.checkIn && draft.checkOut && draft.checkIn < draft.checkOut && (
+                    <button
+                      type="button"
+                      onClick={fetchAvailableRooms}
+                      disabled={availableRoomsLoading}
+                      className="p-1 text-stone-500 hover:text-emerald-700 hover:bg-stone-100 rounded transition-colors"
+                      title="Muat ulang ketersediaan kamar"
+                    >
+                      <svg className={`w-3.5 h-3.5 ${availableRoomsLoading ? 'animate-spin' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                      </svg>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowRoomPicker(false)}
+                    className="p-1 text-stone-400 hover:text-stone-600 rounded transition-colors text-xs font-bold leading-none"
+                    title="Tutup panel pemilih kamar"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              {/* Panel Content */}
+              {!draft.checkIn || !draft.checkOut || draft.checkIn >= draft.checkOut ? (
+                <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2.5">
+                  ⚠️ Silakan tentukan tanggal <strong>Check-in</strong> dan <strong>Check-out</strong> yang valid di atas agar sistem dapat menampilkan nomor kamar yang benar-benar kosong.
+                </div>
+              ) : availableRoomsLoading ? (
+                <div className="flex items-center justify-center py-4 text-xs text-stone-500 gap-2">
+                  <div className="w-4 h-4 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin" />
+                  <span>Memeriksa ketersediaan kamar dari database...</span>
+                </div>
+              ) : availableRoomsError ? (
+                <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded p-2.5 flex items-center justify-between">
+                  <span>{availableRoomsError}</span>
+                  <button
+                    type="button"
+                    onClick={fetchAvailableRooms}
+                    className="underline text-red-800 font-medium ml-2"
+                  >
+                    Coba lagi
+                  </button>
+                </div>
+              ) : availableRoomsData ? (
+                <div className="space-y-2">
+                  {availableRoomsData.length === 0 || availableRoomsData.every((rt) => rt.rooms.length === 0) ? (
+                    <div className="text-xs text-stone-600 bg-white border border-stone-200 rounded p-3 text-center">
+                      Semua kamar telah terisi (penuh) atau sedang dalam pemeliharaan pada periode ini.
+                    </div>
+                  ) : (
+                    availableRoomsData.map((rt) => {
+                      const isMatchingItem = draft.items.some(
+                        (it) =>
+                          it.description.toLowerCase().includes(rt.name.toLowerCase()) ||
+                          it.description.toLowerCase().includes(rt.code.toLowerCase())
+                      );
+                      return (
+                        <div key={rt.id} className="bg-white border border-stone-200 rounded p-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between text-xs font-semibold text-stone-700">
+                            <span className="flex items-center gap-1.5">
+                              <span>{rt.name}</span>
+                              <span className="text-[10px] font-normal text-stone-400">({rt.code})</span>
+                              {isMatchingItem && (
+                                <span className="text-[9px] bg-emerald-100 text-emerald-800 px-1 py-0.5 rounded font-medium">
+                                  Cocok dengan Item
+                                </span>
+                              )}
+                            </span>
+                            <span className="text-[10px] font-normal text-stone-500">
+                              {rt.rooms.length} kamar tersedia
+                            </span>
+                          </div>
+                          {rt.rooms.length === 0 ? (
+                            <p className="text-[11px] text-stone-400 italic">Tidak ada kamar tersedia untuk tipe ini.</p>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5 pt-0.5">
+                              {rt.rooms.map((room) => {
+                                const isSelected = selectedRooms.includes(room.room_number);
+                                return (
+                                  <button
+                                    key={room.id}
+                                    type="button"
+                                    onClick={() => toggleRoomSelection(room.room_number)}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-all ${
+                                      isSelected
+                                        ? 'bg-emerald-700 text-white border border-emerald-800 shadow-xs ring-1 ring-emerald-600'
+                                        : 'bg-stone-50 hover:bg-emerald-50 text-stone-800 border border-stone-200 hover:border-emerald-300'
+                                    }`}
+                                  >
+                                    {isSelected && <span>✓</span>}
+                                    <span>Kamar {room.room_number}</span>
+                                    {room.floor && (
+                                      <span className={`text-[10px] ${isSelected ? 'text-emerald-200' : 'text-stone-400'}`}>
+                                        (Lt. {room.floor})
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+
+                  {/* Selected Rooms Summary Footer */}
+                  <div className="flex items-center justify-between pt-1 border-t border-stone-200 text-xs text-stone-600">
+                    <div>
+                      {selectedRooms.length > 0 ? (
+                        <span>
+                          Terpilih: <strong className="text-emerald-800 font-semibold">{selectedRooms.join(', ')}</strong> ({selectedRooms.length} kamar)
+                        </span>
+                      ) : (
+                        <span className="text-stone-400 italic">Belum ada kamar yang dipilih.</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {selectedRooms.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => updateDraftField('roomNumber', '')}
+                          className="text-stone-500 hover:text-red-600 text-xs underline"
+                        >
+                          Kosongkan
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowRoomPicker(false)}
+                        className="bg-emerald-700 hover:bg-emerald-800 text-white px-2.5 py-1 rounded text-xs font-medium shadow-xs"
+                      >
+                        Selesai
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
         </div>
       </div>
 
        {/* 5. Line Items */}
        <div className="bg-white border border-stone-200 rounded-lg p-3 sm:p-4 shadow-sm space-y-3">
-         <div className="border-b border-stone-100 pb-2">
+         <div className="border-b border-stone-100 pb-2 space-y-1.5">
            <span className="text-xs font-semibold text-stone-700 uppercase tracking-wider">
              Item Penawaran ({draft.items.length})
            </span>
+           {draft.docType !== 'proforma' && (
+             <div className="p-2 rounded bg-amber-50/70 border border-amber-200/80 text-[11px] text-amber-900 leading-snug">
+               <strong>Format Penawaran Tarif:</strong> Dokumen cetak/PDF akan menampilkan tabel tarif per satuan (tanpa kolom Qty &amp; Subtotal). Gunakan kolom <em>Catatan baris item</em> untuk menambahkan fasilitas kamar.
+             </div>
+           )}
          </div>
 
          {draft.items.length === 0 ? (
@@ -346,15 +1109,360 @@ export default function QuotationEditor({ draft, onChange }: QuotationEditorProp
 
                    {/* Main Fields Row: Deskripsi, Qty, Satuan, Harga Satuan */}
                    <div className="grid grid-cols-12 sm:grid-cols-[minmax(0,1fr)_64px_84px_150px] gap-2">
-                     {/* 1. Deskripsi Item */}
-                     <div className="col-span-12 sm:col-auto min-w-0">
-                       <input
-                         type="text"
-                         className="w-full min-w-0 rounded border border-stone-300 px-2.5 py-1.5 text-xs text-stone-800 placeholder-stone-400 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 bg-white"
-                         placeholder="Deskripsi item *"
-                         value={item.description}
-                         onChange={(e) => updateItem(index, { description: e.target.value })}
-                       />
+                     {/* 1. Deskripsi Item with Smart Rate Calendar Autocomplete */}
+                     <div
+                       className="col-span-12 sm:col-auto min-w-0 relative"
+                       ref={activeAutocompleteIndex === index ? autocompleteContainerRef : undefined}
+                     >
+                       <div className="relative">
+                         <input
+                           type="text"
+                           className="w-full min-w-0 rounded border border-stone-300 px-2.5 py-1.5 text-xs text-stone-800 placeholder-stone-400 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 bg-white pr-6"
+                           placeholder="Deskripsi item * (Ketik tipe kamar cth: Deluxe)"
+                           value={item.description}
+                           onFocus={() => setActiveAutocompleteIndex(index)}
+                           onChange={(e) => {
+                             updateItem(index, { description: e.target.value });
+                             setActiveAutocompleteIndex(index);
+                           }}
+                         />
+                         <button
+                           type="button"
+                           tabIndex={-1}
+                           onClick={() =>
+                             setActiveAutocompleteIndex(activeAutocompleteIndex === index ? null : index)
+                           }
+                           className="absolute right-1 top-1/2 -translate-y-1/2 text-stone-400 hover:text-emerald-700 text-[11px] px-1 py-0.5 rounded cursor-pointer"
+                           title="Buka Referensi Tarif Kamar & Paket"
+                         >
+                           ▾
+                         </button>
+                       </div>
+
+                       {/* Autocomplete Popover */}
+                       {activeAutocompleteIndex === index && (
+                         <div className="absolute top-full left-0 mt-1 z-50 w-full sm:w-[460px] max-h-84 overflow-y-auto bg-white rounded-lg shadow-xl border border-stone-200 p-2.5 space-y-2 text-xs">
+                           {/* Popover Header */}
+                           <div className="flex items-center justify-between pb-1.5 border-b border-stone-100">
+                             <div className="flex items-center gap-1.5">
+                               <span className="font-bold text-stone-700 text-[11px] uppercase tracking-wider">
+                                 Referensi Tarif Kamar &amp; Paket
+                               </span>
+                               {quotesLoading && (
+                                 <span className="text-[10px] text-emerald-600 animate-pulse font-medium">
+                                   • Memuat tarif kalender...
+                                 </span>
+                               )}
+                             </div>
+                             <button
+                               type="button"
+                               onClick={() => setActiveAutocompleteIndex(null)}
+                               className="text-stone-400 hover:text-stone-600 font-bold text-xs p-0.5 rounded cursor-pointer"
+                               title="Tutup"
+                             >
+                               ✕
+                             </button>
+                           </div>
+
+                           {/* Date Context Banner */}
+                           {hasValidDates ? (
+                             <div className="p-2 rounded bg-emerald-50 border border-emerald-200/80 text-[11px] text-emerald-900 leading-snug flex items-center justify-between">
+                               <div>
+                                 <span className="font-semibold">📅 Periode:</span> {draft.checkIn} s.d.{' '}
+                                 {draft.checkOut}
+                                 <span className="ml-1 text-emerald-700 font-bold">
+                                   ({stayNightsCount} malam)
+                                 </span>
+                               </div>
+                               <span className="text-[10px] bg-emerald-200/70 text-emerald-800 px-1.5 py-0.5 rounded font-medium">
+                                 Tarif Kalender
+                               </span>
+                             </div>
+                           ) : (
+                             <div className="p-2 rounded bg-amber-50 border border-amber-200/80 text-[11px] text-amber-900 leading-snug">
+                               💡 <strong>Tips:</strong> Pilih tanggal <em>Check-in</em> &amp; <em>Check-out</em> pada
+                               bagian <strong>Informasi Menginap</strong> di atas untuk melihat tarif otomatis sesuai kalender
+                               (weekday/weekend){draft.docType === 'proforma' ? ' serta ketersediaan nomor kamar' : ''}. Menampilkan <strong>Tarif Dasar (Base Rate)</strong>:
+                             </div>
+                           )}
+
+                           {/* Master Room Types Suggestions */}
+                           {masterLoading ? (
+                             <div className="py-4 text-center text-stone-400 text-xs">
+                               Memuat master tipe kamar...
+                             </div>
+                           ) : (() => {
+                             const itemQuery = (item.description || '').trim().toLowerCase();
+                             const matchingRts = roomTypes.filter(
+                               (rt) =>
+                                 !itemQuery ||
+                                 rt.name.toLowerCase().includes(itemQuery) ||
+                                 rt.code.toLowerCase().includes(itemQuery)
+                             );
+
+                             if (matchingRts.length === 0) {
+                               return (
+                                 <div className="py-4 text-center text-stone-400 text-xs">
+                                   Tidak ada tipe kamar yang sesuai dengan &quot;{item.description}&quot;.
+                                 </div>
+                               );
+                             }
+
+                             return (
+                               <div className="space-y-2">
+                                 {matchingRts.map((rt) => {
+                                   const rtPlans = ratePlans.filter(
+                                     (p) => p.room_type_id === rt.id && p.is_active !== false
+                                   );
+                                   const effectivePlans: RatePlanOption[] =
+                                     rtPlans.length > 0
+                                       ? rtPlans
+                                       : [
+                                           {
+                                             id: 0,
+                                             room_type_id: rt.id,
+                                             code: 'STD',
+                                             name: 'Room Only (Tarif Dasar)',
+                                             meal_plan: 'EP',
+                                             base_rate: rt.base_rate,
+                                             is_active: true,
+                                           },
+                                         ];
+
+                                   return (
+                                     <div
+                                       key={rt.id}
+                                       className="rounded-lg border border-stone-200 bg-stone-50/40 p-2 space-y-1.5"
+                                     >
+                                       {/* Room Type Header */}
+                                       <div className="flex items-center justify-between">
+                                         <span className="font-bold text-stone-900 text-xs">
+                                           {rt.name}
+                                         </span>
+                                         <span className="text-[10px] font-mono text-stone-400">
+                                           {rt.code}
+                                         </span>
+                                       </div>
+
+                                       {/* Available physical room numbers for this room type */}
+                                        <div className="pt-1 pb-0.5 border-t border-stone-200/60">
+                                           {!hasValidDates ? (
+                                             <span className="text-[10px] text-amber-700 italic">
+                                               ⚠️ Tentukan tanggal Check-in &amp; Check-out di atas untuk melihat ketersediaan nomor kamar.
+                                             </span>
+                                           ) : availableRoomsLoading ? (
+                                             <span className="text-[10px] text-stone-400 animate-pulse">
+                                               • Memeriksa ketersediaan nomor kamar...
+                                             </span>
+                                           ) : (() => {
+                                             const availableForRt =
+                                               availableRoomsData?.find(
+                                                 (g) =>
+                                                   g.id === rt.id ||
+                                                   g.code.toUpperCase() === rt.code.toUpperCase()
+                                               )?.rooms || [];
+
+                                             if (availableForRt.length === 0) {
+                                               return (
+                                                 <span className="text-[10px] text-rose-600 font-medium bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded">
+                                                   ⚠️ Tidak ada kamar fisik tersedia (Penuh)
+                                                 </span>
+                                               );
+                                             }
+
+                                             return (
+                                               <div className="flex flex-wrap items-center gap-1">
+                                                 <span className="text-[10px] text-stone-600 font-medium">
+                                                   Kamar Tersedia ({availableForRt.length}):
+                                                 </span>
+                                                 {availableForRt.map((r) => {
+                                                   const isSelected = selectedRooms.includes(r.room_number);
+                                                   return (
+                                                     <button
+                                                       key={r.id}
+                                                       type="button"
+                                                       onClick={(e) => {
+                                                         e.stopPropagation();
+                                                         toggleRoomSelection(r.room_number);
+                                                       }}
+                                                       className={`text-[10px] px-2 py-0.5 rounded font-bold border transition-colors cursor-pointer ${
+                                                         isSelected
+                                                           ? 'bg-emerald-700 text-white border-emerald-800 shadow-xs ring-1 ring-emerald-600'
+                                                           : 'bg-white hover:bg-emerald-50 text-stone-800 border-stone-300 hover:border-emerald-500'
+                                                       }`}
+                                                       title={`Klik untuk ${isSelected ? 'membatalkan' : 'mengalokasikan'} Kamar ${r.room_number}`}
+                                                     >
+                                                       {isSelected ? '✓ ' : ''}Kamar {r.room_number}
+                                                       {r.floor ? ` (Lt. ${r.floor})` : ''}
+                                                     </button>
+                                                   );
+                                                 })}
+                                               </div>
+                                             );
+                                           })()}
+                                        </div>
+
+                                       {/* Plans under this Room Type */}
+                                       <div className="space-y-1.5">
+                                         {effectivePlans.map((plan) => {
+                                           const cacheKey = `${propertyId}_${rt.id}_${plan.id || 0}_${draft.checkIn}_${draft.checkOut}`;
+                                           const quote = hasValidDates ? quotesCache[cacheKey] : null;
+
+                                           const isBreakfast =
+                                             plan.meal_plan === 'BB' ||
+                                             plan.code.toUpperCase().includes('BF') ||
+                                             plan.name.toLowerCase().includes('breakfast');
+
+                                           const hasVaryingRates = quote ? quote.has_varying_rates : false;
+                                           const effectiveRate = quote
+                                             ? quote.effective_average_nightly_rate
+                                             : plan.base_rate > 0
+                                             ? plan.base_rate
+                                             : rt.base_rate;
+
+                                           return (
+                                             <div
+                                               key={plan.id}
+                                               className="p-2 rounded bg-white border border-stone-200/90 hover:border-emerald-500 transition-colors shadow-2xs space-y-1.5"
+                                             >
+                                               <div className="flex items-center justify-between gap-1">
+                                                 <div className="flex items-center gap-1.5">
+                                                   <span className="font-semibold text-stone-800 text-[11px]">
+                                                     {plan.name}
+                                                   </span>
+                                                   <span
+                                                     className={`px-1.5 py-0.2 rounded text-[10px] font-medium ${
+                                                       isBreakfast
+                                                         ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                                         : 'bg-stone-100 text-stone-700 border border-stone-200'
+                                                     }`}
+                                                   >
+                                                     {isBreakfast ? 'With Breakfast' : 'Room Only'}
+                                                   </span>
+                                                 </div>
+
+                                                 {!hasVaryingRates && (
+                                                   <span className="font-bold text-emerald-800 font-mono text-xs">
+                                                     {formatHotelCurrency(effectiveRate)}
+                                                     <span className="text-[10px] font-normal text-stone-500">
+                                                       {' '}
+                                                       /malam
+                                                     </span>
+                                                   </span>
+                                                 )}
+                                               </div>
+
+                                               {/* Multi-night varying rates (Weekday vs Weekend) */}
+                                               {hasVaryingRates && quote ? (
+                                                 <div className="space-y-1.5 pt-1 border-t border-stone-100">
+                                                   <div className="flex items-center justify-between text-[11px]">
+                                                      <span className="font-medium text-rose-700 bg-rose-50 border border-rose-200 px-1 rounded text-[10px]">
+                                                        ⚠️ Tarif Berbeda (Weekday vs Weekend)
+                                                      </span>
+                                                      <span className="font-mono text-stone-600 text-[11px]">
+                                                        Rata-rata:{' '}
+                                                        <strong className="text-emerald-800">
+                                                          {formatHotelCurrency(
+                                                            quote.effective_average_nightly_rate
+                                                          )}
+                                                        </strong>
+                                                        /malam
+                                                      </span>
+                                                   </div>
+
+                                                   {/* Date pills breakdown */}
+                                                   <div className="flex flex-wrap gap-1">
+                                                     {quote.nightly_breakdown.map((b) => (
+                                                       <span
+                                                         key={b.stay_date}
+                                                         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-stone-100 text-stone-700 text-[10px] font-mono border border-stone-200"
+                                                       >
+                                                         <span>{formatIndoDateShort(b.stay_date)}:</span>
+                                                         <strong className="text-stone-900">
+                                                           {formatHotelCurrency(b.final_room_rate)}
+                                                         </strong>
+                                                       </span>
+                                                     ))}
+                                                   </div>
+
+                                                   {/* Action Buttons: 2 Options */}
+                                                   <div className="grid grid-cols-2 gap-1.5 pt-1">
+                                                     <button
+                                                       type="button"
+                                                       onClick={() =>
+                                                         handleSelectAverageDailyRate(
+                                                           index,
+                                                           rt,
+                                                           plan,
+                                                           quote
+                                                         )
+                                                       }
+                                                       className="p-1.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-[11px] font-medium text-left transition-colors cursor-pointer"
+                                                     >
+                                                       <div className="font-bold text-emerald-950">
+                                                         Rata-rata (1 Baris)
+                                                       </div>
+                                                       <div className="text-[10px] text-emerald-700 leading-tight">
+                                                         {formatHotelCurrency(
+                                                           quote.effective_average_nightly_rate
+                                                         )}
+                                                         /malam + rincian
+                                                       </div>
+                                                     </button>
+
+                                                     <button
+                                                       type="button"
+                                                       onClick={() =>
+                                                         handleSelectItemizedNights(
+                                                           index,
+                                                           rt,
+                                                           plan,
+                                                           quote
+                                                         )
+                                                       }
+                                                       className="p-1.5 rounded bg-stone-100 hover:bg-stone-200 text-stone-900 border border-stone-300 text-[11px] font-medium text-left transition-colors cursor-pointer"
+                                                     >
+                                                       <div className="font-bold text-stone-950">
+                                                         Pecah per Malam
+                                                       </div>
+                                                       <div className="text-[10px] text-stone-600 leading-tight">
+                                                         {quote.nights} baris terpisah per tanggal
+                                                       </div>
+                                                     </button>
+                                                   </div>
+                                                 </div>
+                                               ) : (
+                                                 /* Single rate or uniform rate */
+                                                 <div className="flex items-center justify-end pt-1">
+                                                   <button
+                                                     type="button"
+                                                     onClick={() =>
+                                                       handleSelectSingleRate(
+                                                         index,
+                                                         rt,
+                                                         plan,
+                                                         effectiveRate,
+                                                         stayNightsCount
+                                                       )
+                                                     }
+                                                     className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] shadow-xs transition-colors cursor-pointer"
+                                                   >
+                                                     Pilih Tarif Ini
+                                                   </button>
+                                                 </div>
+                                               )}
+                                             </div>
+                                           );
+                                         })}
+                                       </div>
+                                     </div>
+                                   );
+                                 })}
+                               </div>
+                             );
+                           })()}
+                         </div>
+                       )}
                      </div>
 
                      {/* 2. Qty */}
@@ -469,7 +1577,7 @@ export default function QuotationEditor({ draft, onChange }: QuotationEditorProp
                        <input
                          type="text"
                          className="w-full min-w-0 rounded border border-stone-200 px-2.5 py-1 text-xs text-stone-600 placeholder-stone-400 bg-white focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600"
-                         placeholder="Catatan baris item (opsional)..."
+                          placeholder="Catatan baris item / rincian tarif (opsional)..."
                          value={item.note || ''}
                          onChange={(e) => updateItem(index, { note: e.target.value })}
                        />
@@ -745,6 +1853,12 @@ export default function QuotationEditor({ draft, onChange }: QuotationEditorProp
             </span>
           </div>
         </div>
+
+        {!(draft.showFinancialSummary ?? draft.docType === 'proforma') && (
+          <div className="mt-2.5 p-2.5 rounded bg-stone-100 border border-stone-200 text-[11px] text-stone-600 leading-relaxed">
+            <span className="font-semibold text-stone-800">Status Cetak:</span> Ringkasan finansial dan Grand Total saat ini <strong>disembunyikan</strong> dari cetakan / PDF Quotation. Calon tamu hanya menerima daftar pilihan kamar dan tarif per satuan.
+          </div>
+        )}
       </div>
 
       {/* 8. Notes & Terms */}

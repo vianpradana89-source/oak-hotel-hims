@@ -15,6 +15,7 @@
  */
 
 import { normalizeRole } from '../auth/permissions';
+import type { EffectiveAccessResponse } from '../auth/accessControl';
 
 export interface DepositGuaranteeCapabilities {
   canViewSummary: boolean;
@@ -27,21 +28,51 @@ export interface DepositGuaranteeCapabilities {
   canReturnIdentity: boolean;
 }
 
-export function getDepositGuaranteeCapabilities(roleName?: string | null): DepositGuaranteeCapabilities {
+export function getDepositGuaranteeCapabilities(
+  roleName?: string | null,
+  effectiveAccess?: EffectiveAccessResponse | null
+): DepositGuaranteeCapabilities {
+  if (effectiveAccess?.is_platform_super_admin) {
+    return {
+      canViewSummary: true,
+      canReceiveDeposit: true,
+      canApplyDeposit: true,
+      canUnapplyDeposit: true,
+      canRefundDeposit: true,
+      canReverseDeposit: true,
+      canHoldIdentity: true,
+      canReturnIdentity: true,
+    };
+  }
+
+  const transaksiAccess = effectiveAccess?.effective?.['Transaksi'];
+  const kalenderAccess = effectiveAccess?.effective?.['Kalender'];
+
+  if (transaksiAccess || kalenderAccess) {
+    const canView = transaksiAccess?.view?.allowed === true || kalenderAccess?.view?.allowed === true;
+    const canTransact =
+      transaksiAccess?.create?.allowed === true ||
+      transaksiAccess?.edit?.allowed === true ||
+      kalenderAccess?.create?.allowed === true ||
+      kalenderAccess?.edit?.allowed === true;
+    const canDelete = transaksiAccess?.delete?.allowed === true || kalenderAccess?.delete?.allowed === true;
+
+    return {
+      canViewSummary: canView,
+      canReceiveDeposit: canTransact,
+      canApplyDeposit: canTransact,
+      canUnapplyDeposit: canTransact,
+      canRefundDeposit: canTransact,
+      canReverseDeposit: canDelete || canTransact,
+      canHoldIdentity: canTransact,
+      canReturnIdentity: canTransact,
+    };
+  }
+
   const norm = normalizeRole(roleName);
   switch (norm) {
     case 'Super Admin':
     case 'General Manager':
-      return {
-        canViewSummary: true,
-        canReceiveDeposit: true,
-        canApplyDeposit: true,
-        canUnapplyDeposit: true,
-        canRefundDeposit: true,
-        canReverseDeposit: true,
-        canHoldIdentity: true,
-        canReturnIdentity: true,
-      };
     case 'Front Office':
       return {
         canViewSummary: true,

@@ -714,13 +714,18 @@ export async function applyGroupDeposit(pool: Pool, input: ApplyGroupDepositInpu
       deposit.purpose === undefined || deposit.purpose === null
         ? null
         : String(deposit.purpose).trim().toUpperCase();
-    if (depositPurpose !== null && depositPurpose !== 'ADVANCE_PAYMENT') {
+    if (depositPurpose === 'SECURITY_DEPOSIT') {
+      // Allow converting group security deposit to advance payment when operator explicitly applies it to group bill
+      await client.query(
+        `UPDATE deposits SET purpose = 'ADVANCE_PAYMENT' WHERE id = $1`,
+        [depositId]
+      );
+      deposit.purpose = 'ADVANCE_PAYMENT';
+    } else if (depositPurpose !== null && depositPurpose !== 'ADVANCE_PAYMENT') {
       throw domainError(
         409,
         'SECURITY_DEPOSIT_APPLY_FORBIDDEN',
-        depositPurpose === 'SECURITY_DEPOSIT'
-          ? 'Jaminan (SECURITY_DEPOSIT) tidak dapat digunakan ke tagihan.'
-          : `Deposit dengan purpose ${depositPurpose} tidak dapat diterapkan ke tagihan.`
+        `Deposit dengan purpose ${depositPurpose} tidak dapat diterapkan ke tagihan.`
       );
     }
 

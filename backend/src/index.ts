@@ -3,6 +3,7 @@ import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
@@ -113,7 +114,7 @@ import {
 } from './domains/pricing/bookingPricingAuthority';
 import type { PriceQuoteResult } from './domains/pricing/pricingTypes';
 import { createStayChargesRouter } from './domains/stayCharges/stayChargesRouter';
-import { recalculateReservationFinancials, calculateReservationFinancials, calculateHotelCollectibleBalance } from './domains/stayCharges/stayChargesService';
+import { recalculateReservationFinancials, calculateReservationFinancials, calculateBatchReservationFinancialsMap, calculateHotelCollectibleBalance } from './domains/stayCharges/stayChargesService';
 import { createTransactionsRouter } from './domains/transactions/transactionsRouter';
 import { createPurchaseSettingsRouter } from './domains/transactions/purchaseSettingsRouter';
 import { projectFolioEntryToTransaction, projectPosOrderToTransaction } from './domains/transactions/transactionService';
@@ -128,6 +129,7 @@ import { createRegionMasterRouter } from './domains/regionMaster/regionMasterRou
 import { persistIdentityDocument } from './domains/identity/identityDocumentStorageService';
 import { addRoomToBooking } from './domains/reservations/addRoomService';
 import { restoreAllReservationEffectsOnCancelOrVoid } from './domains/reservations/reservationCancellationRestoreService';
+import { markReservationNoShow } from './domains/reservations/reservationNoShowService';
 import {
   createPendingIdentityDocumentUpload,
   resolveAuthoritativeIdentityPropertyId
@@ -259,6 +261,7 @@ import {
   createProductRecipeGetHandler,
   createProductRecipeSaveHandler,
   createProductRecipeDeleteHandler,
+  createProductRecipeToggleHandler,
   createRawMaterialsListHandler,
 } from './domains/pos/posProductRecipeService';
 import {
@@ -281,6 +284,14 @@ import {
   createPosPurchaseOrderReceivablePreviewHandler,
   createPosPurchaseTransactionReceivablePreviewHandler,
 } from './domains/pos/posPurchaseOrderHandlers';
+import {
+  createPosRequisitionsListHandler,
+  createPosRequisitionCreateHandler,
+  createPosRequisitionUpdateHandler,
+  createPosRequisitionActionHandler,
+  createPosPurchaseOrderHandoverHandler,
+  createPosAssetsListHandler,
+} from './domains/pos/posRequisitionAndAssetService';
 import { createFoodCostHandlers } from './domains/pos/posFoodCostHandlers';
 import { createDokuRouter, createPublicRoomOrderAndWebhookRouter } from './domains/doku/dokuRouter';
 import { ensureDokuSchema } from './domains/doku/dokuService';
@@ -310,11 +321,58 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use((req: any, res: any, next: any) => {
+  if (req.method !== 'GET') return next();
+  const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
+  if (!acceptEncoding.includes('gzip')) return next();
+  const origJson = res.json.bind(res);
+  res.json = (body: any) => {
+    try {
+      if (res.headersSent || res.getHeader('Content-Encoding')) {
+        return origJson(body);
+      }
+      const jsonStr = JSON.stringify(body);
+      if (!jsonStr || Buffer.byteLength(jsonStr, 'utf8') < 1024) {
+        return origJson(body);
+      }
+      const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'));
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding, Origin');
+      res.setHeader('Content-Length', String(gz.length));
+      return res.end(gz);
+    } catch {
+      return origJson(body);
+    }
+  };
+  next();
+});
 app.use(onboardingSecurityGuard);
 
 const uploadDir = path.join(__dirname, '..', 'uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
-app.use('/uploads', express.static(uploadDir));
+app.use(
+  '/uploads',
+  express.static(uploadDir, {
+    setHeaders: (res, filePath) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; sandbox"
+      );
+      const lower = filePath.toLowerCase();
+      if (
+        !lower.endsWith('.jpg') &&
+        !lower.endsWith('.jpeg') &&
+        !lower.endsWith('.png') &&
+        !lower.endsWith('.webp') &&
+        !lower.endsWith('.pdf')
+      ) {
+        res.setHeader('Content-Disposition', 'attachment');
+      }
+    },
+  })
+);
 
 const frontendDist = process.env.FRONTEND_DIST_DIR
   ? path.resolve(process.env.FRONTEND_DIST_DIR)
@@ -376,19 +434,33 @@ const handlePaymentUpload = (req: any, res: any, next: any) => {
   });
 };
 
+const SAFE_UPLOAD_MIME_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'application/pdf': '.pdf',
+};
+
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req: any, _file: any, cb: (error: Error | null, destination: string) => void) => cb(null, uploadDir),
     filename: (_req: any, file: any, cb: (error: Error | null, filename: string) => void) => {
-      const ext = path.extname(file.originalname || 'upload');
-      const safeName = `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
+      const mime = String(file.mimetype || '').toLowerCase();
+      const safeExt = SAFE_UPLOAD_MIME_EXT[mime] || '.bin';
+      const safeName = `${Date.now()}-${Math.round(Math.random() * 1e9)}${safeExt}`;
       cb(null, safeName);
     }
   }),
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req: any, file: any, cb: any) => {
-    const allowed = ['image/jpeg', 'image/png', 'application/pdf'];
-    if (allowed.includes(file.mimetype)) return cb(null, true);
+    const mime = String(file.mimetype || '').toLowerCase();
+    const origExt = path.extname(String(file.originalname || '')).toLowerCase();
+    const blockedExts = ['.html', '.htm', '.svg', '.js', '.mjs', '.cjs', '.xhtml', '.xml', '.php', '.sh', '.bat', '.cmd', '.exe'];
+    if (blockedExts.includes(origExt)) {
+      return cb(new Error('Unsupported file type'));
+    }
+    if (SAFE_UPLOAD_MIME_EXT[mime]) return cb(null, true);
     cb(new Error('Unsupported file type'));
   }
 });
@@ -594,7 +666,7 @@ app.use(async (req, res, next) => {
   if (!['POST','PUT','PATCH','DELETE'].includes(req.method)) return next();
   // Bypass cache global untuk rute Kalkulator HPP AI & Sync Harga Pasar agar analisis selalu fresh
   if (req.path.startsWith('/api/pos/hpp-calculator')) return next();
-  if (req.path.startsWith('/api/doku') || req.path.startsWith('/api/public/room-order') || req.path.startsWith('/api/webhooks/doku')) return next();
+  if (req.path.startsWith('/api/doku') || req.path.startsWith('/api/public/room-order') || req.path.startsWith('/api/public/table-order') || req.path.startsWith('/api/webhooks/doku')) return next();
   // Bypass cache global HANYA untuk POST /api/pos/orders:
   // Dedup POS ditangani di domain (unique partial index di pos_orders + replay
   // dari data order tersimpan). Cache global (idempotency_keys) tidak diaktifkan
@@ -660,8 +732,42 @@ const pool = new Pool({
   user: process.env.DB_USER || 'postgres',
   password: process.env.DB_PASSWORD || 'secretpassword',
   database: process.env.DB_NAME || 'oak_hotel_db',
+  max: Number(process.env.DB_POOL_MAX) || 15,
+  connectionTimeoutMillis: Number(process.env.DB_CONNECTION_TIMEOUT_MS) || 5000,
+  idleTimeoutMillis: Number(process.env.DB_IDLE_TIMEOUT_MS) || 10000,
+  statement_timeout: Number(process.env.DB_STATEMENT_TIMEOUT_MS) || 10000,
+});
+pool.on('error', (err) => {
+  console.error('[DB POOL ERROR] Unexpected idle client error:', err?.message || err);
 });
 __oakGlobalPoolRef = pool;
+
+// Health check endpoints for Google Cloud Run Liveness/Readiness probes and uptime monitors
+app.get(['/api/health', '/healthz'], async (_req, res) => {
+  try {
+    const start = Date.now();
+    // Fast 2-second timeout probe to verify DB responsiveness
+    await Promise.race([
+      pool.query('SELECT 1 AS alive'),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('DB health query timeout')), 2000)),
+    ]);
+    const latencyMs = Date.now() - start;
+    return res.status(200).json({
+      status: 'OK',
+      timestamp: new Date().toISOString(),
+      database: 'CONNECTED',
+      latencyMs,
+    });
+  } catch (err: any) {
+    console.error('[HEALTH CHECK FAILED]:', err?.message || err);
+    return res.status(503).json({
+      status: 'UNHEALTHY',
+      timestamp: new Date().toISOString(),
+      database: 'DISCONNECTED',
+      error: err?.message || 'Database connection unavailable',
+    });
+  }
+});
 
 app.use(createOperationalAccessGuard(pool));
 app.use(createActivityLogMiddleware(pool));
@@ -2466,9 +2572,15 @@ async function createCanonicalBooking(
         const allocated = Number(bookingGlobalDiscount.allocations[childIndex] || 0);
         const childRow = normalizedChildren[childIndex];
         childRow.discountAmount = allocated;
-        childRow.discountPercent = 0;
+        childRow.discountPercent =
+          bookingGlobalDiscount.discountType === 'PERCENTAGE'
+            ? Number(bookingGlobalDiscount.discountPercent || bookingGlobalDiscount.discountValue || 0)
+            : 0;
         childRow.discountType = bookingGlobalDiscount.discountType;
-        childRow.discountValue = allocated;
+        childRow.discountValue =
+          bookingGlobalDiscount.discountType === 'PERCENTAGE'
+            ? Number(bookingGlobalDiscount.discountPercent || bookingGlobalDiscount.discountValue || 0)
+            : allocated;
         childRow.discountReason = bookingGlobalDiscount.reason;
         childRow.totalPrice = Math.max(0, Number(childRow.discountBase || 0) - allocated);
         childRow.globalDiscountAllocated = allocated;
@@ -3892,6 +4004,10 @@ app.get('/api/reservations/:id', async (req, res) => {
         r.rate_plan_name_snapshot,
         r.special_requests,
         r.is_manual_override,
+        b.global_discount_type,
+        b.global_discount_value,
+        b.global_discount_amount,
+        b.global_discount_reason,
       ro.room_number,
       ro.floor,
       COALESCE(ro.room_type_id, r.booked_room_type_id_snapshot) AS room_type_id,
@@ -4064,7 +4180,28 @@ app.get('/api/reservations/:id', async (req, res) => {
            ORDER BY r.stay_sequence ASC, r.id ASC`,
           [row.booking_id]
         );
-        sibling_reservations = sibRes.rows.map(withReservationHotelDates);
+        const activeSibIds = sibRes.rows
+          .filter((sibRow: any) => String(sibRow.status || '').toUpperCase() !== 'CANCELLED')
+          .map((sibRow: any) => Number(sibRow.id));
+        const sibFinMap = activeSibIds.length > 0
+          ? await calculateBatchReservationFinancialsMap(pool, activeSibIds, propertyId).catch(() => new Map())
+          : new Map();
+        const enrichedSibs = sibRes.rows.map((sibRow: any) => {
+          const dto = withReservationHotelDates(sibRow);
+          if (String(sibRow.status || '').toUpperCase() === 'CANCELLED') {
+            return dto;
+          }
+          const sibFin = sibFinMap.get(Number(sibRow.id));
+          if (sibFin && Number.isFinite(sibFin.total_price)) {
+            dto.total_price = Number(sibFin.total_price).toFixed(2);
+            dto.amount_paid = Number(sibFin.amount_paid).toFixed(2);
+            dto.applied_deposit = Number(sibFin.applied_deposit).toFixed(2);
+            dto.remaining_balance = Number(sibFin.remaining_balance).toFixed(2);
+            dto.payment_status = sibFin.payment_status;
+          }
+          return dto;
+        });
+        sibling_reservations = enrichedSibs;
       } catch (sibErr) {
         console.warn('[GET /api/reservations/:id] Sibling query error:', sibErr);
       }
@@ -4128,7 +4265,8 @@ app.get('/api/reservations/:id', async (req, res) => {
         pool,
         reservationId,
         propertyId,
-        row.payment_responsibility
+        row.payment_responsibility,
+        folioFinancial
       );
       authoritative_financials = {
         total_price: folioFinancial?.total_price ?? null,
@@ -5783,6 +5921,83 @@ app.post('/api/reservations/:id/cancel', async (req, res) => {
   }
 });
 
+app.post('/api/reservations/:id/no-show', async (req: any, res: any) => {
+  const reservationId = Number(req.params.id);
+  if (!Number.isInteger(reservationId) || reservationId <= 0) {
+    return res.status(400).json({ status: 'ERROR', message: 'invalid reservation id' });
+  }
+  try {
+    const propertyId = assertPropertyId(req.body);
+    await assertPropertyExists(pool, propertyId);
+    await assertReservationBelongsToProperty(pool, reservationId, propertyId);
+
+    const actorName = resolveAuditActorName(req) || req.body?.actor_name || 'Front Office';
+    const actorUserId = (req?.user as any)?.id || null;
+
+    const result = await markReservationNoShow(pool, {
+      propertyId,
+      reservationId,
+      penaltyMode: req.body?.penalty_mode,
+      penaltyAmount: req.body?.penalty_amount,
+      paymentMethod: req.body?.payment_method,
+      reason: req.body?.reason,
+      actorUserId,
+      actorName,
+      correlationId: (req.headers['x-correlation-id'] as string) || null,
+    });
+
+    if (!result.alreadyNoShow) {
+      broadcastEvent(
+        'ReservationCancelled',
+        {
+          reservation_id: reservationId,
+          room_id: result.reservation.room_id,
+          guest_name: result.reservation.guest_name,
+          stay_status: 'NO_SHOW',
+          timestamp: new Date().toISOString(),
+        },
+        propertyId
+      );
+    }
+    if (result.bookingTransition?.status === 'COMPLETED') {
+      broadcastEvent(
+        'BookingCompleted',
+        {
+          booking_id: result.bookingTransition.booking.id,
+          bid: result.bookingTransition.booking.bid,
+          trigger_reservation_id: reservationId,
+          timestamp: new Date().toISOString(),
+        },
+        propertyId
+      );
+    }
+
+    return res.json({
+      status: 'SUCCESS',
+      data: result.reservation,
+      ...(result.alreadyNoShow ? { message: 'reservation already marked no-show' } : {}),
+      meta: {
+        inventory_release_mode: result.inventoryPlanMode,
+        legacy_no_ledger_dates: result.legacyNoLedgerDates,
+        penalty_transaction: result.penaltyTransaction,
+        deposit_deducted_amount: result.depositDeductedAmount,
+      },
+    });
+  } catch (err: any) {
+    if (err?.statusCode) {
+      return res.status(err.statusCode).json({ status: 'ERROR', code: err.code, message: err.message });
+    }
+    const message = String(err?.message || err);
+    if (
+      message.includes('INVENTORY_INTEGRITY_ERROR') ||
+      message.includes('CANCELLATION_INTEGRITY_ERROR')
+    ) {
+      return res.status(409).json({ status: 'ERROR', message });
+    }
+    return res.status(500).json({ status: 'ERROR', message });
+  }
+});
+
 app.post('/api/bookings', requireAuth, quickBookingEvidenceUpload.single('payment_evidence'), async (req, res) => {
   // ── CA-F04: parse + validate BEFORE any cache lookup ───────────────────────
   // Plain-object guard: req.body must be a plain object, not null/array/scalar.
@@ -6740,8 +6955,10 @@ app.get('/api/pos/uoms', createPosProductUomsHandler({ pool, assertPropertyScope
 app.get('/api/pos/raw-materials', createRawMaterialsListHandler({ pool, assertPropertyScope }));
 app.get('/api/pos/products/:id/recipe', createProductRecipeGetHandler({ pool, assertPropertyScope }));
 app.post('/api/pos/products/:id/recipe', createProductRecipeSaveHandler({ pool, assertPropertyScope }));
+app.patch('/api/pos/products/:id/recipe/toggle', createProductRecipeToggleHandler({ pool, assertPropertyScope }));
 app.get('/api/pos/menu/items/:id/recipe', createProductRecipeGetHandler({ pool, assertPropertyScope }));
 app.post('/api/pos/menu/items/:id/recipe', createProductRecipeSaveHandler({ pool, assertPropertyScope }));
+app.patch('/api/pos/menu/items/:id/recipe/toggle', createProductRecipeToggleHandler({ pool, assertPropertyScope }));
 app.delete('/api/pos/recipes/:recipeId', createProductRecipeDeleteHandler({ pool, assertPropertyScope }));
 
 // ── Purchase Order & Goods Receipt (GRN) Bahan Baku POS (MP-04D) ────────────
@@ -6756,6 +6973,14 @@ app.post('/api/pos/purchase-orders', createPosPurchaseOrderCreateHandler({ pool,
 app.get('/api/pos/purchase-orders/:id', createPosPurchaseOrderGetHandler({ pool, assertPropertyScope }));
 app.put('/api/pos/purchase-orders/:id', createPosPurchaseOrderUpdateHandler({ pool, assertPropertyScope }));
 app.patch('/api/pos/purchase-orders/:id/status', createPosPurchaseOrderStatusHandler({ pool, assertPropertyScope }));
+app.post('/api/pos/purchase-orders/:id/handover', createPosPurchaseOrderHandoverHandler({ pool, assertPropertyScope }));
+
+app.get('/api/pos/requisitions', createPosRequisitionsListHandler({ pool, assertPropertyScope }));
+app.post('/api/pos/requisitions', createPosRequisitionCreateHandler({ pool, assertPropertyScope }));
+app.put('/api/pos/requisitions/:id', createPosRequisitionUpdateHandler({ pool, assertPropertyScope }));
+app.post('/api/pos/requisitions/:id/action', createPosRequisitionActionHandler({ pool, assertPropertyScope }));
+
+app.get('/api/pos/assets', createPosAssetsListHandler({ pool, assertPropertyScope }));
 
 app.get('/api/pos/goods-receipts', createPosGoodsReceiptsListHandler({ pool, assertPropertyScope }));
 app.post('/api/pos/goods-receipts', createPosGoodsReceiptCreateHandler({ pool, assertPropertyScope }));
@@ -7055,7 +7280,10 @@ app.get('/api/pos/orders', async (req, res) => {
         SELECT po.*,
                COUNT(poi.id) AS item_count,
                COALESCE(SUM(poi.quantity), 0) AS total_qty,
-               (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1) AS payment_method,
+               COALESCE(
+                 (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1),
+                 (SELECT t.payment_method FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1)
+               ) AS payment_method,
                (SELECT t.transaction_no FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1) AS transaction_no
         FROM pos_orders po
         LEFT JOIN pos_order_items poi ON poi.order_id = po.id
@@ -7067,7 +7295,10 @@ app.get('/api/pos/orders', async (req, res) => {
         SELECT po.*,
                COUNT(poi.id) AS item_count,
                COALESCE(SUM(poi.quantity), 0) AS total_qty,
-               (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1) AS payment_method,
+               COALESCE(
+                 (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1),
+                 (SELECT t.payment_method FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1)
+               ) AS payment_method,
                (SELECT t.transaction_no FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1) AS transaction_no
         FROM pos_orders po
         LEFT JOIN pos_order_items poi ON poi.order_id = po.id
@@ -8746,7 +8977,8 @@ app.post('/api/reservations/:id/checkin', async (req, res) => {
       });
     }
 
-    const nextStatus = current.status === 'CHECKED_IN' ? 'CHECKED_IN' : 'CHECKED_IN';
+    const wasAlreadyCheckedIn = String(current.status || '').toUpperCase() === 'CHECKED_IN';
+    const nextStatus = 'CHECKED_IN';
     const updated = await client.query(
       `UPDATE reservations
        SET status = $1, stay_status = 'IN_HOUSE', checked_in_at = COALESCE(checked_in_at, NOW())
@@ -8768,12 +9000,14 @@ app.post('/api/reservations/:id/checkin', async (req, res) => {
     );
 
     await client.query('COMMIT');
-    // Trigger automated welcome & room menu message via WhatsApp Gateway if configured
-    setImmediate(() => {
-      triggerAutoCheckinWelcomeIfEnabled(pool, propertyId, reservationId).catch((err) => {
-        console.error('[checkinHandler] Failed to trigger auto checkin welcome WA message:', err);
+    // Trigger automated welcome & room menu message via WhatsApp Gateway if configured (only on first transition to CHECKED_IN)
+    if (!wasAlreadyCheckedIn) {
+      setImmediate(() => {
+        triggerAutoCheckinWelcomeIfEnabled(pool, propertyId, reservationId).catch((err) => {
+          console.error('[checkinHandler] Failed to trigger auto checkin welcome WA message:', err);
+        });
       });
-    });
+    }
     try {
       await syncReservationBreakfastInventoryDeduction(pool, reservationId, propertyId, checkinActor || 'FO_CHECKIN');
     } catch (_bfErr) {
@@ -8906,6 +9140,157 @@ app.post('/api/reservations/:id/payments', handlePaymentUpload, async (req: any,
     }
     const message = String(err?.message || err);
     return res.status(500).json({ status: 'ERROR', message });
+  }
+});
+
+app.post('/api/reservations/:id/group-payments', handlePaymentUpload, async (req: any, res: any) => {
+  const reservationId = Number(req.params.id);
+  if (!Number.isInteger(reservationId) || reservationId <= 0) {
+    return res.status(400).json({ status: 'ERROR', code: 'VALIDATION_ERROR', message: 'ID reservasi tidak valid' });
+  }
+
+  const { property_id: propertyIdRaw, amount, payment_method, reference_code, evidence_type, evidence_note } = req.body;
+  if (propertyIdRaw === undefined || propertyIdRaw === null || String(propertyIdRaw).trim() === '') {
+    return res.status(400).json({ status: 'ERROR', code: 'VALIDATION_ERROR', message: 'property_id wajib diisi' });
+  }
+  const propertyId = Number(propertyIdRaw);
+  if (!Number.isInteger(propertyId) || propertyId <= 0) {
+    return res.status(400).json({ status: 'ERROR', code: 'VALIDATION_ERROR', message: 'property_id tidak valid' });
+  }
+
+  const paymentAmount = Math.round(Number(amount));
+  if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) {
+    return res.status(400).json({ status: 'ERROR', code: 'VALIDATION_ERROR', message: 'Nominal pembayaran harus lebih dari 0' });
+  }
+
+  if (!req.file) {
+    return res.status(400).json({
+      status: 'ERROR',
+      code: 'PAYMENT_EVIDENCE_REQUIRED',
+      message: 'Bukti pembayaran wajib dilampirkan untuk pembayaran grup Front Office'
+    });
+  }
+
+  const fileValidation = validateEvidenceUpload(req.file);
+  if (!fileValidation.valid) {
+    return res.status(400).json({
+      status: 'ERROR',
+      code: fileValidation.code || 'INVALID_FILE',
+      message: fileValidation.error || 'File bukti pembayaran tidak valid'
+    });
+  }
+
+  const actor = req.body.actor_name_snapshot || req.body.actor_name || req.body.created_by || resolveAuditActorName(req) || 'Front Office';
+  const actorId = req.body.actor_user_id || req.body.actor_id || req.user?.id || null;
+  const role = req.body.actor_role_snapshot || req.body.actor_role || req.user?.role || null;
+  const chosenMethod = String(payment_method || 'CASH').trim().toUpperCase();
+
+  let savedStorageKey: string | null = null;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const resRow = await client.query(
+      `SELECT r.id, r.booking_id, b.property_id, b.bid
+         FROM reservations r
+         JOIN bookings b ON b.id = r.booking_id
+        WHERE r.id = $1
+        FOR UPDATE OF r`,
+      [reservationId]
+    );
+    if ((resRow.rowCount ?? 0) === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'ERROR', code: 'RESERVATION_NOT_FOUND', message: 'Reservasi tidak ditemukan' });
+    }
+    const bookingId = Number(resRow.rows[0].booking_id);
+    const bookingPropId = Number(resRow.rows[0].property_id);
+    if (bookingPropId !== propertyId) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'ERROR', code: 'CROSS_PROPERTY_RESERVATION', message: 'Reservasi bukan milik properti ini' });
+    }
+
+    // Ensure all active child reservations in this booking have up-to-date total_price before group payment allocation
+    const sibsRes = await client.query(
+      `SELECT id FROM reservations
+        WHERE booking_id = $1 AND status NOT IN ('CANCELLED')
+        ORDER BY stay_sequence ASC, id ASC`,
+      [bookingId]
+    );
+    for (const sRow of sibsRes.rows) {
+      await recalculateReservationFinancials(client, Number(sRow.id), propertyId);
+    }
+
+    const groupResult = await createBookingGroupPaymentWithAllocations(client, {
+      propertyId,
+      bookingId,
+      amount: paymentAmount,
+      paymentMethod: chosenMethod,
+      referenceCode: reference_code || `GRP-PAY-${bookingId}-${Date.now()}`,
+      createdBy: String(actor),
+      description: `Pembayaran grup (${chosenMethod})`
+    });
+
+    const savedEvidence = await saveEvidenceFile(propertyId, req.file);
+    savedStorageKey = savedEvidence.storageKey;
+
+    const firstAllocResId = groupResult.allocations.find((a) => a.allocatedAmount > 0)?.reservationId || reservationId;
+    const defaultEvType = chosenMethod.includes('TRANSFER')
+      ? 'BANK_TRANSFER'
+      : chosenMethod === 'QRIS'
+        ? 'QRIS_RECEIPT'
+        : chosenMethod.includes('CARD')
+          ? 'EDC_SLIP'
+          : 'CASH_RECEIPT';
+    const evType = evidence_type || defaultEvType;
+
+    const evInsert = await client.query(
+      `INSERT INTO payment_evidences (
+         property_id, reservation_id, payment_transaction_id,
+         evidence_type, storage_key, original_filename,
+         mime_type, file_size_bytes, note, is_active,
+         uploaded_by_user_id, uploaded_by_name_snapshot, uploaded_by_role_snapshot, uploaded_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, $10, $11, $12, CURRENT_TIMESTAMP)
+       RETURNING *`,
+      [
+        propertyId,
+        firstAllocResId,
+        groupResult.parentPayment.id,
+        evType,
+        savedEvidence.storageKey,
+        req.file.originalname,
+        req.file.mimetype,
+        savedEvidence.fileSizeBytes,
+        evidence_note || req.body.note || `Bukti pembayaran grup ${resRow.rows[0].bid || `#${bookingId}`}`,
+        actorId,
+        actor,
+        role
+      ]
+    );
+
+    await client.query('COMMIT');
+    return res.status(200).json({
+      status: 'SUCCESS',
+      data: {
+        parent_payment: groupResult.parentPayment,
+        allocations: groupResult.allocations,
+        recalculated_reservations: groupResult.recalculatedReservations,
+        evidence: toEvidenceMetadata(evInsert.rows[0])
+      }
+    });
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (savedStorageKey) {
+      await deleteEvidenceFile(savedStorageKey).catch(() => {});
+    }
+    const statusCode = err?.code === 'OVERPAYMENT_NOT_ALLOWED' ? 400 : (err?.statusCode || 500);
+    return res.status(statusCode).json({
+      status: 'ERROR',
+      code: err?.code || 'GROUP_PAYMENT_ERROR',
+      message: err?.message || 'Gagal mencatat pembayaran grup',
+      details: err?.details
+    });
+  } finally {
+    client.release();
   }
 });
 
@@ -9485,7 +9870,11 @@ app.get('/api/reservations/:id/folio', async (req, res) => {
         b.bid,
         b.id as booking_id_value,
         b.property_id as booking_property_id,
-        b.payment_responsibility
+        b.payment_responsibility,
+        b.global_discount_type,
+        b.global_discount_value,
+        b.global_discount_amount,
+        b.global_discount_reason
       FROM reservations r
       LEFT JOIN bookings b ON b.id = r.booking_id
       WHERE r.id = $1
@@ -9568,7 +9957,8 @@ app.get('/api/reservations/:id/folio', async (req, res) => {
       pool,
       reservationId,
       propertyId,
-      reservation.rows[0].payment_responsibility
+      reservation.rows[0].payment_responsibility,
+      folioFinancial
     );
 
     const reservationDto = withReservationHotelDates(reservation.rows[0]);
@@ -10002,6 +10392,179 @@ app.post(
     }
   }
 );
+
+// ==========================================
+// OTA VOUCHER MANAGEMENT ENDPOINTS
+// ==========================================
+
+// GET /api/reservations/:id/ota-voucher — fetch active OTA voucher for the reservation's booking
+app.get('/api/reservations/:id/ota-voucher', requireAuth, async (req: any, res: any) => {
+  try {
+    const reservationId = Number(req.params.id);
+    if (!Number.isFinite(reservationId) || reservationId <= 0) {
+      return res.status(400).json({ status: 'ERROR', message: 'ID reservasi tidak valid' });
+    }
+    const resRow = await pool.query(`SELECT booking_id, property_id FROM reservations WHERE id = $1`, [reservationId]);
+    if (!resRow.rows[0]) {
+      return res.status(404).json({ status: 'ERROR', message: 'Reservasi tidak ditemukan' });
+    }
+    const bookingId = Number(resRow.rows[0].booking_id);
+    const voucherRes = await pool.query(
+      `SELECT id, booking_id, evidence_type, original_filename, mime_type, file_size_bytes, note, uploaded_at, created_at
+       FROM booking_evidences
+       WHERE booking_id = $1 AND evidence_type = 'OTA_VOUCHER' AND is_active = TRUE
+       ORDER BY id DESC LIMIT 1`,
+      [bookingId]
+    );
+    return res.json({
+      status: 'SUCCESS',
+      data: {
+        voucher: voucherRes.rows[0] || null
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'ERROR', message: err?.message || 'Gagal mengambil voucher OTA' });
+  }
+});
+
+// POST /api/reservations/:id/ota-voucher — upload or replace active OTA voucher
+app.post(
+  '/api/reservations/:id/ota-voucher',
+  requireAuth,
+  (req: any, res: any, next: any) => {
+    memoryUpload.single('file')(req, res, (err: any) => {
+      if (err) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          return res.status(400).json({
+            status: 'ERROR',
+            code: 'FILE_TOO_LARGE',
+            message: 'Ukuran file melebihi batas maksimum 10 MB'
+          });
+        }
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'UPLOAD_ERROR',
+          message: err.message || 'Error saat memproses file voucher'
+        });
+      }
+      next();
+    });
+  },
+  async (req: any, res: any) => {
+    try {
+      const reservationId = Number(req.params.id);
+      if (!Number.isFinite(reservationId) || reservationId <= 0) {
+        return res.status(400).json({ status: 'ERROR', message: 'ID reservasi tidak valid' });
+      }
+      const file = req.file;
+      if (!file) {
+        return res.status(400).json({ status: 'ERROR', code: 'FILE_REQUIRED', message: 'File voucher OTA wajib diunggah' });
+      }
+      const resRow = await pool.query(
+        `SELECT r.id, r.room_id, r.booking_id, b.property_id
+         FROM reservations r
+         JOIN bookings b ON b.id = r.booking_id
+         WHERE r.id = $1`,
+        [reservationId]
+      );
+      if (!resRow.rows[0]) {
+        return res.status(404).json({ status: 'ERROR', message: 'Reservasi tidak ditemukan' });
+      }
+      const row = resRow.rows[0];
+      const bookingId = Number(row.booking_id);
+      const propertyId = Number(row.property_id);
+      const actor = resolveAuditActorName(req, req.body?.actor) || 'USER';
+
+      const savedVoucher = await saveBookingEvidenceFile(propertyId, {
+        mimetype: file.mimetype,
+        size: file.size,
+        originalname: file.originalname || 'ota_voucher',
+        buffer: file.buffer
+      });
+
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        // Deactivate any existing active OTA_VOUCHER for this booking
+        await client.query(
+          `UPDATE booking_evidences
+           SET is_active = FALSE, updated_at = NOW()
+           WHERE booking_id = $1 AND evidence_type = 'OTA_VOUCHER' AND is_active = TRUE`,
+          [bookingId]
+        );
+        // Insert new voucher
+        const insertRes = await client.query(
+          `INSERT INTO booking_evidences (
+             property_id, booking_id, evidence_type, storage_key,
+             original_filename, mime_type, file_size_bytes, note,
+             is_active, uploaded_by_user_id, uploaded_by_name_snapshot,
+             uploaded_by_role_snapshot, uploaded_at, created_at, updated_at
+           ) VALUES ($1, $2, 'OTA_VOUCHER', $3, $4, $5, $6, $7, TRUE, $8, $9, $10, NOW(), NOW(), NOW())
+           RETURNING id, booking_id, evidence_type, original_filename, mime_type, file_size_bytes, uploaded_at`,
+          [
+            propertyId,
+            bookingId,
+            savedVoucher.storageKey,
+            file.originalname || 'ota_voucher',
+            file.mimetype,
+            savedVoucher.fileSizeBytes,
+            req.body?.note || 'Voucher OTA diunggah oleh staf',
+            req?.user?.id != null ? String(req.user.id) : null,
+            actor,
+            req?.user?.role != null ? String(req.user.role) : null
+          ]
+        );
+        await client.query('COMMIT');
+
+        broadcastEvent('ReservationUpdated', {
+          reservation_id: reservationId,
+          booking_id: bookingId,
+          action: 'OTA_VOUCHER_UPLOADED',
+          timestamp: new Date().toISOString()
+        }, propertyId);
+
+        return res.json({
+          status: 'SUCCESS',
+          message: 'Voucher OTA berhasil diunggah',
+          data: {
+            voucher: insertRes.rows[0]
+          }
+        });
+      } catch (dbErr) {
+        await client.query('ROLLBACK');
+        throw dbErr;
+      } finally {
+        client.release();
+      }
+    } catch (err: any) {
+      return res.status(500).json({ status: 'ERROR', message: err?.message || 'Gagal mengunggah voucher OTA' });
+    }
+  }
+);
+
+// GET /api/reservations/:id/ota-voucher/content — stream file content of active OTA voucher
+app.get('/api/reservations/:id/ota-voucher/content', requireAuth, async (req: any, res: any) => {
+  try {
+    const reservationId = Number(req.params.id);
+    if (!Number.isFinite(reservationId) || reservationId <= 0) {
+      return res.status(400).send('ID reservasi tidak valid');
+    }
+    const resRow = await pool.query(`SELECT booking_id FROM reservations WHERE id = $1`, [reservationId]);
+    if (!resRow.rows[0]) return res.status(404).send('Reservation not found');
+    const bookingId = Number(resRow.rows[0].booking_id);
+    const vRow = await pool.query(
+      `SELECT storage_key, mime_type, original_filename FROM booking_evidences WHERE booking_id = $1 AND evidence_type = 'OTA_VOUCHER' AND is_active = TRUE ORDER BY id DESC LIMIT 1`,
+      [bookingId]
+    );
+    if (!vRow.rows[0]) return res.status(404).send('Voucher not found');
+    const buffer = await getEvidenceFileBuffer(vRow.rows[0].storage_key);
+    res.setHeader('Content-Type', vRow.rows[0].mime_type || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(vRow.rows[0].original_filename || 'voucher')}"`);
+    return res.send(buffer);
+  } catch (err: any) {
+    return res.status(500).send(err?.message || 'Error reading voucher');
+  }
+});
 
 // POST canonical temporary availability hold.
 app.post('/api/availability/lock', async (req, res) => {

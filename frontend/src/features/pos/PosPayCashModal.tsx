@@ -10,6 +10,11 @@ export interface PosPayCashOrderContext {
   guestName?: string | null;
   roomNumber?: string | null;
   reservationId?: number | null;
+  isDraft?: boolean;
+  draftPayload?: any;
+  draftKey?: string;
+  onDraftPaidSuccess?: (createdOrder: any) => void;
+  onDraftCreated?: (createdOrder: any) => void;
 }
 
 import {
@@ -41,6 +46,7 @@ interface Props {
     sale: SaleRecord;
     created: boolean;
     replayed: boolean;
+    orderId?: number;
   }) => void;
   /** Refresh daftar order terkait (dipanggil setelah sukses terverifikasi). */
   onRefresh?: () => void;
@@ -73,6 +79,13 @@ function generateKey(): string {
 
 /** Validasi konteks order untuk pengajuan pembayaran. */
 function isOrderContextValid(ctx: PosPayCashOrderContext): boolean {
+  if (ctx.isDraft) {
+    return (
+      Number.isInteger(ctx.propertyId) && ctx.propertyId > 0 &&
+      Number.isFinite(Number(ctx.totalAmount)) && Number(ctx.totalAmount) > 0 &&
+      Boolean(ctx.draftPayload)
+    );
+  }
   return (
     Number.isInteger(ctx.orderId) && ctx.orderId > 0 &&
     Number.isInteger(ctx.propertyId) && ctx.propertyId > 0 &&
@@ -84,6 +97,17 @@ function isOrderContextValid(ctx: PosPayCashOrderContext): boolean {
 // ─── Component ────────────────────────────────────────────────────────────────
 
 type Phase = 'confirming' | 'pending' | 'success' | 'ambiguous' | 'failed';
+
+interface ComplimentaryEligibleEmployee {
+  id: number;
+  full_name: string;
+  employee_code: string;
+  department: string;
+  complimentary_quota_limit: number;
+  complimentary_quota_used: number;
+  complimentary_quota_remaining: number;
+  has_pin: boolean;
+}
 
 export default function PosPayCashModal({
   order,
@@ -107,6 +131,21 @@ export default function PosPayCashModal({
   const [alreadyPaid, setAlreadyPaid] = useState(false);
   const [method, setMethod] = useState<PosPaymentMethod>('CASH');
   const [cashInput, setCashInput] = useState(String(order.totalAmount));
+
+  // Active order state (handles draft conversion to created order upon payment confirmation)
+  const [activeOrderId, setActiveOrderId] = useState<number>(order.orderId);
+  const [activeOrderNumber, setActiveOrderNumber] = useState<string>(order.orderNumber || 'Draft Pesanan');
+  const activeOrderIdRef = useRef<number>(order.orderId);
+  const activeOrderNumberRef = useRef<string>(order.orderNumber || 'Draft Pesanan');
+  const isDraftRef = useRef<boolean>(Boolean(order.isDraft));
+
+  useEffect(() => {
+    setActiveOrderId(order.orderId);
+    setActiveOrderNumber(order.orderNumber || 'Draft Pesanan');
+    activeOrderIdRef.current = order.orderId;
+    activeOrderNumberRef.current = order.orderNumber || 'Draft Pesanan';
+    isDraftRef.current = Boolean(order.isDraft);
+  }, [order]);
   const [reference, setReference] = useState('');
   const [verified, setVerified] = useState(false);
   const [config, setConfig] = useState<PosPaymentConfig | null>(null);
@@ -121,6 +160,14 @@ export default function PosPayCashModal({
   const [selectedLocationId, setSelectedLocationId] = useState<string>('');
   const [stockLocOpen, setStockLocOpen] = useState(false);
   const [stockLocLoading, setStockLocLoading] = useState(false);
+
+  // Complimentary Quota state
+  const [complimentaryEmployees, setComplimentaryEmployees] = useState<ComplimentaryEligibleEmployee[]>([]);
+  const [complimentaryLoading, setComplimentaryLoading] = useState(false);
+  const [selectedCompEmployeeId, setSelectedCompEmployeeId] = useState<string>('');
+  const [compPin, setCompPin] = useState('');
+  const [compCategory, setCompCategory] = useState('Tamu VIP');
+  const [compGuestOrNote, setCompGuestOrNote] = useState('');
   const activeConfig = config?.property_id === order.propertyId ? config : null;
   const activeQrisUrl = qrisImage?.propertyId === order.propertyId ? qrisImage.url : null;
   const qrisImageLoaded = !!activeQrisUrl && qrisLoadedUrl === activeQrisUrl;
@@ -197,6 +244,30 @@ export default function PosPayCashModal({
     return () => {cancelled = true; controller.abort(); if (blobUrl) URL.revokeObjectURL(blobUrl);};
   }, [authFetch, order.propertyId, reloadConfig]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const propertyId = order.propertyId;
+    if (!propertyId) return;
+    setComplimentaryLoading(true);
+    authFetch(`/api/pos/complimentary-quotas?property_id=${propertyId}`)
+      .then(res => res.json())
+      .then(json => {
+        if (!cancelled && json?.status === 'SUCCESS' && Array.isArray(json.data)) {
+          setComplimentaryEmployees(json.data);
+          if (json.data.length > 0) {
+            setSelectedCompEmployeeId(prev => prev || String(json.data[0].id));
+          }
+        }
+      })
+      .catch(err => {
+        console.error('Failed to load complimentary quotas:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setComplimentaryLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [authFetch, order.propertyId, reloadConfig]);
+
   // ── Payment flow ──────────────────────────────────────────────────────────
 
   const loadStockLocations = useCallback(async (): Promise<void> => {
@@ -260,14 +331,82 @@ export default function PosPayCashModal({
     if (!canEditPos || !contextValid) return;
     if (submittingRef.current) return;
 
-    const orderId = order.orderId;
+    let targetOrderId = activeOrderIdRef.current;
+    let targetOrderNumber = activeOrderNumberRef.current;
     const propertyId = order.propertyId;
 
     // Guard: cegah pembayaran baru untuk order yang sama selama modal
     // masih menampilkan receipt sukses (fase "success" dengan data).
-    if (receiptOrderIdRef.current === orderId) return;
+    if (targetOrderId > 0 && receiptOrderIdRef.current === targetOrderId) return;
 
-    // ── Blok pemilihan snapshot ───────────────────────────────────────────
+    // ── Mark pending sinkron (sebelum await) ───────────────────────────────
+    submittingRef.current = true;
+    pendingRef.current = true;
+    setPhase('pending');
+    setFailMessage(null);
+    setAlreadyPaid(false);
+    onRequestPending?.(true);
+
+    let createdOrder: any = null;
+
+    // ── JIKA MASIH DRAFT: Simpan order ke DB dulu sebelum bayar ───────────
+    if (isDraftRef.current && targetOrderId === 0) {
+      try {
+        const createRes = await authFetch('/api/pos/orders', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Idempotency-Key': order.draftKey || generateKey(),
+          },
+          body: JSON.stringify(order.draftPayload),
+        });
+
+        const createJson = await createRes.json().catch(() => ({}));
+        if (!createRes.ok || (createRes.status !== 200 && createRes.status !== 201)) {
+          submittingRef.current = false;
+          pendingRef.current = false;
+          onRequestPending?.(false);
+          setPhase('failed');
+          setFailMessage(createJson.message || `Gagal menyimpan pesanan (HTTP ${createRes.status}).`);
+          return;
+        }
+
+        createdOrder = createJson.data;
+        if (!createdOrder || !createdOrder.id) {
+          submittingRef.current = false;
+          pendingRef.current = false;
+          onRequestPending?.(false);
+          setPhase('failed');
+          setFailMessage('Respon server tidak lengkap saat menyimpan pesanan.');
+          return;
+        }
+
+        targetOrderId = Number(createdOrder.id);
+        targetOrderNumber = createdOrder.order_number || `POS-${targetOrderId}`;
+        activeOrderIdRef.current = targetOrderId;
+        activeOrderNumberRef.current = targetOrderNumber;
+        setActiveOrderId(targetOrderId);
+        setActiveOrderNumber(targetOrderNumber);
+        isDraftRef.current = false;
+
+        if (order.onDraftCreated) {
+          try {
+            order.onDraftCreated(createdOrder);
+          } catch (e) {
+            console.error('[PosPayCashModal] onDraftCreated error:', e);
+          }
+        }
+      } catch (createErr) {
+        submittingRef.current = false;
+        pendingRef.current = false;
+        onRequestPending?.(false);
+        setPhase('failed');
+        setFailMessage('Gagal menyimpan pesanan: terjadi kendala jaringan.');
+        return;
+      }
+    }
+
+    // ── Blok pemilihan snapshot pembayaran ────────────────────────────────
     // Guard context: bila unresolved, snapshot wajib ada. Context order prop
     // tidak boleh berbeda dari snapshot — kalau berbeda, TOLAK tindakan
     // dengan pesan (bukan jalur pengajuan baru).
@@ -281,9 +420,12 @@ export default function PosPayCashModal({
         // Anomali: unresolved tanpa snapshot — tolak, jangan buat key baru.
         setFailMessage('Konteks pembayaran berubah — hasil sebelumnya belum diketahui.');
         setPhase('ambiguous');
+        submittingRef.current = false;
+        pendingRef.current = false;
+        onRequestPending?.(false);
         return;
       }
-      if (snap.orderId !== orderId || snap.propertyId !== propertyId) {
+      if (snap.orderId !== targetOrderId || snap.propertyId !== propertyId) {
         // Context order prop BERBEDA dari snapshot — TOLAK.
         // Jangan buat key, jangan ganti snapshot, jangan lepas unresolved.
         setFailMessage(
@@ -291,12 +433,15 @@ export default function PosPayCashModal({
           'selesaikan dulu sebelum melanjutkan.',
         );
         setPhase('ambiguous');
+        submittingRef.current = false;
+        pendingRef.current = false;
+        onRequestPending?.(false);
         return;
       }
       // Context cocok → retry memakai snapshot persis.
       key = snap.key;
       bodyJson = snap.bodyJson;
-    } else if (snap !== null && (snap.orderId === orderId && snap.propertyId === propertyId)) {
+    } else if (snap !== null && (snap.orderId === targetOrderId && snap.propertyId === propertyId)) {
       // Snapshot ada, tidak unresolved, context cocok → reuse.
       key = snap.key;
       bodyJson = snap.bodyJson;
@@ -304,14 +449,23 @@ export default function PosPayCashModal({
       // Pengajuan baru (atau context berubah tanpa unresolved): buat key baru.
       key = generateKey();
       try {
-        const created = createPaySnapshot({orderId, propertyId, key, amount: order.totalAmount,
+        const created = createPaySnapshot({
+          orderId: targetOrderId, propertyId, key, amount: order.totalAmount,
           method, cashInput, reference, config: activeConfig, qrisImageLoaded, verified,
-          locationId: selectedLocationId ? Number(selectedLocationId) : undefined});
+          locationId: selectedLocationId ? Number(selectedLocationId) : undefined,
+          complimentaryEmployeeId: method === 'COMPLIMENTARY' && selectedCompEmployeeId ? Number(selectedCompEmployeeId) : undefined,
+          complimentaryPin: method === 'COMPLIMENTARY' && compPin ? compPin.trim() : undefined,
+          complimentaryCategory: method === 'COMPLIMENTARY' ? compCategory : undefined,
+          complimentaryGuestNameOrNote: method === 'COMPLIMENTARY' && compGuestOrNote ? compGuestOrNote.trim() : undefined,
+        });
         snapshotRef.current = created;
         bodyJson = created.bodyJson;
       } catch (err) {
         setFailMessage(err instanceof Error ? err.message : 'Periksa data pembayaran.');
         setPhase('failed');
+        submittingRef.current = false;
+        pendingRef.current = false;
+        onRequestPending?.(false);
         return;
       }
       // Pengajuan baru: unresolved di-reset.
@@ -319,16 +473,8 @@ export default function PosPayCashModal({
       onUnresolvedChange?.(false);
     }
 
-    // ── Mark pending sinkron (sebelum await) ───────────────────────────────
-    submittingRef.current = true;
-    pendingRef.current = true;
-    setPhase('pending');
-    setFailMessage(null);
-    setAlreadyPaid(false);
-    onRequestPending?.(true);
-
     // ── Build path dari snapshot (bukan dari order prop yang bisa berubah) ─
-    const payPath = `/api/pos/orders/${snapshotRef.current!.orderId}/pay`;
+    const payPath = `/api/pos/orders/${targetOrderId}/pay`;
 
     try {
       const res = await authFetch(payPath, {
@@ -351,6 +497,7 @@ export default function PosPayCashModal({
             sale: json.data!.sale!,
             created: json.data!.created!,
             replayed: json.data!.replayed!,
+            orderId: targetOrderId,
           };
           setResult(r);
           setPhase('success');
@@ -359,26 +506,35 @@ export default function PosPayCashModal({
           onUnresolvedChange?.(false);
           // Bersihkan snapshot (siklus selesai).
           snapshotRef.current = null;
-           // Simpan orderId yang sedang menampilkan receipt (untuk guard
+          // Simpan orderId yang sedang menampilkan receipt (untuk guard
           // pembayaran ulang pada order yang sama).
-          receiptOrderIdRef.current = orderId;
+          receiptOrderIdRef.current = targetOrderId;
+
+          if (order.onDraftPaidSuccess && createdOrder) {
+            try {
+              order.onDraftPaidSuccess(createdOrder);
+            } catch (cbErr) {
+              console.error('[PosPayCashModal] onDraftPaidSuccess failed:', cbErr);
+            }
+          }
+
           // Callback onPaid & onRefresh TERPISAH — kegagalan satu tidak
-           // melompat ke yang lain. Kegagalan callback TIDAK mengubah
-           // pembayaran sukses menjadi ambigu.
-           if (onPaid) {
-             try {
-               onPaid(r);
-             } catch (cbErr) {
-               console.error('[PosPayCashModal] onPaid failed (pembayaran tetap valid):', cbErr);
-             }
-           }
-           if (onRefresh) {
-             try {
-               onRefresh();
-             } catch (cbErr) {
-               console.error('[PosPayCashModal] onRefresh failed (pembayaran tetap valid):', cbErr);
-             }
-           }
+          // melompat ke yang lain. Kegagalan callback TIDAK mengubah
+          // pembayaran sukses menjadi ambigu.
+          if (onPaid) {
+            try {
+              onPaid(r);
+            } catch (cbErr) {
+              console.error('[PosPayCashModal] onPaid failed (pembayaran tetap valid):', cbErr);
+            }
+          }
+          if (onRefresh) {
+            try {
+              onRefresh();
+            } catch (cbErr) {
+              console.error('[PosPayCashModal] onRefresh failed (pembayaran tetap valid):', cbErr);
+            }
+          }
         } else {
           // Respons sukses tapi MALFORMED → hasil belum diketahui.
           // Tandai unresolved sinkron SEBELUM pending dilepas.
@@ -507,6 +663,7 @@ export default function PosPayCashModal({
     onRequestPending,
     onUnresolvedChange,
     method, cashInput, reference, activeConfig, qrisImageLoaded, verified, selectedLocationId, loadStockLocations,
+    selectedCompEmployeeId, compPin, compCategory, compGuestOrNote
   ]);
 
   // Konfirmasi (tombol): sinkron sebelum await.
@@ -578,9 +735,19 @@ export default function PosPayCashModal({
   const isAmbiguous = phase === 'ambiguous';
   const editable = (phase === 'confirming' || phase === 'failed') && !alreadyPaid;
   const cashReceived = parseCashInput(cashInput);
-  const ready = method === 'CASH' ? cashReceived !== null && cashReceived >= totalValue
-    : isMethodAvailable(method, activeConfig) && verified && reference.trim().length <= 100
-      && (method !== 'QRIS' || qrisImageLoaded);
+
+  const selectedEmp = complimentaryEmployees.find(e => String(e.id) === selectedCompEmployeeId);
+  const compQuotaRemaining = selectedEmp ? selectedEmp.complimentary_quota_remaining : 0;
+  const compQuotaSufficient = selectedEmp ? compQuotaRemaining >= totalValue : false;
+  const compPinFilled = selectedEmp?.has_pin ? compPin.trim().length >= 4 : true;
+  const compReady = method === 'COMPLIMENTARY' && !!selectedEmp && compQuotaSufficient && compPinFilled && verified;
+
+  const ready = method === 'CASH'
+    ? cashReceived !== null && cashReceived >= totalValue
+    : method === 'COMPLIMENTARY'
+      ? compReady
+      : isMethodAvailable(method, activeConfig) && verified && reference.trim().length <= 100
+        && (method !== 'QRIS' || qrisImageLoaded);
   const canConfirm = canEditPos && contextValid && editable && ready;
   const canRetry = canEditPos && isAmbiguous && !isPending;
 
@@ -612,7 +779,7 @@ export default function PosPayCashModal({
               Bayar
             </span>
             <h3 className="text-sm font-black text-stone-900 truncate">
-              {order.orderNumber}
+              {activeOrderId > 0 ? activeOrderNumber : 'Draft Pesanan'}
             </h3>
           </div>
           <button
@@ -641,7 +808,7 @@ export default function PosPayCashModal({
             <div className="flex items-center justify-between">
               <span className="text-stone-500">Nomor Order</span>
               <span className="font-mono font-semibold text-stone-900">
-                {order.orderNumber}
+                {activeOrderId > 0 ? activeOrderNumber : 'Draft (Belum Disimpan)'}
               </span>
             </div>
 
@@ -666,22 +833,28 @@ export default function PosPayCashModal({
 
             {/* Nominal — readonly */}
             <div className="flex items-center justify-between border-t border-stone-100 pt-2">
-              <span className="text-stone-500 font-medium">Nominal</span>
-              <span className="text-sm font-black text-stone-900">
+              <span className="text-stone-500 font-medium">Nominal Tagihan</span>
+              <span className={`text-sm font-black ${method === 'COMPLIMENTARY' ? 'line-through text-stone-400' : 'text-stone-900'}`}>
                 {formatIDR(totalValue)}
               </span>
             </div>
+            {method === 'COMPLIMENTARY' && (
+              <div className="flex items-center justify-between text-emerald-800 font-bold text-xs pt-1">
+                <span>Total Bayar (Komplimentari):</span>
+                <span className="px-2 py-0.5 rounded bg-emerald-100 border border-emerald-300 font-black">Rp 0 (100% Free)</span>
+              </div>
+            )}
           </div>
 
           {phase !== 'success' && (
             <div className="space-y-3">
-              <div className="grid grid-cols-4 gap-2" role="group" aria-label="Metode pembayaran">
+              <div className="grid grid-cols-5 gap-1.5" role="group" aria-label="Metode pembayaran">
                 {POS_PAYMENT_METHODS.map((choice) => (
                   <button key={choice} type="button" aria-pressed={method === choice}
                     disabled={!editable || !canEditPos || !isMethodAvailable(choice, activeConfig)}
                     onClick={() => {if (pendingRef.current || unresolvedRef.current) return; setMethod(choice); setVerified(false); setFailMessage(null);}}
-                    className={`px-2 py-2 text-xs font-bold rounded-lg border disabled:opacity-40 disabled:cursor-not-allowed ${method === choice ? 'bg-emerald-100 border-emerald-500 text-emerald-900' : 'border-stone-200 text-stone-700'}`}>
-                    {choice === 'TRANSFER' ? 'Transfer' : choice === 'DEBIT' ? 'Debit' : choice}
+                    className={`px-1.5 py-2 text-[11px] font-bold rounded-lg border text-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${method === choice ? 'bg-emerald-100 border-emerald-500 text-emerald-900 shadow-xs' : 'border-stone-200 text-stone-700 hover:bg-stone-50'}`}>
+                    {choice === 'TRANSFER' ? 'Transfer' : choice === 'DEBIT' ? 'Debit' : choice === 'COMPLIMENTARY' ? '🎁 Complim.' : choice}
                   </button>
                 ))}
               </div>
@@ -762,6 +935,139 @@ export default function PosPayCashModal({
                   <div className="flex justify-between text-xs"><span>Kembalian</span>
                     <strong>{cashReceived !== null && cashReceived >= totalValue ? formatIDR(cashReceived - totalValue) : '—'}</strong></div>
                   {cashReceived === null || cashReceived < totalValue ? <p className="text-xs text-red-700">Uang diterima harus sama atau lebih besar dari tagihan.</p> : null}
+                </div>
+              ) : method === 'COMPLIMENTARY' ? (
+                <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/40 p-3.5">
+                  <div className="flex items-center justify-between pb-2 border-b border-amber-200/60">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-base">🎁</span>
+                      <span className="text-xs font-bold text-amber-900 uppercase tracking-wide">Otorisasi Komplimentari (100% Free)</span>
+                    </div>
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
+                      Tagihan Rp 0
+                    </span>
+                  </div>
+
+                  {complimentaryEmployees.length === 0 ? (
+                    <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs text-red-700">
+                      {complimentaryLoading
+                        ? 'Memuat data otorisasi kuota karyawan…'
+                        : 'Belum ada karyawan dengan kuota komplimentari aktif. Aktifkan kuota karyawan di menu HRD.'}
+                    </div>
+                  ) : (
+                    <>
+                      <div>
+                        <label className="block text-xs font-semibold text-stone-700 mb-1">
+                          Karyawan Penanggung Jawab / Otorisator <span className="text-red-500">*</span>
+                        </label>
+                        <select
+                          value={selectedCompEmployeeId}
+                          disabled={!editable || !canEditPos}
+                          onChange={e => {
+                            setSelectedCompEmployeeId(e.target.value);
+                            setVerified(false);
+                            setFailMessage(null);
+                          }}
+                          className="w-full text-xs rounded-lg border border-stone-300 bg-white px-2.5 py-2 font-medium text-stone-800 focus:border-amber-500 focus:ring-1 focus:ring-amber-500"
+                        >
+                          {complimentaryEmployees.map(emp => (
+                            <option key={emp.id} value={emp.id}>
+                              {emp.full_name} ({emp.department}) — Sisa: Rp {Math.max(0, emp.complimentary_quota_remaining).toLocaleString('id-ID')}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {selectedEmp && (
+                        <div className={`p-2.5 rounded-lg border text-xs space-y-1 ${compQuotaSufficient ? 'bg-white border-emerald-200' : 'bg-red-50 border-red-300 text-red-900'}`}>
+                          <div className="flex justify-between items-center text-[11px]">
+                            <span className="text-stone-500">Batas Kuota Bulanan:</span>
+                            <span className="font-semibold text-stone-700">Rp {selectedEmp.complimentary_quota_limit.toLocaleString('id-ID')}</span>
+                          </div>
+                          <div className="flex justify-between items-center text-[11px]">
+                            <span className="text-stone-500">Terpakai Bulan Ini:</span>
+                            <span className="font-semibold text-stone-700">Rp {selectedEmp.complimentary_quota_used.toLocaleString('id-ID')}</span>
+                          </div>
+                          <div className="flex justify-between items-center text-xs pt-1 border-t border-stone-100 font-bold">
+                            <span>Sisa Kuota:</span>
+                            <span className={compQuotaSufficient ? 'text-emerald-700' : 'text-red-700 font-black'}>
+                              Rp {selectedEmp.complimentary_quota_remaining.toLocaleString('id-ID')}
+                            </span>
+                          </div>
+
+                          {!compQuotaSufficient && (
+                            <div className="mt-2 p-2 rounded bg-red-100 border border-red-300 text-red-800 font-semibold text-[11px] flex items-center gap-1.5">
+                              <span>⛔</span>
+                              <span>Sisa kuota tidak mencukupi untuk tagihan {formatIDR(totalValue)}. Transaksi DIBLOKIR.</span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {selectedEmp?.has_pin && (
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            PIN Otorisasi Karyawan (4–6 Angka) <span className="text-red-500">*</span>
+                          </label>
+                          <input
+                            type="password"
+                            maxLength={8}
+                            value={compPin}
+                            disabled={!editable || !canEditPos}
+                            onChange={e => {
+                              setCompPin(e.target.value);
+                              setVerified(false);
+                              setFailMessage(null);
+                            }}
+                            placeholder="Masukkan PIN otorisasi…"
+                            className="w-full text-xs rounded-lg border border-stone-300 bg-white px-2.5 py-2 tracking-widest font-mono text-stone-800 focus:border-amber-500"
+                          />
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">Kategori</label>
+                          <select
+                            value={compCategory}
+                            disabled={!editable || !canEditPos}
+                            onChange={e => setCompCategory(e.target.value)}
+                            className="w-full text-xs rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-stone-800"
+                          >
+                            <option value="Tamu VIP">Tamu VIP</option>
+                            <option value="Direksi / Owner">Direksi / Owner</option>
+                            <option value="Operasional / Internal">Operasional / Internal</option>
+                            <option value="Relasi / Promosi">Relasi / Promosi</option>
+                            <option value="Komplain Layanan">Komplain Layanan</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">Nama Tamu / Catatan</label>
+                          <input
+                            type="text"
+                            maxLength={100}
+                            value={compGuestOrNote}
+                            disabled={!editable || !canEditPos}
+                            onChange={e => setCompGuestOrNote(e.target.value)}
+                            placeholder="Contoh: Tamu Bpk Vian..."
+                            className="w-full text-xs rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-stone-800"
+                          />
+                        </div>
+                      </div>
+
+                      <label className="flex items-start gap-2 text-xs text-stone-700 pt-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={verified}
+                          disabled={!editable || !canEditPos || !compQuotaSufficient || (selectedEmp?.has_pin && compPin.length < 4)}
+                          onChange={e => {
+                            if (!pendingRef.current && !unresolvedRef.current) setVerified(e.target.checked);
+                          }}
+                        />
+                        <span>Saya mengonfirmasi bahwa pesanan ini diselesaikan sebagai <strong>Komplimentari (100% Free / Rp 0)</strong> dengan pemotongan kuota resmi karyawan bersangkutan.</span>
+                      </label>
+                    </>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3 rounded-xl border border-stone-200 p-3">
@@ -860,7 +1166,7 @@ export default function PosPayCashModal({
 
         {/* Footer — tombol aksi */}
         <div className="shrink-0 px-4 py-3 bg-stone-50 border-t border-stone-200 flex items-center justify-end gap-2">
-          {phase === 'success' && result !== null && contextValid && receiptOrderIdRef.current === order.orderId && (
+          {phase === 'success' && result !== null && contextValid && receiptOrderIdRef.current === activeOrderId && (
             <button
               type="button"
               onClick={() => setReceiptOpen(true)}
@@ -905,7 +1211,7 @@ export default function PosPayCashModal({
       <PosThermalReceiptModal
         isOpen={receiptOpen}
         onClose={() => setReceiptOpen(false)}
-        orderId={order.orderId}
+        orderId={activeOrderId}
         propertyId={order.propertyId}
         authFetch={authFetch}
       />

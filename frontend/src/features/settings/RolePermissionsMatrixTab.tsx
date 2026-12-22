@@ -142,7 +142,7 @@ export const RolePermissionsMatrixTab: React.FC<RolePermissionsMatrixTabProps> =
   };
 
   const handleResetToSop = async () => {
-    if (!window.confirm('Kembalikan seluruh hak akses role ke standar default SOP OAK Hotel?')) {
+    if (!window.confirm('Kembalikan seluruh hak akses role ke standar default SOP OAK LAWANG?')) {
       return;
     }
 
@@ -168,7 +168,7 @@ export const RolePermissionsMatrixTab: React.FC<RolePermissionsMatrixTabProps> =
       setMatrixState(resetMap);
       setFeedback({
         type: 'success',
-        message: 'Matriks hak akses role berhasil dipulihkan ke standar baku SOP OAK Hotel.'
+        message: 'Matriks hak akses role berhasil dipulihkan ke standar baku SOP OAK LAWANG.'
       });
 
       if (onPermissionsUpdated) {

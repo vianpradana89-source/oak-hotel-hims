@@ -76,6 +76,11 @@ export type RoomTypeWritePayload = {
   display_order?: number;
 };
 
+export type RoomTypeReorderPayload = {
+  property_id: number;
+  room_type_ids: number[];
+};
+
 export interface PhysicalRoom {
   id: number;
   property_id?: number | null;

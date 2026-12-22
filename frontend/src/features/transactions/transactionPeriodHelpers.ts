@@ -347,7 +347,6 @@ export function getTransactionActionMatrix(
       primaryAction: {
         key: 'checkin',
         label: 'Check In',
-        icon: '✓',
         onClick: () => handlers.onCheckIn(reservation),
       },
       overflowActions: [
@@ -386,7 +385,6 @@ export function getTransactionActionMatrix(
       primaryAction: {
         key: 'checkout',
         label: 'Checkout',
-        icon: '📤',
         onClick: () => handlers.onCheckout(reservation),
       },
       overflowActions: [

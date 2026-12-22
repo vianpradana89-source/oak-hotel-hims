@@ -35,6 +35,10 @@ import type { Pool, PoolClient } from 'pg';
 import type { Request, Response } from 'express';
 import crypto from 'crypto';
 import { computePosPricing, PosPricingError } from './posPricingCore';
+import { projectPosOrderToTransaction, projectFolioEntryToTransaction } from '../transactions/transactionService';
+import { recalculateReservationFinancials } from '../stayCharges/stayChargesService';
+import { reconcileStockForPosOrderEdit } from './stockInventoryService';
+import { formatPosOrderDisplayRef } from './posFormatUtils';
 
 // ── Dependency interface ─────────────────────────────────────────────────────
 
@@ -141,6 +145,8 @@ interface EditFingerprintInput {
   order_discount_type: 'NOMINAL' | 'PERCENT' | null;
   order_discount_value: number | null;
   expected_total: number | null;
+  service_charge_enabled?: boolean;
+  tax_enabled?: boolean;
 }
 
 /**
@@ -176,7 +182,7 @@ function buildEditFingerprintPayload(inp: EditFingerprintInput): Record<string, 
       return 0;
     });
 
-  return {
+  const fp: Record<string, unknown> = {
     expected_version: inp.expected_version,
     items,
     table_number: inp.table_number,
@@ -188,6 +194,13 @@ function buildEditFingerprintPayload(inp: EditFingerprintInput): Record<string, 
     order_discount_value: inp.order_discount_value,
     expected_total: inp.expected_total,
   };
+  if (typeof inp.service_charge_enabled === 'boolean') {
+    fp.service_charge_enabled = inp.service_charge_enabled;
+  }
+  if (typeof inp.tax_enabled === 'boolean') {
+    fp.tax_enabled = inp.tax_enabled;
+  }
+  return fp;
 }
 
 /** Hitung fingerprint (SHA-256 hex) dari input normalisasi. */
@@ -283,16 +296,26 @@ export function createPosOrderUpdateHandler(deps: PosOrderUpdateDeps) {
       orderDiscountValue = ov === null ? null : Number(ov);
     }
 
-    // ── Field immutable via PUT: tolak eksplisit (termasuk null) ──────────
-    // reservation_id (relasi folio/reservasi), service_charge_enabled, dan
-    // tax_enabled (harus mengikuti snapshot order existing) TIDAK boleh
-    // berubah lewat PUT. Ditolak sebelum transaksi DB agar tidak terjadi
-    // false-success maupun polusi fingerprint idempotency.
+    // ── Field immutable via PUT: tolak reservation_id; izinkan boolean service_charge_enabled & tax_enabled ──
+    let svcToggleOverride: boolean | undefined = undefined;
+    let taxToggleOverride: boolean | undefined = undefined;
     {
       const unsupported: string[] = [];
       if (body.reservation_id !== undefined) unsupported.push('reservation_id');
-      if (body.service_charge_enabled !== undefined) unsupported.push('service_charge_enabled');
-      if (body.tax_enabled !== undefined) unsupported.push('tax_enabled');
+      if (body.service_charge_enabled !== undefined) {
+        if (typeof body.service_charge_enabled === 'boolean') {
+          svcToggleOverride = body.service_charge_enabled;
+        } else {
+          unsupported.push('service_charge_enabled');
+        }
+      }
+      if (body.tax_enabled !== undefined) {
+        if (typeof body.tax_enabled === 'boolean') {
+          taxToggleOverride = body.tax_enabled;
+        } else {
+          unsupported.push('tax_enabled');
+        }
+      }
       if (unsupported.length > 0) {
         res.status(400).json({
           status: 'ERROR', code: 'UNSUPPORTED_FIELD',
@@ -455,6 +478,8 @@ export function createPosOrderUpdateHandler(deps: PosOrderUpdateDeps) {
           order_discount_type: orderDiscountType ?? null,
           order_discount_value: orderDiscountValue,
           expected_total: expectedTotal,
+          service_charge_enabled: svcToggleOverride,
+          tax_enabled: taxToggleOverride,
         });
 
         const idemRes = await client.query(
@@ -497,64 +522,17 @@ export function createPosOrderUpdateHandler(deps: PosOrderUpdateDeps) {
       }
 
       // ── 5b. Status gate (hanya untuk request BARU — replay sudah di atas) ─
+      // Mengizinkan edit pada order OPEN, PAID (Lunas), dan BILLED_TO_ROOM.
+      // Hanya menolak order yang sudah VOIDED / CANCELLED.
       const currentStatus = String(orderRow.status || '').toUpperCase();
-      if (currentStatus !== 'OPEN') {
+      if (currentStatus === 'VOIDED' || currentStatus === 'CANCELLED') {
         await client.query('ROLLBACK');
         txnActive = false;
         res.status(409).json({
           status: 'ERROR', code: 'ORDER_NOT_OPEN',
-          message: `POS order status ${currentStatus} — hanya order OPEN yang dapat diupdate`,
+          message: `POS order status ${currentStatus} — order yang sudah dibatalkan/dihapus tidak dapat diupdate`,
         });
         return;
-      }
-
-      // ── 5c. Artefak finansial gate (request BARU) ─────────────────────────
-      {
-        const txnRes = await client.query(
-          `SELECT COUNT(*)::int AS n
-           FROM transactions
-           WHERE (source_type IN ('POS_ORDER','POS') AND source_id = $1)
-              OR reversal_of_transaction_id = $2
-           LIMIT 1`,
-          [String(orderId), String(orderId)]
-        );
-        const hasFinancial = Number(txnRes.rows[0]?.n ?? 0) > 0;
-        if (hasFinancial) {
-          await client.query('ROLLBACK');
-          txnActive = false;
-          res.status(409).json({
-            status: 'ERROR', code: 'FINANCIAL_LOCK',
-            message: 'POS order memiliki transaksi finansial — tidak dapat diedit',
-          });
-          return;
-        }
-        const settleRes = await client.query(
-          `SELECT COUNT(*)::int AS n FROM pos_settlements WHERE pos_order_id = $1`,
-          [orderId]
-        );
-        if (Number(settleRes.rows[0]?.n ?? 0) > 0) {
-          await client.query('ROLLBACK');
-          txnActive = false;
-          res.status(409).json({
-            status: 'ERROR', code: 'FINANCIAL_LOCK',
-            message: 'POS order memiliki settlement — tidak dapat diedit',
-          });
-          return;
-        }
-        const billedFolioRes = await client.query(
-          `SELECT COUNT(*)::int AS n FROM folio_entries
-           WHERE property_id = $1 AND source_type = 'POS_ORDER' AND source_id = $2 AND is_voided = FALSE`,
-          [propertyId, String(orderId)]
-        );
-        if (Number(billedFolioRes.rows[0]?.n ?? 0) > 0) {
-          await client.query('ROLLBACK');
-          txnActive = false;
-          res.status(409).json({
-            status: 'ERROR', code: 'FINANCIAL_LOCK',
-            message: 'POS order sudah ditagihkan ke folio kamar — tidak dapat diedit',
-          });
-          return;
-        }
       }
 
       // ── 6. Version check (optimistic concurrency, request BARU) ──────────
@@ -852,11 +830,30 @@ export function createPosOrderUpdateHandler(deps: PosOrderUpdateDeps) {
       // Items yang di-INSERT: item baru
       const insertItems = newItems.filter((it) => it.isNew);
 
-      // ── 10. Baca pricing snapshot dari order lama ───────────────────────
-      const svcPercentSnapshot = Number(orderRow.service_charge_percent_snapshot ?? 0);
-      const taxPercentSnapshot = Number(orderRow.tax_percent_snapshot ?? 0);
-      const svcEnabledSnapshot = orderRow.service_charge_enabled_snapshot === true || orderRow.service_charge_enabled_snapshot === 'true';
-      const taxEnabledSnapshot = orderRow.tax_enabled_snapshot === true || orderRow.tax_enabled_snapshot === 'true';
+      // ── 10. Baca pricing snapshot dari order lama (+ override jika dikirim) ─
+      let svcPercentSnapshot = Number(orderRow.service_charge_percent_snapshot ?? 0);
+      let taxPercentSnapshot = Number(orderRow.tax_percent_snapshot ?? 0);
+      const origSvcEnabled = orderRow.service_charge_enabled_snapshot === true || orderRow.service_charge_enabled_snapshot === 'true';
+      const origTaxEnabled = orderRow.tax_enabled_snapshot === true || orderRow.tax_enabled_snapshot === 'true';
+      const svcEnabledSnapshot = svcToggleOverride !== undefined ? svcToggleOverride : origSvcEnabled;
+      const taxEnabledSnapshot = taxToggleOverride !== undefined ? taxToggleOverride : origTaxEnabled;
+
+      if ((svcEnabledSnapshot && svcPercentSnapshot <= 0) || (taxEnabledSnapshot && taxPercentSnapshot <= 0)) {
+        const psRes = await client.query(
+          `SELECT service_charge_percent, tax_percent
+             FROM property_pos_pricing_settings
+            WHERE property_id = $1
+            LIMIT 1`,
+          [propertyId]
+        );
+        const psRow = psRes.rows[0];
+        if (svcEnabledSnapshot && svcPercentSnapshot <= 0) {
+          svcPercentSnapshot = Number(psRow?.service_charge_percent ?? 10) || 10;
+        }
+        if (taxEnabledSnapshot && taxPercentSnapshot <= 0) {
+          taxPercentSnapshot = Number(psRow?.tax_percent ?? 10) || 10;
+        }
+      }
 
       // ── 11. Jalankan item diff (DELETE → UPDATE → INSERT) ───────────────
       if (rawItems !== undefined) {
@@ -1018,13 +1015,6 @@ export function createPosOrderUpdateHandler(deps: PosOrderUpdateDeps) {
       const newTotal = pricing.totalAmount;
 
       // ── 13a. Expected total guard (anti-stale harga) ─────────────────────
-      // Bila klien mengirim expected_total, bandingkan dengan total canonical
-      // hasil computePosPricing. Mismatch → 409 PRICING_TOTAL_CHANGED TANPA
-      // COMMIT: karena seluruh mutasi (item diff, order-level discount) berada
-      // di transaksi ini, ROLLBACK memastikan order, item, discount_amount,
-      // dan idempotency record tidak berubah parsial. Sumber kebenaran tetap
-      // perhitungan backend — total dari frontend TIDAK dipercaya.
-      // Absent (null) → perilaku existing tanpa memaksa field ini.
       if (expectedTotal !== null && expectedTotal !== newTotal) {
         await client.query('ROLLBACK');
         txnActive = false;
@@ -1059,31 +1049,29 @@ export function createPosOrderUpdateHandler(deps: PosOrderUpdateDeps) {
              service_amount = $3,
              tax_amount = $4,
              discount_amount = $5,
+             service_charge_enabled_snapshot = $6,
+             service_charge_percent_snapshot = $7,
+             tax_enabled_snapshot = $8,
+             tax_percent_snapshot = $9,
              updated_at = NOW()
-         WHERE id = $6`,
+         WHERE id = $10`,
         [
           newTotal,
           newVersion,
           pricing.serviceAmount,
           pricing.taxAmount,
           pricing.orderDiscountAmount,
+          svcEnabledSnapshot,
+          svcPercentSnapshot,
+          taxEnabledSnapshot,
+          taxPercentSnapshot,
           orderId,
         ]
       );
 
       // ── 14a. Snapshot discount_amount per item dari canonical pricing ────
-      // Sumber tunggal: pricing.items[i].lineDiscountAmount (hasil
-      // computePosPricing di atas) — TIDAK dihitung ulang di sini.
-      // Indeks cocok: pricing.items dibangun dari finalItemsForPricing yang
-      // mengikuti urutan finalItemsRes.rows (ORDER BY id ASC), sehingga
-      // pricing.items[i] ↔ finalItemsRes.rows[i].
-      // Hanya dijalankan bila klien mengirim items (rawItems !== undefined):
-      // saat tidak ada perubahan item, discount_amount existing TIDAK ditulis
-      // ulang. Seluruh penulisan berada dalam transaksi ini, sebelum COMMIT.
       if (rawItems !== undefined) {
         if (pricing.items.length !== finalItemsRes.rows.length) {
-          // Invariant internal: jumlah baris pricing harus sama dengan jumlah
-          // item aktual. Tidak diharapkan terjadi; fail-closed tanpa COMMIT.
           await client.query('ROLLBACK');
           txnActive = false;
           res.status(422).json({
@@ -1106,9 +1094,172 @@ export function createPosOrderUpdateHandler(deps: PosOrderUpdateDeps) {
         }
       }
 
+      // ── 14b. Sinkronisasi hilir bila order sudah PAID atau BILLED_TO_ROOM ─
+      const actorName = (req as any).user?.full_name || (req as any).user?.username || 'Staff POS';
+      const actorUserIdStr = userId != null ? String(userId) : undefined;
+
+      // 1) Rekonsiliasi delta stok jika item berubah dan order sudah pernah dipotong stoknya
+      if (rawItems !== undefined) {
+        await reconcileStockForPosOrderEdit({
+          client,
+          propertyId,
+          orderId,
+          newVersion,
+          actorUserId: actorUserIdStr ?? null,
+          actorName,
+        });
+      }
+
+      // 2) Sinkronisasi pos_settlements bila ada pembayaran POS langsung
+      let existingPaymentMethod: string | undefined = undefined;
+      const settleTableCheck = await client.query(`SELECT to_regclass('pos_settlements') AS tbl`);
+      if (settleTableCheck.rows[0]?.tbl) {
+        const settleRowsRes = await client.query(
+          `SELECT id, payment_method, cash_received
+             FROM pos_settlements
+            WHERE property_id = $1 AND pos_order_id = $2
+            FOR UPDATE`,
+          [propertyId, orderId]
+        );
+        for (const sRow of settleRowsRes.rows) {
+          const pm = String(sRow.payment_method || 'CASH').toUpperCase();
+          existingPaymentMethod = pm;
+          let nextCashReceived = sRow.cash_received != null ? Number(sRow.cash_received) : null;
+          let nextChangeDue: number | null = null;
+          if (pm === 'CASH' && nextCashReceived != null) {
+            if (nextCashReceived < newTotal) {
+              nextCashReceived = newTotal;
+              nextChangeDue = 0;
+            } else {
+              nextChangeDue = Math.max(0, nextCashReceived - newTotal);
+            }
+          }
+          await client.query(
+            `UPDATE pos_settlements
+                SET amount = $1,
+                    cash_received = $2,
+                    change_due = $3
+              WHERE id = $4 AND property_id = $5`,
+            [String(newTotal), nextCashReceived, nextChangeDue, Number(sRow.id), propertyId]
+          );
+        }
+      }
+
+      // 3) Sinkronisasi kuota komplimentari bila order memakai COMPLIMENTARY
+      const compTableCheck = await client.query(`SELECT to_regclass('pos_complimentary_usages') AS tbl`);
+      if (compTableCheck.rows[0]?.tbl) {
+        await client.query(
+          `UPDATE pos_complimentary_usages
+              SET amount = $1
+            WHERE pos_order_id = $2
+              AND property_id = $3
+              AND status = 'ACTIVE'`,
+          [newTotal, orderId, propertyId]
+        );
+      }
+
+      // 4) Sinkronisasi tagihan kamar (folio_entries) bila order BILLED_TO_ROOM
+      const folioTableCheck = await client.query(`SELECT to_regclass('folio_entries') AS tbl`);
+      if (folioTableCheck.rows[0]?.tbl) {
+        const activeFolioRes = await client.query(
+          `SELECT id, reservation_id
+             FROM folio_entries
+            WHERE property_id = $1
+              AND source_type = 'POS_ORDER'
+              AND source_id = $2
+              AND is_voided = FALSE
+            FOR UPDATE`,
+          [propertyId, String(orderId)]
+        );
+        if ((activeFolioRes.rowCount ?? 0) > 0) {
+          const descItemsRes = await client.query(
+            `SELECT poi.quantity,
+                    COALESCE(NULLIF(BTRIM(poi.item_name_snapshot), ''), pmi.name, 'Item POS') AS item_name
+               FROM pos_order_items poi
+               LEFT JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id
+              WHERE poi.order_id = $1
+              ORDER BY poi.id ASC`,
+            [orderId]
+          );
+          const displayRef = formatPosOrderDisplayRef(orderId);
+          const itemsSummary = descItemsRes.rows
+            .map((it: any) => `${it.item_name} (${it.quantity})`)
+            .join(', ');
+          let folioDesc = itemsSummary ? `${displayRef} - ${itemsSummary}` : `Tagihan ${displayRef}`;
+          if (folioDesc.length > 250) {
+            folioDesc = folioDesc.slice(0, 247) + '...';
+          }
+
+          const affectedResIds = new Set<number>();
+          for (const fRow of activeFolioRes.rows) {
+            const folioId = Number(fRow.id);
+            if (fRow.reservation_id) affectedResIds.add(Number(fRow.reservation_id));
+            await client.query(
+              `UPDATE folio_entries
+                  SET description = $1,
+                      amount = $2,
+                      base_amount = $2,
+                      unit_price = $2
+                WHERE id = $3 AND property_id = $4`,
+              [folioDesc, newTotal, folioId, propertyId]
+            );
+            await projectFolioEntryToTransaction(client, folioId, {
+              propertyId,
+              actorName,
+              actorUserId: actorUserIdStr,
+            });
+          }
+          for (const resId of affectedResIds) {
+            if (Number.isInteger(resId) && resId > 0) {
+              await recalculateReservationFinancials(client, resId, propertyId);
+            }
+          }
+        }
+      }
+
+      // 5) Sinkronisasi Transaksi & Laporan (transactions) bila order PAID / sudah punya transaksi SALE
+      const txTableCheck = await client.query(`SELECT to_regclass('transactions') AS tbl`);
+      if (txTableCheck.rows[0]?.tbl) {
+        const existingSaleRes = await client.query(
+          `SELECT id, payment_method
+             FROM transactions
+            WHERE property_id = $1
+              AND source_type IN ('POS_ORDER', 'POS')
+              AND source_id = $2
+              AND reversal_of_transaction_id IS NULL
+            LIMIT 1`,
+          [propertyId, String(orderId)]
+        );
+        const hasExistingSale = (existingSaleRes.rowCount ?? 0) > 0;
+        if (currentStatus === 'PAID' || hasExistingSale) {
+          const effPaymentMethod =
+            existingPaymentMethod ||
+            existingSaleRes.rows[0]?.payment_method ||
+            'CASH';
+          const projectedSale = await projectPosOrderToTransaction(client, orderId, {
+            propertyId,
+            actorName,
+            actorUserId: actorUserIdStr,
+            paymentMethod: effPaymentMethod,
+            discountAmount: pricing.orderDiscountAmount,
+          });
+          if (projectedSale?.id) {
+            const ptTableCheck = await client.query(`SELECT to_regclass('payment_transactions') AS tbl`);
+            if (ptTableCheck.rows[0]?.tbl) {
+              await client.query(
+                `UPDATE payment_transactions
+                    SET amount = $1
+                  WHERE transaction_id = $2
+                    AND status = 'SUCCESS'
+                    AND transaction_type IN ('PAYMENT', 'CORRECTION_REPLACEMENT')`,
+                [newTotal, projectedSale.id]
+              );
+            }
+          }
+        }
+      }
+
       // Simpan record idempotency — fingerprint WAJIB identik dengan step 5.
-      // Memakai helper yang sama (computeEditFingerprint) dengan argumen
-      // identik, sehingga replay berikutnya selalu cocok.
       {
         const fingerprint = computeEditFingerprint({
           expected_version: expectedVersion,
@@ -1121,6 +1272,8 @@ export function createPosOrderUpdateHandler(deps: PosOrderUpdateDeps) {
           order_discount_type: orderDiscountType ?? null,
           order_discount_value: orderDiscountValue,
           expected_total: expectedTotal,
+          service_charge_enabled: svcToggleOverride,
+          tax_enabled: taxToggleOverride,
         });
         await client.query(
           `INSERT INTO pos_order_edit_requests

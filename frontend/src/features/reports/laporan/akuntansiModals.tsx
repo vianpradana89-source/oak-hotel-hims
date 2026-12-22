@@ -569,6 +569,7 @@ export const AddAssetModal: React.FC<AddAssetModalProps> = ({
     String(initialAsset?.depreciation_rate ?? 0)
   );
   const [notes, setNotes] = useState(initialAsset?.notes || '');
+  const [quantity, setQuantity] = useState<string>('1');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -748,8 +749,9 @@ export const AddAssetModal: React.FC<AddAssetModalProps> = ({
           purchase_price: priceNum,
           current_value: curValNum,
           depreciation_rate: Number(depreciationRate || 0),
-          status: 'ACTIVE',
+          status: initialAsset?.status || 'ACTIVE',
           notes: notes.trim().toUpperCase() || null,
+          quantity: isEdit ? 1 : Math.min(200, Math.max(1, parseInt(quantity, 10) || 1)),
         }),
       });
       const json = await res.json();
@@ -1014,17 +1016,41 @@ export const AddAssetModal: React.FC<AddAssetModalProps> = ({
             </div>
           )}
 
-          {/* 3. Nama Barang */}
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">Nama Barang *</label>
-            <input
-              type="text"
-              value={assetName}
-              onChange={(e) => setAssetName(e.target.value.toUpperCase())}
-              placeholder="Contoh: AC KAMAR, KASUR, TV, DLL"
-              className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 uppercase"
-            />
+          {/* 3. Nama Barang & Jumlah Unit (Batch Multi-Add saat Tambah Baru) */}
+          <div className={isEdit ? '' : 'grid grid-cols-1 sm:grid-cols-3 gap-3'}>
+            <div className={isEdit ? '' : 'sm:col-span-2'}>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Nama Barang *</label>
+              <input
+                type="text"
+                value={assetName}
+                onChange={(e) => setAssetName(e.target.value.toUpperCase())}
+                placeholder="Contoh: AC KAMAR, KURSI, LACI, TV, DLL"
+                className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 uppercase"
+              />
+            </div>
+            {!isEdit && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Jumlah (Qty Unit)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={quantity}
+                  onChange={(e) => setQuantity(e.target.value)}
+                  className="w-full px-3.5 py-2 rounded-lg border border-emerald-700/40 bg-emerald-50/40 text-[#123524] font-extrabold text-center"
+                />
+              </div>
+            )}
           </div>
+          {!isEdit && (parseInt(quantity, 10) || 1) > 1 && (
+            <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 font-medium">
+              ✓ Sistem otomatis membuatkan{' '}
+              <strong className="font-extrabold">{Math.min(200, parseInt(quantity, 10) || 1)} unit</strong>{' '}
+              dengan kode aset unik berurutan dan mengelompokkannya secara ringkas di tabel.
+            </div>
+          )}
 
           {/* 4. Merek & No. Seri */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1155,13 +1181,15 @@ export const AddAssetModal: React.FC<AddAssetModalProps> = ({
 export interface AssetPhotoQuickModalProps {
   propertyId: number;
   asset: FixedAssetItem;
+  groupAssetIds?: number[];
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (updatedPhotoDataUrl?: string | null, targetIds?: number[]) => void;
 }
 
 export const AssetPhotoQuickModal: React.FC<AssetPhotoQuickModalProps> = ({
   propertyId,
   asset,
+  groupAssetIds,
   onClose,
   onSaved,
 }) => {
@@ -1193,12 +1221,14 @@ export const AssetPhotoQuickModal: React.FC<AssetPhotoQuickModalProps> = ({
     setSaving(true);
     setError(null);
     try {
+      const targetIdsList = groupAssetIds && groupAssetIds.length > 0 ? groupAssetIds : [asset.id];
       const res = await authenticatedFetch(`/api/reports/accounting/assets/${asset.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           property_id: propertyId,
           photo_data_url: nextDataUrl,
+          ids: targetIdsList,
         }),
       });
       const json = await res.json();
@@ -1207,7 +1237,7 @@ export const AssetPhotoQuickModal: React.FC<AssetPhotoQuickModalProps> = ({
       }
       setPhotoDataUrl(nextDataUrl);
       stopCameraStream();
-      onSaved();
+      onSaved(nextDataUrl, targetIdsList);
       onClose();
     } catch (err: any) {
       setError(err.message || 'Gagal menyimpan foto aset');
@@ -1417,6 +1447,278 @@ export const AssetPhotoQuickModal: React.FC<AssetPhotoQuickModalProps> = ({
             </div>
           )}
         </div>
+      </div>
+    </div>
+  );
+};
+
+// ============================================================================
+// ASSET STATUS / LIFECYCLE MUTATION MODAL (STANDAR HOTEL: SERVIS, AFKIR, JUAL, HILANG)
+// ============================================================================
+
+export interface AssetActionModalProps {
+  propertyId: number;
+  asset: FixedAssetItem;
+  defaultDate: string;
+  onClose: () => void;
+  onSaved: () => void;
+}
+
+export const AssetActionModal: React.FC<AssetActionModalProps> = ({
+  propertyId,
+  asset,
+  defaultDate,
+  onClose,
+  onSaved,
+}) => {
+  const initialStatus = ['ACTIVE', 'MAINTENANCE', 'WRITTEN_OFF', 'SOLD', 'LOST'].includes(
+    (asset.status || 'ACTIVE').toUpperCase()
+  )
+    ? (asset.status || 'ACTIVE').toUpperCase()
+    : 'ACTIVE';
+  const [status, setStatus] = useState<string>(initialStatus);
+  const [storageLocation, setStorageLocation] = useState<string>(
+    asset.storage_location && asset.storage_location !== '-' ? asset.storage_location : ''
+  );
+  const [disposalDate, setDisposalDate] = useState<string>(
+    asset.disposal_date ? String(asset.disposal_date).slice(0, 10) : defaultDate
+  );
+  const [disposalPriceText, setDisposalPriceText] = useState<string>(
+    asset.disposal_price ? formatRibuanInput(asset.disposal_price) : ''
+  );
+  const [disposalPaymentMethod, setDisposalPaymentMethod] = useState<string>(
+    asset.disposal_payment_method || 'Cash'
+  );
+  const [disposalReason, setDisposalReason] = useState<string>(
+    asset.disposal_reason || asset.notes || ''
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if ((status === 'WRITTEN_OFF' || status === 'LOST') && !disposalReason.trim()) {
+      setError('Mohon isi alasan / keterangan Berita Acara untuk perubahan status ini.');
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const priceNum = status === 'SOLD' ? parseRibuanInput(disposalPriceText) : 0;
+      const res = await authenticatedFetch(
+        `/api/reports/accounting/assets/${asset.id}/status-action`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            property_id: propertyId,
+            status,
+            storage_location: storageLocation.trim().toUpperCase() || '-',
+            disposal_date: disposalDate,
+            disposal_price: priceNum,
+            disposal_payment_method: disposalPaymentMethod,
+            disposal_reason: disposalReason.trim().toUpperCase() || null,
+          }),
+        }
+      );
+      const json = await res.json();
+      if (!res.ok || json.status === 'ERROR') {
+        throw new Error(json.message || 'Gagal menyimpan tindakan aset');
+      }
+      onSaved();
+      onClose();
+    } catch (err: any) {
+      setError(err.message || 'Gagal menyimpan tindakan aset');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+      <div className="bg-[#FDFBF7] border border-emerald-900/15 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden max-h-[92vh] flex flex-col">
+        <div className="flex items-center justify-between px-6 py-4 bg-[#123524] text-white shrink-0">
+          <div>
+            <h3 className="text-base font-bold">Tindakan & Status Aset</h3>
+            <p className="text-[11px] text-[#E6C786] font-semibold">
+              {asset.asset_code || `AST-${String(asset.id).padStart(4, '0')}`} · {asset.asset_name}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-white/75 hover:text-white cursor-pointer"
+          >
+            <IconX className="w-5 h-5" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-sm overflow-y-auto">
+          {error && (
+            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
+              {error}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Pilih Status Siklus Hidup Aset *
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {[
+                {
+                  val: 'ACTIVE',
+                  label: 'Aktif (Operasional)',
+                  desc: 'Digunakan normal & dihitung di Neraca',
+                  badge: 'border-emerald-300 bg-emerald-50/70 text-emerald-900',
+                },
+                {
+                  val: 'MAINTENANCE',
+                  label: 'Dalam Perbaikan / Servis',
+                  desc: 'Sedang diservis teknisi / bengkel',
+                  badge: 'border-amber-300 bg-amber-50/70 text-amber-900',
+                },
+                {
+                  val: 'WRITTEN_OFF',
+                  label: 'Rusak Berat / Afkir',
+                  desc: 'Dihapusbukukan dari Aset Aktif Neraca',
+                  badge: 'border-rose-300 bg-rose-50/70 text-rose-900',
+                },
+                {
+                  val: 'SOLD',
+                  label: 'Dijual (Barang Bekas)',
+                  desc: 'Keluar dari Neraca & uang masuk ke Kas/Bank',
+                  badge: 'border-sky-300 bg-sky-50/70 text-sky-900',
+                },
+                {
+                  val: 'LOST',
+                  label: 'Hilang (Selisih Opname)',
+                  desc: 'Tidak ditemukan saat opname / klaim',
+                  badge: 'border-slate-300 bg-slate-100 text-slate-800',
+                },
+              ].map((opt) => (
+                <button
+                  key={opt.val}
+                  type="button"
+                  onClick={() => {
+                    setStatus(opt.val);
+                    if (
+                      opt.val === 'MAINTENANCE' &&
+                      (!storageLocation || !storageLocation.includes('MAINTENANCE'))
+                    ) {
+                      setStorageLocation('GUDANG MAINTENANCE');
+                    }
+                  }}
+                  className={`text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                    status === opt.val
+                      ? `${opt.badge} ring-2 ring-[#123524]`
+                      : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                  }`}
+                >
+                  <div className="text-xs font-extrabold">{opt.label}</div>
+                  <div className="text-[10px] opacity-80 mt-0.5">{opt.desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Lokasi Penyimpanan Saat Ini
+              </label>
+              <input
+                type="text"
+                list="oak-asset-storage-locations"
+                value={storageLocation}
+                onChange={(e) => setStorageLocation(e.target.value.toUpperCase())}
+                placeholder="Contoh: KAMAR 204, GUDANG MAINTENANCE..."
+                className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 uppercase text-xs font-semibold"
+              />
+            </div>
+            {(status === 'WRITTEN_OFF' || status === 'SOLD' || status === 'LOST') && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Tanggal Tindakan / Pelepasan
+                </label>
+                <input
+                  type="date"
+                  value={disposalDate}
+                  onChange={(e) => setDisposalDate(e.target.value)}
+                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs"
+                />
+              </div>
+            )}
+          </div>
+
+          {status === 'SOLD' && (
+            <div className="p-3.5 rounded-xl bg-sky-50/70 border border-sky-200 space-y-3">
+              <div className="text-xs font-extrabold text-sky-950">
+                Pencatatan Penjualan Aset Tetap (Otomatis Masuk Kas/Bank)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Harga Jual Diterima (Rp) *
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={disposalPriceText}
+                    onChange={(e) => setDisposalPriceText(formatRibuanInput(e.target.value))}
+                    placeholder="Contoh: 150.000"
+                    className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 font-bold text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Diterima ke Kas / Rekening *
+                  </label>
+                  <select
+                    value={disposalPaymentMethod}
+                    onChange={(e) => setDisposalPaymentMethod(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 font-semibold text-xs"
+                  >
+                    <option value="Cash">Cash / Kasir Tunai</option>
+                    <option value="Transfer Bank">Transfer Bank</option>
+                    <option value="QRIS">QRIS</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Keterangan / Alasan / Nomor Berita Acara (BAP){' '}
+              {status === 'WRITTEN_OFF' || status === 'LOST' ? '*' : ''}
+            </label>
+            <textarea
+              rows={2}
+              value={disposalReason}
+              onChange={(e) => setDisposalReason(e.target.value.toUpperCase())}
+              placeholder="Contoh: RUSAK PARAH TIDAK DAPAT DIPERBAIKI (BAP NO. 01/XI/2026)..."
+              className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 uppercase text-xs"
+            />
+          </div>
+
+          <div className="pt-2 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100 cursor-pointer text-xs"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-5 py-2 rounded-lg bg-[#123524] hover:bg-emerald-900 text-[#E6C786] font-bold shadow-xs disabled:opacity-50 cursor-pointer text-xs"
+            >
+              {saving ? 'Menyimpan...' : 'Simpan Status Aset'}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

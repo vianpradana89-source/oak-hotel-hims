@@ -172,9 +172,33 @@ $$\text{HPP Rata-Rata Baru} = \frac{(\text{Total Nilai Stok Lama} + \text{Total 
 
 ---
 
-### 3. ALUR PENGADAAN & PENERIMAAN FISIK BARANG (PO & GRN)
+### 3. ALUR PENGADAAN & PERMINTAAN BARANG TERPADU (REQUISITION &rarr; PO &rarr; RECEIVING &rarr; PAYMENT &rarr; CLOSED)
 
-Siklus pengadaan barang di OAK LAWANG HIMS menerapkan sistem pengawasan berlapis (*Internal Control*) agar tidak terjadi pesanan fiktif, selisih harga sepihak, atau kebocoran persediaan.
+Siklus pengadaan barang di OAK LAWANG HIMS menggunakan **1 Layar Tabel Terpadu** di menu **Pengadaan & Permintaan &rarr; Permintaan & PO Terpadu** yang ringkas dengan 5 tab alur terpadu (Procure-to-Pay / P2P):
+- **`1. Permintaan`**: Tempat semua departemen (terhubung dinamis dengan **Daftar Departemen resmi Modul HRD**, seperti Housekeeping, Front Office, Food & Beverage, Engineering, dll.) mengajukan kebutuhan barang.
+  - **Pencarian Cepat Barang (*Searchable Combobox*)**: Ketik nama atau SKU barang langsung di kolom pencarian untuk memilih item secara instan tanpa perlu menelusuri dropdown panjang. Sistem otomatis menampilkan info sisa stok gudang dan kategori tujuan barang.
+  - **Pilihan Jenis Kebutuhan & Gudang Asal/Tujuan**:
+    - **Ambil Stok Gudang (Stock Out)**: Untuk kebutuhan barang operasional yang langsung digunakan oleh departemen (misal: bahan pembersih lantai untuk Housekeeping atau gas elpiji untuk Dapur). Staf memilih **Gudang Asal Barang**. Saat disetujui dan diserahterimakan, saldo fisik gudang asal otomatis berkurang dan tercatat di riwayat mutasi stok.
+    - **Pindah Stok Antar-Gudang (Transfer)**: Untuk permintaan pemindahan fisik stok dari satu gudang ke gudang lain (misal: Resepsionis/Front Desk meminta 10 botol air mineral dari Gudang Housekeeping untuk stok persediaan di meja resepsionis). Staf memilih **Gudang Asal Barang** dan **Gudang Tujuan**. Sistem memastikan gudang asal dan tujuan tidak sama. Saat disetujui dan diserahterimakan (**Serahkan & Pindahkan Stok**), saldo di Gudang Asal otomatis berkurang dan saldo di Gudang Tujuan otomatis bertambah dengan mutasi transfer yang terverifikasi.
+    - **Beli Baru ke Supplier (Purchase)**: Untuk kebutuhan barang yang persediaannya kosong di seluruh gudang hotel. Permintaan ini otomatis diteruskan ke antrean persetujuan PO untuk diterbitkan pesanan pembelian ke supplier rekanan resmi.
+  - **Edit Data Permintaan Langsung**: Cukup klik baris nomor dokumen permintaan (contoh: `#REQ-20261203-0006`) di tabel untuk membuka formulir edit lengkap guna menambah item, mengubah kuantitas, memilih gudang asal & tujuan, atau memperbarui catatan selama dokumen berstatus *Menunggu Approval*.
+  - **Tombol Tambah Cepat (*Floating Action Button / FAB*)**: Gunakan tombol bulat hijau `+` di pojok kanan bawah layar untuk memilih cepat **+ Buat Permintaan Barang** (ikon daftar formulir) atau **+ Buat PO / Beli Langsung** (ikon keranjang belanja). Seluruh ikon pada antarmuka manajemen menggunakan paket ikon modern Lucide yang konsisten dan elegan.
+  - **Jalur A (Ambil Stok Gudang)**: Klik **Setujui Ambil Gudang** &rarr; Status berubah menjadi *Siap Diambil di Gudang (Ready to Pickup)*. Saat barang diambil departemen, klik **Serahkan & Potong Stok (Completed)** &rarr; Saldo Stok Gudang Asal otomatis berkurang.
+  - **Jalur B (Pindah Stok Antar-Gudang)**: Klik **Setujui Pindah Gudang** &rarr; Status berubah menjadi *Siap Diambil di Gudang*. Saat barang diserahterimakan, klik **Serahkan & Pindahkan Stok (Completed)** &rarr; Saldo Stok Gudang Asal berkurang dan Gudang Tujuan bertambah otomatis.
+  - **Jalur C (Barang Kosong / Beli Baru)**: Klik **Setujui Beli (PO)** &rarr; Masuk ke antrean **2. Pembelian / PO**.
+- **`2. Pembelian / PO`**: Bagian Purchasing/Admin menerbitkan pesanan resmi dengan klik **🛒 Proses Terbitkan PO** (atau **+ Buat PO / Beli Langsung** dengan opsi **⚡ Direct Purchase / Beli Langsung** untuk belanja mendadak/tunai agar langsung siap diterima di Receiving).
+- **`3. Penerimaan Fisik`**: Saat barang fisik tiba dari supplier, klik **📥 Terima Barang (Receive)**. Mendukung penerimaan sebagian (*Partial Receiving*) dan **otomatis memisahkan pencatatan akuntansi berdasarkan kategori tujuan di Master Barang**:
+  - **🟢 Stok Gudang (Inventory)**: Menambah saldo stok gudang & kartu mutasi.
+  - **🟡 Inventaris Aset (Asset)**: Otomatis masuk ke **🏷️ Daftar Inventaris Aset Hotel**.
+  - **🔵 Biaya / Expense**: Langsung tercatat ke pengeluaran operasional tanpa mengotori stok gudang.
+- **`4. Voucher & Pembayaran`**: Workspace terintegrasi untuk verifikasi tagihan invoice supplier, persetujuan voucher pengeluaran kas/bank, pelunasan bertahap, unggah bukti transfer, hingga cetak voucher dan export laporan hutang.
+- **`5. Selesai`**: Seluruh dokumen pengadaan dan permintaan barang yang telah tuntas diterima fisik dan diserahterimakan kepada departemen peminta tersimpan rapi sebagai arsip audit historis. Dokumen yang baru saja selesai diproses atau diperbarui otomatis diposisikan **paling atas** (diurutkan menurun dari transaksi terbaru) untuk memudahkan pengecekan staf.
+
+##### Fitur Filter Periode Bulan, Paginasi 15 Baris, & Kejelasan Tampilan Tabel:
+- **Filter Periode Bulan**: Terdapat bilah pemilih periode di bagian atas tabel dengan tombol instan **Bulan Ini**, **Bulan Lalu**, **Pilih Bulan** (`input type="month"` untuk memilih tahun dan bulan spesifik), serta tombol **Semua Periode**. Filter ini secara cerdas menyaring dokumen permintaan dan PO sesuai tanggal pembuatan dokumen.
+- **Paginasi 15 Baris / Halaman**: Daftar dokumen dibatasi maksimal **15 baris per halaman** lengkap dengan tombol navigasi *Sebelumnya*, *Selanjutnya*, dan indikator halaman aktif (*Halaman X dari Y*) untuk menjaga performa layar tetap ringan dan rapi.
+- **Tampilan Teks Kontras Tinggi (*High Contrast Typography & Chips*)**: Informasi tanggal pembuatan dan nama staf (`Tgl: ... • Oleh: ...`) serta asal permintaan barang (`Dari Permintaan REQ-...`) ditampilkan dengan kontras warna tegas dan format badge chip sehingga sangat jelas dibaca di layar monitor operasional kasir/front office.
+- **Pengaturan & Revisi Departemen Peminta pada PO**: Pada formulir pembuatan maupun saat mengeklik tombol **Edit** pada PO, staf dapat memilih atau mengubah **Departemen Peminta** (terhubung langsung dengan data departemen resmi HRD seperti *Front Office*, *Housekeeping*, *Kitchen & F&B*, dll.). Perubahan departemen tersimpan aman ke database dan langsung memperbarui badge penanda `Dept: [Nama Departemen]` pada tabel pengadaan.
 
 <div class="oak-flow-container">
   <div class="oak-flow-step">
@@ -232,10 +256,43 @@ Siklus pengadaan barang di OAK LAWANG HIMS menerapkan sistem pengawasan berlapis
 
 ---
 
-#### 3.1 Membuat Pengajuan Purchase Order (PO) Baru
+#### 3.1 Membuat Pengajuan Purchase Order (PO) Baru & Permintaan Barang Departemen
 Menu: **Sidebar &rarr; MANAJEMEN &rarr; Daftar Purchase Order &rarr; Purchase Order**
 
-##### Langkah Membuat PO:
+##### Akses Cepat Tombol Aksi Mengambang (Floating Action Button):
+Di pojok kanan bawah modul **Daftar Purchase Order**, terdapat tombol hijau bulat berikon tambah (**+**). Saat diklik, sistem menyediakan 2 pilihan operasional:
+1. **+ Buat PO / Beli Langsung**: Digunakan oleh staf Logistik / Purchasing untuk menerbitkan Purchase Order resmi ke supplier rekanan atau belanja tunai mendadak.
+2. **+ Buat Permintaan Barang**: Pintu masuk resmi bagi seluruh departemen hotel (Housekeeping, Front Office, F&B Kitchen, Engineering, dll.) untuk mengajukan kebutuhan barang ke gudang/logistik.
+3. Tombol merah **Ajukan Pengeluaran** tetap tersedia di bagian atas tabel untuk pengajuan biaya operasional/kas kecil non-stok.
+
+##### Alur Permintaan Barang Departemen (Requisition):
+Saat staf departemen membuat Permintaan Barang, tersedia 2 jenis kebutuhan:
+- **Ambil Stok Gudang (Stock Out)**:
+  - Digunakan jika barang fisik sudah tersedia di gudang hotel (misal: Housekeeping meminta 5 botol mineral water dari Gudang HKP).
+  - Sistem menampilkan saldo stok terkini secara *live*.
+  - Begitu disetujui & diserah-terimakan oleh petugas gudang, saldo fisik gudang asal otomatis terpotong dan tercatat di riwayat mutasi.
+- **Beli Baru ke Supplier (Purchase)**:
+  - Digunakan jika stok fisik belum ada atau habis di gudang hotel.
+  - Permintaan ini diteruskan ke antrean persetujuan belanja di Tab **Persetujuan PO & Belanja** untuk diproses penerbitan Purchase Order-nya ke supplier resmi.
+
+##### Penerbitan PO Multi-Supplier (Split PO per Supplier):
+Dalam operasional pengadaan, satu pengajuan Permintaan Barang sering kali berisi beberapa item yang harus dipesan dari supplier yang berbeda (contoh: *HEMAVITON C1000*, *LARUTAN ANAK*, dan *LARUTAN ANGGUR* di mana tiap produk dipasok oleh rekanan terpisah). OAK HIMS mendukung penuh alur **Split PO**:
+1. Di Tab **Persetujuan PO & Belanja**, temukan nomor Permintaan Barang yang disetujui, lalu klik **Proses Terbitkan PO**.
+2. Formulir PO akan terbuka dengan memuat seluruh rincian barang dari permintaan tersebut:
+   - Pilih **Supplier A** di kolom Rekanan.
+   - Kolom **Pilih** (kotak centang) di tabel barang memungkinkan staf mencentang hanya item yang dipesan ke Supplier A.
+   - Item yang tidak dicentang otomatis bertanda *Dilewati untuk PO Supplier Lain*.
+3. Klik **Simpan & Terbitkan PO**.
+   - PO #1 untuk Supplier A berhasil terbit.
+   - Status Permintaan Barang otomatis diperbarui menjadi **Sebagian PO (Sisa N Item)** dengan penanda badge kuning dan ringkasan nomor PO yang sudah terbit di kolom Logistik.
+4. Untuk memesan item yang tersisa:
+   - Di baris Permintaan Barang yang sama, klik tombol oranye **Terbitkan PO Sisa (N Item)**.
+   - Pilih **Supplier B** di kolom Rekanan.
+   - Sistem secara cerdas hanya memuat item-item yang belum pernah dipesan.
+   - Tentukan harga satuan lalu klik **Simpan & Terbitkan PO**.
+   - Begitu seluruh item dalam permintaan selesai diterbitkan PO, status dokumen tuntas menjadi **Semua PO Diterbitkan**.
+
+##### Langkah Membuat PO Langsung:
 1. Buka menu **Purchase Order**.
 2. Klik tombol hijau **+ Buat PO / Pembelian** (atau tombol merah **+ Ajukan Pengeluaran** untuk pengajuan biaya operasional non-stok) di bagian kanan atas.
 3. Lengkapi informasi Header Pemesanan:
@@ -335,24 +392,27 @@ Tampilan kerja ini merupakan pusat kendali inventori harian (*Inventory Workspac
 
 #### 4.1 Memantau Saldo Stok Terkini & Kartu Stok (Stock Ledger)
 
-Di bagian atas layar terdapat 4 Kartu Metrik Utama (*KPI Cards*):
-- **Total Nilai Persediaan**: Akumulasi total aset barang yang ada di seluruh gudang hotel dalam rupiah.
-- **Total Item Produk**: Jumlah macam barang aktif yang terdaftar di sistem.
-- **Item Menipis**: Jumlah barang yang jumlah fisiknya sudah menyentuh atau berada di bawah batas minimum (*Reorder Point*).
-- **Item Habis**: Jumlah barang yang stoknya bernilai `0`.
+Di bagian atas layar terdapat 4 Kartu Metrik Utama (*KPI Cards*) yang **dinamis 100% menyesuaikan Gudang, Tab Tempat Penyimpanan (Lemari/Rak), Kategori, dan Pencarian yang sedang aktif**:
+- **Total Item Persediaan**: Jumlah macam barang aktif pada gudang/lemari yang dipilih.
+- **Total Stok Tercatat**: Akumulasi kuantitas stok tercatat pada filter aktif.
+- **Total Valuasi Persediaan**: Nilai rupiah persediaan berdasarkan biaya rata-rata terverifikasi pada gudang/lemari tersebut.
+- **Kondisi Stok (`Aman`, `Menipis`, `Habis`)**: Menampilkan jumlah item per kondisi stok (lencana di dalam kartu dapat diklik langsung untuk memfilter tabel).
 
-##### Filter Cepat Lokasi & Tampilan Tempat Penyimpanan:
-1. **Tombol Cepat Lokasi Gudang (*Pills*)**:
-   - Di bagian atas ringkasan terdapat tombol pill per lokasi (`Semua Gudang`, `Gudang Utama`, `Kitchen`, `Pantry HK`, dll.) lengkap dengan badge jumlah item tersimpan. Klik salah satu pill untuk langsung memfilter posisi stok per gudang dengan satu sentuhan.
-2. **Kelompokkan Tempat / Rak Penyimpanan (`📁 Kelompokkan Tempat Simpan`)**:
-   - Aktifkan tombol toggle ini untuk mengelompokkan tampilan inventori menjadi kartu per lokasi dan sub-lokasi penyimpanan (misal: *Rak A-1 Bahan Kering*, *Chiller 1 Sayuran*, *Freezer Daging*, dll.).
-   - Setiap kartu menampilkan ringkasan jumlah item dan total estimasi nilai barang di rak tersebut serta tombol buka-tutup (*collapse/expand*).
-   - Barang yang belum memiliki catatan rak akan dikelompokkan pada kategori khusus `Belum Ditentukan (Perlu Diatur)` dan dapat langsung diatur tempat penyimpanannya.
-3. **Cetak Posisi Stok Hari Ini (`🖨️ Cetak Posisi Stok`)**:
-   - Tombol di sebelah kanan atas workspace untuk membuka lembar pratinjau dan cetak laporan stok resmi format A4 Landscape.
-   - Dokumen mencantumkan tanggal & jam cetak *real-time* (WIB), filter lokasi/rak yang aktif, tabel rincian stok lengkap dengan kode/SKU, nama produk, kategori, tempat penyimpanan, saldo stok saat ini, HPP rata-rata, dan total valuasi.
-   - Di bagian bawah dokumen tersedia **Rekap Kuantitas per Satuan** (misal total PCS, KG, LTR, PACK) serta kolom tanda tangan penanggung jawab gudang (*Dibuat Oleh* dan *Diketahui / Disetujui Oleh*).
-4. **Status Stok & Pencarian**: Memfilter cepat tampilan menjadi `Aman`, `Menipis`, atau `Habis`, serta kolom pencarian instan nama produk/SKU.
+##### Filter Cepat Lokasi Gudang, Tab Lemari/Tempat Penyimpanan, & Paginasi:
+1. **Tombol Cepat Pilih Gudang (*Pills*)**:
+   - Di bagian atas ringkasan terdapat tombol pil per lokasi (`Semua Lokasi Gudang`, `HOUSEKEEPING`, `KITCHEN`, `Coffe Corner`, `Receptionis`, `General Affair`, `MINI ZOO`) lengkap dengan badge jumlah item tersimpan. Klik salah satu gudang untuk memfokuskan tampilan.
+2. **Tab Horizontal Tempat Penyimpanan (`Semua Tempat | 📍 Lemari 1 | 📍 Lemari 2 | 📍 Chiller | Belum Diatur`)**:
+   - Tepat di atas header tabel **Saldo & Valuasi**, sistem menampilkan deretan tab tempat penyimpanan khusus milik gudang yang sedang dipilih.
+   - Cukup 1x klik pada tab (misalnya `📍 Lemari 1` atau `📍 Chiller`) untuk langsung menampilkan daftar stok dan valuasi di tempat penyimpanan tersebut dalam 1 tabel ringkas tanpa perlu *scroll* panjang ke bawah.
+   - Barang yang belum ditentukan rak/lemarinya berkumpul di tab **`Belum Diatur`** sehingga mudah dilengkapi melalui tombol `+ Atur Tempat`.
+3. **Paginasi Otomatis (`20 / halaman`, `50 / halaman`, `100 / halaman`, `Semua`)**:
+   - Di bagian bawah tabel terdapat navigasi halaman dan pemilih jumlah baris per halaman (`20 / halaman` sebagai bawaan) agar layar selalu ringan dan cepat.
+4. **Cetak Posisi Stok Hari Ini (`🖨️ Cetak Posisi Stok`)**:
+   - Tombol di sebelah kanan atas workspace untuk membuka lembar pratinjau dan cetak laporan stok resmi format A4 Landscape sesuai filter gudang/tempat penyimpanan aktif.
+5. **Tab `Riwayat Mutasi` & Cetak `Ringkasan Saldo Partisi (Produk + Lokasi)`**:
+   - Dilengkapi **Pita Ringkas Mutasi per Satuan Dasar** (`BOTOL`, `GRAM`, `KG`, `PCS`, dll.) serta **2 Tab Tabel Utama**:
+     - **`Rincian Kronologis Mutasi`**: Menampilkan histori keluar/masuk barang per kejadian transaksi.
+     - **`Ringkasan Saldo Partisi (Produk + Lokasi)`**: Merangkum 1 baris per barang (*Saldo Awal, Total Masuk, Total Keluar, Saldo Akhir*) lengkap dengan sub-tab tempat penyimpanan dan tombol **`🖨️ Cetak Ringkasan Saldo Partisi`** berformat A4 Landscape resmi.
 
 ##### Memeriksa Kartu Stok (Stock Ledger):
 1. Cari barang yang ingin ditelusuri riwayatnya pada tabel.
@@ -484,7 +544,16 @@ Agar persentase Food Cost dapat dihitung dengan presisi, setiap menu jadi F&B ha
      - *Bumbu Nasi Goreng Racik*: `25 Gram`
      - *Kerupuk Udang*: `2 Pcs`
 5. Sistem otomatis mengalikan jumlah takaran bahan dengan nilai HPP bahan baku terkini, kemudian menjumlahkannya menjadi **Total HPP Teoretis Per Porsi**.
-6. Klik **Simpan Resep**.
+6. Klik **Simpan Bahan**.
+
+##### Fitur Sakelar On / Off Formula Resep (Bypass Pemotongan Bahan Baku):
+Dalam operasional restoran hotel, terdapat kondisi tertentu di mana manajemen atau staf dapur ingin menonaktifkan sementara pemotongan stok bahan baku untuk suatu menu (misalnya saat menggunakan stok paket bahan komersial instan atau saat uji coba tanpa ingin menghapus racikan resep yang sudah tersusun):
+1. Pada jendela modal **Formula Resep & Bill of Materials (BOM)**, perhatikan bilah atas tabel bertuliskan **DAFTAR BAHAN BAKU FORMULA**.
+2. Terdapat sakelar geser (**Toggle Switch**) berlabel **Gunakan Resep: [ ON / OFF ]** beserta lencana status:
+   * **Mode ON (Resep Aktif - Lencana Hijau)**: Penjualan menu di kasir POS akan memotong stok bahan baku formula secara otomatis sesuai takaran porsi.
+   * **Mode OFF (Resep Nonaktif - Lencana Kuning)**: Penjualan menu di kasir POS **tidak akan memotong** daftar bahan baku formula (bypass pemotongan bahan), dan sistem menampilkan kotak peringatan berwarna kuning.
+3. Seluruh daftar racikan bahan baku tetap tersimpan utuh dan aman di dalam database (tanpa perlu dihapus), serta dapat diaktifkan kembali sewaktu-waktu hanya dengan menekan kembali tombol sakelar tersebut ke posisi **ON**.
+4. Pada tabel utama **Master Barang & Produk**, tombol atau menu aksi resep akan menampilkan penanda status `Resep (BOM) (Nonaktif)` saat formula resep sedang dalam posisi dinonaktifkan.
 
 ---
 

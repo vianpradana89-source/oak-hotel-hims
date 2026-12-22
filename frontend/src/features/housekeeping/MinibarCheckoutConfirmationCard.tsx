@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { CupSoda, CheckCircle2 } from 'lucide-react';
+import { CupSoda, CheckCircle2, Printer } from 'lucide-react';
 import { authenticatedFetch as authFetch } from '../../lib/authenticatedFetch';
+import { useAuth } from '../auth/AuthContext';
+import ThermalMinibarReceiptModal from '../thermalReceipt/ThermalMinibarReceiptModal';
+import type { MinibarReceiptData } from '../thermalReceipt/ThermalMinibarReceiptContent';
+import type { PropertyBrandingInfo } from '../thermalReceipt/thermalReceiptTypes';
+import { getLogoServeUrl, fetchPropertyBranding } from '../propertySettings/propertyBrandingApi';
 
 export interface MinibarItemEntry {
   menu_item_id: number;
@@ -46,6 +51,9 @@ interface MinibarCheckoutConfirmationCardProps {
   taskId: number;
   roomId?: number | null;
   roomNumber?: string | null;
+  guestName?: string | null;
+  propertyBranding?: any | null;
+  propertyInfo?: any | null;
   reservationId?: number | null;
   initialItems?: MinibarItemEntry[] | null;
   initialBillingStatus?: string | null;
@@ -63,6 +71,9 @@ export const MinibarCheckoutConfirmationCard: React.FC<MinibarCheckoutConfirmati
   taskId,
   roomId,
   roomNumber,
+  guestName,
+  propertyBranding,
+  propertyInfo,
   reservationId,
   initialItems,
   initialBillingStatus,
@@ -73,6 +84,11 @@ export const MinibarCheckoutConfirmationCard: React.FC<MinibarCheckoutConfirmati
   actorName = 'Front Office',
   onConfirmed,
 }) => {
+  const { user } = useAuth();
+  const effectiveActorName =
+    user?.full_name ||
+    user?.username ||
+    (actorName && actorName.trim().toLowerCase() !== 'front office' ? actorName.trim() : 'Front Office');
   const effectiveInitialBillingStatus = initialBillingStatus ?? propBillingStatus ?? null;
   const effectiveInitialBillingMeta = initialBillingMeta ?? propBillingMeta ?? null;
   const [items, setItems] = useState<MinibarItemEntry[]>(
@@ -88,6 +104,44 @@ export const MinibarCheckoutConfirmationCard: React.FC<MinibarCheckoutConfirmati
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [isThermalReceiptModalOpen, setIsThermalReceiptModalOpen] = useState(false);
+  const [resolvedBranding, setResolvedBranding] = useState<PropertyBrandingInfo>({
+    displayName: 'OAK LAWANG',
+    logoUrl: null,
+    tagline: null,
+    address: null,
+    phone: null,
+  });
+
+  useEffect(() => {
+    if (propertyBranding || propertyInfo) {
+      const serveUrl = propertyBranding?.logoUrl
+        ? getLogoServeUrl(propertyBranding.logoUrl, propertyId) || propertyBranding.logoUrl
+        : null;
+      setResolvedBranding({
+        displayName: propertyBranding?.displayName || propertyInfo?.name || 'OAK LAWANG',
+        logoUrl: serveUrl,
+        tagline: propertyBranding?.tagline || null,
+        address: propertyInfo?.address || null,
+        phone: propertyInfo?.phone || null,
+      });
+    } else if (propertyId) {
+      fetchPropertyBranding(propertyId)
+        .then((b) => {
+          if (b) {
+            const serveUrl = b.logoUrl ? getLogoServeUrl(b.logoUrl, propertyId) || b.logoUrl : null;
+            setResolvedBranding({
+              displayName: b.displayName || 'OAK LAWANG',
+              logoUrl: serveUrl,
+              tagline: b.tagline || null,
+              address: null,
+              phone: null,
+            });
+          }
+        })
+        .catch(() => {});
+    }
+  }, [propertyId, propertyBranding, propertyInfo]);
 
   useEffect(() => {
     if (Array.isArray(initialItems) && initialItems.length > 0) {
@@ -221,7 +275,7 @@ export const MinibarCheckoutConfirmationCard: React.FC<MinibarCheckoutConfirmati
             quantity: it.quantity,
             unit_price: it.unit_price,
           })),
-          actor_name: actorName,
+          actor_name: effectiveActorName,
           actor_role: 'Front Office',
         }),
       });
@@ -233,6 +287,9 @@ export const MinibarCheckoutConfirmationCard: React.FC<MinibarCheckoutConfirmati
       const data = json.data;
       setBillingStatus(data.minibar_billing_status || 'CONFIRMED_BILLED');
       setBillingMeta(data.minibar_billing_meta || null);
+      if (targetMode !== 'WAIVE') {
+        setIsThermalReceiptModalOpen(true);
+      }
       setSuccessMsg(
         targetMode === 'WAIVE'
           ? 'Tagihan minibar dibebaskan (Waived).'
@@ -263,16 +320,67 @@ export const MinibarCheckoutConfirmationCard: React.FC<MinibarCheckoutConfirmati
         ? `Dibayar Lunas (${billingMeta.payment_method || 'CASH'})`
         : 'Masuk Tagihan Reservasi (Folio Kamar)';
 
+    const remainingDepositBalance =
+      billingMeta.settlement_mode === 'DEPOSIT' && resContext
+        ? Math.max(
+            0,
+            Number(resContext.available_deposit_balance || 0) -
+              Number(billingMeta.deposit_applied_amount || billingMeta.total_amount || 0)
+          )
+        : null;
+
+    const receiptData: MinibarReceiptData = {
+      taskId,
+      roomNumber: roomNumber || null,
+      guestName: guestName || resContext?.guest_name || null,
+      reservationId: reservationId || resContext?.reservation_id || null,
+      confirmedAt: billingMeta?.confirmed_at || new Date().toISOString(),
+      confirmedBy:
+        billingMeta?.confirmed_by &&
+        String(billingMeta.confirmed_by).trim().toLowerCase() !== 'front office'
+          ? String(billingMeta.confirmed_by).trim()
+          : effectiveActorName,
+      confirmedRole: billingMeta?.confirmed_role || 'Front Office',
+      settlementMode: billingMeta?.settlement_mode || settlementMode,
+      paymentMethod:
+        billingMeta?.payment_method || (settlementMode === 'DIRECT_PAY' ? paymentMethod : settlementMode),
+      totalAmount: Number(billingMeta?.total_amount || totalAmount || 0),
+      depositAppliedAmount: Number(billingMeta?.deposit_applied_amount || 0),
+      directPaidAmount: Number(billingMeta?.direct_paid_amount || 0),
+      remainingDepositBalance,
+      items: confirmedList.map((it: any) => ({
+        menu_item_id: it.menu_item_id,
+        name: it.name,
+        sku: it.sku,
+        quantity: Number(it.quantity || 1),
+        unit_price: Number(it.unit_price || 0),
+        subtotal: Number(it.subtotal || it.quantity * it.unit_price || 0),
+      })),
+      stockLocationCode: billingMeta?.stock_location_code || 'HKP',
+      notes: billingMeta?.notes || null,
+    };
+
     return (
       <div className="p-3.5 rounded-xl bg-emerald-50/90 border border-emerald-300 text-xs space-y-2">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <span className="font-bold text-emerald-900 flex items-center gap-1.5">
             <CheckCircle2 className="w-4 h-4 text-emerald-700" />
             <span>Tagihan Minibar Terkonfirmasi &amp; Stok HKP Terpotong</span>
           </span>
-          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-200/80 text-emerald-950">
-            Rp {Number(billingMeta.total_amount || totalAmount || 0).toLocaleString('id-ID')}
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-200/80 text-emerald-950">
+              Rp {Number(billingMeta.total_amount || totalAmount || 0).toLocaleString('id-ID')}
+            </span>
+            <button
+              type="button"
+              onClick={() => setIsThermalReceiptModalOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold bg-emerald-700 hover:bg-emerald-800 text-white shadow-sm transition-colors active:scale-95"
+              title="Cetak Struk Thermal Konsumsi Minibar (58mm / 80mm)"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Cetak Struk</span>
+            </button>
+          </div>
         </div>
 
         {confirmedList.length > 0 && (
@@ -298,6 +406,15 @@ export const MinibarCheckoutConfirmationCard: React.FC<MinibarCheckoutConfirmati
             Gudang Stok: <strong>{billingMeta.stock_location_code || 'HKP'}</strong>
           </span>
         </div>
+
+        {isThermalReceiptModalOpen && (
+          <ThermalMinibarReceiptModal
+            isOpen={isThermalReceiptModalOpen}
+            onClose={() => setIsThermalReceiptModalOpen(false)}
+            receipt={receiptData}
+            property={resolvedBranding}
+          />
+        )}
       </div>
     );
   }

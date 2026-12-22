@@ -7,7 +7,7 @@ steps:
       - '--build-arg'
       - 'VITE_REALTIME_BASE_URL=${_VITE_REALTIME_BASE_URL}'
       - '-t'
-      - 'asia-southeast2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/oak-hims-staging:$COMMIT_SHA'
+      - 'asia-southeast2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/oak-hims-staging:${_COMMIT_SHA}'
       - '-t'
       - 'asia-southeast2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/oak-hims-staging:latest'
       - '-f'
@@ -19,7 +19,7 @@ steps:
     id: 'push-commit-image'
     args:
       - 'push'
-      - 'asia-southeast2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/oak-hims-staging:$COMMIT_SHA'
+      - 'asia-southeast2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/oak-hims-staging:${_COMMIT_SHA}'
 
   # 3. Push image latest
   - name: 'gcr.io/cloud-builders/docker'
@@ -36,10 +36,11 @@ steps:
       - 'run'
       - 'deploy'
       - 'oak-hims-staging'
-      - '--image=asia-southeast2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/oak-hims-staging:$COMMIT_SHA'
+      - '--image=asia-southeast2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/oak-hims-staging:${_COMMIT_SHA}'
       - '--region=asia-southeast2'
       - '--platform=managed'
       - '--allow-unauthenticated'
+      - '--min-instances=1'
       - '--port=8080'
       - '--update-env-vars=^|^NODE_ENV=production|CORS_ALLOWED_ORIGINS=https://hims.oaklawang.com,https://oak-hims-staging-bh5vdfv2ia-et.a.run.app'
 
@@ -48,3 +49,4 @@ options:
 
 substitutions:
   _VITE_REALTIME_BASE_URL: 'https://oak-hims-staging-bh5vdfv2ia-et.a.run.app'
+  _COMMIT_SHA: 'latest'

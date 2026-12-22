@@ -734,6 +734,37 @@ export function createPosOrderCreateHandler(deps: PosOrderCreateDeps) {
       const posDateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
       const orderNumber = `POS-${posDateStr}-${crypto.randomUUID()}`;
 
+      let effectiveCreateTableNumber = table_number || 'Walk In';
+      let effectiveCreateGuestPhone = normalizedGuestPhone;
+      if (lockedReservation) {
+        if (!effectiveCreateGuestPhone) {
+          const resPhone = String(
+            lockedReservation.guest_phone ||
+            lockedReservation.booker_phone ||
+            lockedBooking?.booker_phone ||
+            ''
+          ).trim();
+          if (resPhone !== '') {
+            effectiveCreateGuestPhone = resPhone.slice(0, 50);
+          }
+        }
+        const rawTbl = String(table_number ?? '').trim();
+        if ((rawTbl === '' || /^walk[\s_-]*in$/i.test(rawTbl)) && lockedReservation.room_id != null) {
+          try {
+            const rmRes = await client.query(
+              `SELECT room_number FROM rooms WHERE id = $1 LIMIT 1`,
+              [lockedReservation.room_id]
+            );
+            const rmNo = String(rmRes.rows[0]?.room_number ?? '').trim();
+            if (rmNo !== '') {
+              effectiveCreateTableNumber = rmNo.slice(0, 20);
+            }
+          } catch {
+            // fallback ke default
+          }
+        }
+      }
+
       let orderInsert: any;
       if (idempotencyKey) {
         // INSERT dengan ON CONFLICT untuk concurrent dedup:
@@ -749,9 +780,9 @@ export function createPosOrderCreateHandler(deps: PosOrderCreateDeps) {
             ON CONFLICT (property_id, idempotency_key) WHERE idempotency_key IS NOT NULL
             DO NOTHING
             RETURNING *`,
-          [propertyId, reservation_id || null, orderNumber, table_number || 'Walk In',
+          [propertyId, reservation_id || null, orderNumber, effectiveCreateTableNumber,
             guest_name || 'Guest', orderStatus, idempotencyKey, fingerprint,
-            normalizedGuestPhone, normalizedNotes,
+            effectiveCreateGuestPhone, normalizedNotes,
             orderDiscountType, orderDiscountValue, orderDiscountReasonNorm,
             orderLocationId]
         );
@@ -812,9 +843,9 @@ export function createPosOrderCreateHandler(deps: PosOrderCreateDeps) {
            VALUES ($1, $2, $3, $4, $5, 0, $6, NULL, $7,
                   $8, $9, $10, $11, $12, 0, $13)
            RETURNING *`,
-          [propertyId, reservation_id || null, orderNumber, table_number || 'Walk In',
+          [propertyId, reservation_id || null, orderNumber, effectiveCreateTableNumber,
             guest_name || 'Guest', orderStatus, fingerprint,
-            normalizedGuestPhone, normalizedNotes,
+            effectiveCreateGuestPhone, normalizedNotes,
             orderDiscountType, orderDiscountValue, orderDiscountReasonNorm,
             orderLocationId]
         );

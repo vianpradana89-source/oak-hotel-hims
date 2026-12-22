@@ -1,4 +1,10 @@
-export type ProductTypeCode = 'RAW_MATERIAL' | 'SEMI_FINISHED' | 'FINISHED_GOOD' | 'OPERATIONAL_ITEM';
+export type ProductTypeCode =
+  | 'RAW_MATERIAL'
+  | 'SEMI_FINISHED'
+  | 'FINISHED_GOOD'
+  | 'OPERATIONAL_ITEM'
+  | 'MINI_ZOO'
+  | 'GARDEN';
 
 export interface ProductVariantDto {
   name: string;
@@ -433,6 +439,58 @@ export function downloadProductTemplateXlsx(templateType: ProductTypeCode): void
     return;
   }
 
+  if (templateType === 'MINI_ZOO') {
+    const headers = [
+      'Kode Item / SKU',
+      'Barcode',
+      'Nama Item',
+      'Jenis',
+      'Kategori',
+      'Satuan',
+      'Kode Lokasi Stok',
+      'Tempat Penyimpanan',
+      'Stok',
+      'Harga Pokok',
+      'Harga Jual',
+      'Tampil di POS',
+      'Lacak Inventory',
+      'Catatan',
+    ];
+    const sampleRows = [
+      ['MZ-001', '', 'Pakan Kelinci & Rusa', 'Mini Zoo', 'Pakan Satwa', 'KG', 'GDG', 'Gudang Mini Zoo', 25, 18000, 0, 'TIDAK', 'YA', 'Saldo awal pakan Mini Zoo'],
+      ['MZ-002', '', 'Vitamin Burung & Unggas', 'Mini Zoo', 'Vitamin & Obat', 'BOTOL', 'GDG', 'Lemari Mini Zoo', 10, 35000, 0, 'TIDAK', 'YA', 'Saldo awal vitamin satwa'],
+    ];
+    const bytes = buildXlsxBytes('Template Mini Zoo', [headers, ...sampleRows]);
+    triggerXlsxDownload(bytes, 'Template_Mini_Zoo_OAK_HIMS.xlsx');
+    return;
+  }
+
+  if (templateType === 'GARDEN') {
+    const headers = [
+      'Kode Item / SKU',
+      'Barcode',
+      'Nama Item',
+      'Jenis',
+      'Kategori',
+      'Satuan',
+      'Kode Lokasi Stok',
+      'Tempat Penyimpanan',
+      'Stok',
+      'Harga Pokok',
+      'Harga Jual',
+      'Tampil di POS',
+      'Lacak Inventory',
+      'Catatan',
+    ];
+    const sampleRows = [
+      ['GD-001', '', 'Pupuk NPK Mutiara', 'Garden', 'Pupuk & Nutrisi', 'KG', 'GDG', 'Gudang Taman', 20, 22000, 0, 'TIDAK', 'YA', 'Saldo awal pupuk taman'],
+      ['GD-002', '', 'Media Tanam Organik', 'Garden', 'Media Tanam', 'PACK', 'GDG', 'Area Kebun', 30, 15000, 0, 'TIDAK', 'YA', 'Saldo awal media tanam'],
+    ];
+    const bytes = buildXlsxBytes('Template Garden', [headers, ...sampleRows]);
+    triggerXlsxDownload(bytes, 'Template_Garden_OAK_HIMS.xlsx');
+    return;
+  }
+
   // OPERATIONAL_ITEM
   const headers = [
     'Kode Item / SKU',
@@ -463,6 +521,8 @@ const PRODUCT_TYPE_EXPORT_LABEL: Record<string, string> = {
   SEMI_FINISHED: 'Produk Setengah Jadi',
   RAW_MATERIAL: 'Bahan Baku',
   OPERATIONAL_ITEM: 'Item Operasional',
+  MINI_ZOO: 'Mini Zoo',
+  GARDEN: 'Garden',
 };
 
 export function exportProductsToXlsx(
@@ -539,7 +599,11 @@ export function exportProductsToXlsx(
           : item.track_stock
         : typeof item.track_inventory === 'boolean'
           ? item.track_inventory
-          : ptCode === 'RAW_MATERIAL' || ptCode === 'SEMI_FINISHED' || ptCode === 'OPERATIONAL_ITEM';
+          : ptCode === 'RAW_MATERIAL' ||
+              ptCode === 'SEMI_FINISHED' ||
+              ptCode === 'OPERATIONAL_ITEM' ||
+              ptCode === 'MINI_ZOO' ||
+              ptCode === 'GARDEN';
 
     const row: Array<string | number | null> = [
       item.item_code || item.sku || '',
@@ -763,6 +827,25 @@ function normalizeProductTypeFromCell(raw: string, fallbackType: ProductTypeCode
     v.includes('OPERASIONAL')
   ) {
     return 'OPERATIONAL_ITEM';
+  }
+  if (
+    v === 'MINI_ZOO' ||
+    v === 'MINI ZOO' ||
+    v === 'MINIZOO' ||
+    v === 'MZ' ||
+    v.includes('MINI ZOO') ||
+    v.includes('ZOO')
+  ) {
+    return 'MINI_ZOO';
+  }
+  if (
+    v === 'GARDEN' ||
+    v === 'GD' ||
+    v === 'KEBUN' ||
+    v === 'TAMAN' ||
+    v.includes('GARDEN')
+  ) {
+    return 'GARDEN';
   }
   return fallbackType;
 }

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { X, AlertCircle } from 'lucide-react';
 import type {
   TransactionPeriodPreset,
   TransactionStatusFilter,
@@ -257,9 +258,9 @@ export const TransactionReservationList: React.FC<TransactionReservationListProp
             <button
               type="button"
               onClick={() => setSearchQuery('')}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 rounded cursor-pointer"
             >
-              ✕
+              <X className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
@@ -313,8 +314,11 @@ export const TransactionReservationList: React.FC<TransactionReservationListProp
           <div className="text-xs text-slate-400 mt-1">Mengambil data periode {currentPeriodRange?.displayLabel}</div>
         </div>
       ) : error ? (
-        <div className="p-6 text-center text-rose-700 bg-rose-50 border border-rose-200 rounded-xl">
-          <div className="text-sm font-bold mb-1">⚠️ Gagal Memuat Data Reservasi</div>
+        <div className="p-6 text-center text-rose-700 bg-rose-50 border border-rose-200 rounded-xl flex flex-col items-center">
+          <div className="text-sm font-bold mb-1 flex items-center gap-1.5">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>Gagal Memuat Data Reservasi</span>
+          </div>
           <div className="text-xs text-rose-600 mb-3">{error}</div>
           <button
             type="button"

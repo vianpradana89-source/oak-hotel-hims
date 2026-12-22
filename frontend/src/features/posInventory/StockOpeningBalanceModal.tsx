@@ -67,6 +67,10 @@ export default function StockOpeningBalanceModal({
   const [targetBalanceStatus, setTargetBalanceStatus] = useState<'IDLE' | 'LOADING' | 'READY' | 'ERROR'>('IDLE');
   const [targetBalanceError, setTargetBalanceError] = useState<string | null>(null);
   const [balanceReloadTick, setBalanceReloadTick] = useState<number>(0);
+  const [productSearch, setProductSearch] = useState<string>('');
+  const [isProductDropdownOpen, setIsProductDropdownOpen] = useState<boolean>(false);
+  const productDropdownRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Idempotency key: dipertahankan selama input form tidak berubah pada sesi modal yang sama
   const [operationKey, setOperationKey] = useState<string>(() => generateOperationKey());
@@ -82,6 +86,8 @@ export default function StockOpeningBalanceModal({
     if (!isOpen) return;
 
     setSelectedProductId('');
+    setProductSearch('');
+    setIsProductDropdownOpen(false);
     setSelectedLocationId(activeLocations.length > 0 ? activeLocations[0].id : '');
     setStorageSublocation('');
     setQuantityStr('');
@@ -133,6 +139,33 @@ export default function StockOpeningBalanceModal({
     () => products.find((p) => p.id === Number(selectedProductId)) || null,
     [products, selectedProductId]
   );
+
+  // Filter produk dengan pengetikan minimal 2 huruf
+  const filteredProducts = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (q.length < 2) return [];
+    return products.filter((p) => {
+      const matchName = p.name ? p.name.toLowerCase().includes(q) : false;
+      const matchCode = p.item_code ? p.item_code.toLowerCase().includes(q) : false;
+      return matchName || matchCode;
+    });
+  }, [products, productSearch]);
+
+  // Tutup dropdown pencarian saat klik di luar area
+  useEffect(() => {
+    function handleClickOutside(event: MouseEvent) {
+      if (
+        productDropdownRef.current &&
+        !productDropdownRef.current.contains(event.target as Node)
+      ) {
+        setIsProductDropdownOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, []);
 
   useEffect(() => {
     if (selectedProduct) {
@@ -428,10 +461,10 @@ export default function StockOpeningBalanceModal({
             </div>
           )}
 
-          {/* Produk */}
+          {/* Produk (Search Autocomplete) */}
           <div>
             <label
-              htmlFor="opening-balance-product"
+              htmlFor="opening-balance-product-search"
               className="block text-xs font-bold text-gray-700 mb-1"
             >
               Produk <span className="text-rose-600">*</span>
@@ -444,26 +477,144 @@ export default function StockOpeningBalanceModal({
               <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-xs">
                 Belum ada produk aktif dengan pelacakan stok (<code>track_stock = true</code>). Aktifkan pelacakan stok pada Master Barang &amp; Produk terlebih dahulu.
               </div>
+            ) : selectedProduct ? (
+              /* Kartu Produk Terpilih */
+              <div className="flex items-center justify-between p-2.5 bg-emerald-50/80 border border-emerald-300 rounded-xl shadow-xs">
+                <div className="flex flex-col min-w-0 pr-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-xs font-bold text-emerald-950">
+                      {selectedProduct.name}
+                    </span>
+                    {selectedProduct.item_code && (
+                      <span className="font-mono text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded border border-emerald-200">
+                        {selectedProduct.item_code}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-emerald-700 mt-0.5">
+                    Satuan Dasar: <span className="font-semibold">{selectedProduct.base_unit_code}</span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setSelectedProductId('');
+                    setProductSearch('');
+                    setIsProductDropdownOpen(false);
+                    setTimeout(() => searchInputRef.current?.focus(), 50);
+                  }}
+                  className="shrink-0 px-2.5 py-1 text-xs font-semibold text-emerald-800 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-100 hover:text-emerald-950 transition shadow-xs cursor-pointer"
+                  title="Ganti / pilih produk lain"
+                >
+                  ✕ Ganti Produk
+                </button>
+              </div>
             ) : (
-              <select
-                id="opening-balance-product"
-                data-testid="opening-balance-product-select"
-                value={selectedProductId}
-                onChange={(e) =>
-                  setSelectedProductId(e.target.value ? Number(e.target.value) : '')
-                }
-                disabled={submitting}
-                className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700"
-              >
-                <option value="">— Pilih produk —</option>
-                {products.map((prod) => (
-                  <option key={prod.id} value={prod.id}>
-                    {prod.name}
-                    {prod.item_code ? ` (${prod.item_code})` : ''} — Satuan: {prod.base_unit_code}
-                  </option>
-                ))}
-              </select>
+              /* Input Pencarian dengan Autocomplete Dropdown */
+              <div className="relative" ref={productDropdownRef}>
+                <div className="relative">
+                  <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-400 text-xs">
+                    🔍
+                  </span>
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    id="opening-balance-product-search"
+                    data-testid="opening-balance-product-search"
+                    value={productSearch}
+                    onChange={(e) => {
+                      setProductSearch(e.target.value);
+                      setIsProductDropdownOpen(true);
+                    }}
+                    onFocus={() => {
+                      if (productSearch.trim().length >= 2) {
+                        setIsProductDropdownOpen(true);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setIsProductDropdownOpen(false);
+                      }
+                    }}
+                    placeholder="Ketik minimal 2 huruf nama produk atau kode..."
+                    disabled={submitting}
+                    className="w-full pl-9 pr-8 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 transition"
+                    autoComplete="off"
+                  />
+                  {productSearch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProductSearch('');
+                        setIsProductDropdownOpen(false);
+                        searchInputRef.current?.focus();
+                      }}
+                      className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-gray-400 hover:text-gray-600 cursor-pointer text-xs"
+                      title="Hapus pencarian"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+
+                {/* Indikator ketik minimal 2 huruf */}
+                {productSearch.trim().length > 0 && productSearch.trim().length < 2 && (
+                  <p className="text-[11px] text-amber-700 mt-1 pl-1">
+                    Ketik minimal 2 huruf untuk menampilkan rekomendasi produk...
+                  </p>
+                )}
+
+                {/* Dropdown Hasil Pencarian */}
+                {isProductDropdownOpen && productSearch.trim().length >= 2 && (
+                  <div className="absolute z-50 left-0 right-0 mt-1 max-h-56 overflow-y-auto bg-white border border-gray-200 rounded-xl shadow-xl py-1 text-xs divide-y divide-gray-100">
+                    {filteredProducts.length === 0 ? (
+                      <div className="p-3 text-center text-gray-500 text-xs">
+                        Tidak ada produk yang cocok dengan &quot;<span className="font-semibold text-gray-700">{productSearch}</span>&quot;
+                      </div>
+                    ) : (
+                      <>
+                        <div className="px-3 py-1.5 bg-gray-50 text-[11px] font-semibold text-gray-500 flex justify-between items-center">
+                          <span>Ditemukan {filteredProducts.length} produk:</span>
+                          <span className="text-[10px] text-gray-400">Pilih salah satu</span>
+                        </div>
+                        {filteredProducts.map((prod) => (
+                          <button
+                            key={prod.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedProductId(prod.id);
+                              setProductSearch('');
+                              setIsProductDropdownOpen(false);
+                            }}
+                            className="w-full text-left px-3 py-2 hover:bg-emerald-50 hover:text-emerald-950 flex items-center justify-between gap-2 transition cursor-pointer"
+                          >
+                            <div className="flex flex-col min-w-0">
+                              <span className="font-semibold text-gray-900 truncate">
+                                {prod.name}
+                              </span>
+                              <span className="text-[10px] text-gray-500">
+                                {prod.item_code ? `Kode: ${prod.item_code} • ` : ''}Satuan: {prod.base_unit_code}
+                              </span>
+                            </div>
+                            <span className="shrink-0 text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                              Pilih
+                            </span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
+            {/* Hidden field for backwards-compatibility */}
+            <input
+              type="hidden"
+              data-testid="opening-balance-product-select"
+              value={selectedProductId}
+              readOnly
+            />
           </div>
 
           {/* Lokasi Stok & Satuan Dasar */}

@@ -6,6 +6,7 @@ import { normalizeHotelDate, addHotelDays, enumerateHotelDates, hotelDateKey } f
 import type { PriceQuoteResult } from '../../domains/pricing/pricingTypes';
 import { getEffectivePaymentStateForReservation } from '../payments/paymentAllocationService';
 import { recalculateReservationFinancials } from '../stayCharges/stayChargesService';
+import { projectFolioEntryToTransaction } from '../transactions/transactionService';
 import { normalizeDigitsOnly, syncPrimaryGuestFromReservation } from '../guests/guestService';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -606,6 +607,30 @@ export async function addRoomToBooking(
       isManualOverride: false,
       manualOverrideReason: null
     });
+
+    // ── 13b. Canonical ROOM_CHARGE folio entry & transaction projection ───
+    const roomGross = Math.max(0, Math.round(Number(subtotalAmount || totalPrice || 0)));
+    if (roomGross > 0) {
+      const rcRes = await client.query(
+        `INSERT INTO folio_entries (
+           reservation_id, property_id, entry_type, source_type, description,
+           amount, base_amount, unit_price, quantity, tax_amount, service_amount,
+           direction, status
+         ) VALUES ($1, $2, 'ROOM_CHARGE', 'ROOM_CHARGE', 'Reservasi kamar', $3, $3, $3, 1, $4, $5, 'DEBIT', 'POSTED')
+         RETURNING id`,
+        [insertedRow.id, propertyId, roomGross, Math.round(Number(taxAmount || 0)), Math.round(Number(serviceAmount || 0))]
+      );
+      if ((rcRes.rowCount ?? 0) > 0) {
+        try {
+          await projectFolioEntryToTransaction(client, Number(rcRes.rows[0].id), {
+            propertyId,
+            discountAmount: 0
+          });
+        } catch (projErr: any) {
+          console.warn('[addRoomToBooking] Room charge projection warning:', projErr?.message);
+        }
+      }
+    }
 
     // ── 14. Mutate inventory ──────────────────────────────────────────────
     for (const key of lockKeys) {

@@ -73,10 +73,10 @@ Bilah atas (*Global Operations Bar*) selalu tampil di bagian paling atas layar d
 Bilah navigasi samping kiri membagi seluruh fungsi hotel ke dalam 3 kelompok utama:
 
 #### A. Kelompok Front Office
-* **Kalender & Kamar**: Papan kalender kamar (*Tape Chart*), pembuatan reservasi baru (*Quick Booking*), paket transit (*Day Use*), penanganan Check-In, Check-Out, pindah kamar, dan perpanjangan masa menginap.
-* **Dokumen & Print**: Pusat pencetakan form registrasi (*Registration Card*), rincian tagihan kamar (*Guest Folio*), kwitansi pembayaran, dan faktur tagihan (*Invoice*).
+* **Kalender**: Papan kalender kamar (*Tape Chart*), pembuatan reservasi baru (*Quick Booking*), paket transit (*Day Use*), penanganan Check-In, Check-Out, pindah kamar, dan perpanjangan masa menginap.
+* **Dokumen**: Pusat pencetakan form registrasi (*Registration Card*), rincian tagihan kamar (*Guest Folio*), kwitansi pembayaran, dan faktur tagihan (*Invoice*).
 * **Transaksi & Folio**: Pusat riwayat dan pemrosesan seluruh arus transaksi keuangan hotel (Penjualan Kamar, Penjualan POS, Pembelian, Pengeluaran, dan Pemasukan).
-* **Tamu / CRM**: Buku induk data profil tamu, pencatatan identitas resmi (KTP/Paspor), nomor kontak, riwayat kunjungan, preferensi khusus, dan status VIP.
+* **CRM**: Buku induk data profil tamu, pencatatan identitas resmi (KTP/Paspor), nomor kontak, riwayat kunjungan, preferensi khusus, dan status VIP.
 
 #### B. Kelompok Departemen
 * **Housekeeping**: Dashboard kebersihan kamar, pembaruan status fisik (*Vacant Clean*, *Vacant Dirty*, *Occupied Clean*, *Out of Order*, *Out of Service*), penugasan staf kebersihan, serta pemeriksaan kamar sebelum tamu check-out beserta pencatatan konsumsi minibar.
@@ -107,7 +107,7 @@ Setiap staf yang memiliki akun di OAK LAWANG HIMS ditetapkan ke dalam salah satu
 | :--- | :--- | :--- |
 | **Super Admin** | Administrator Tertinggi Sistem | Memiliki hak akses penuh 100% ke seluruh menu, seluruh data transaksi, riwayat audit (*audit log*), pengaturan properti, serta manajemen hak akses pengguna. |
 | **General Manager** | Pimpinan Operasional & Manajemen Hotel | Akses pemantauan ke seluruh modul operasional hotel, seluruh modul laporan analitik dan keuangan, persetujuan pesanan barang (**Approve PO**), serta persetujuan fasilitas kamar gratis (**Approve Komplimentari**). |
-| **Front Office** | Staf Resepsionis & Kasir Kantor Depan | Mengelola menu **Kalender & Kamar**, **Dokumen & Print**, **Transaksi & Folio**, **Tamu / CRM**, membuka modul kasir **POS**, serta melihat ketersediaan **Master Kamar**. |
+| **Front Office** | Staf Resepsionis & Kasir Kantor Depan | Mengelola menu **Kalender**, **Dokumen**, **Transaksi & Folio**, **CRM**, membuka modul kasir **POS**, serta melihat ketersediaan **Master Kamar**. |
 | **Accounting** | Staf Keuangan, Pembukuan & Kasir Pusat | Mengelola menu **Akuntansi** (Daftar Akun, Jurnal, Hutang Usaha, Piutang Tamu, Kas & Bank), mencetak Laporan Keuangan resmi, memantau **Transaksi & Folio**, modul **Laporan**, serta memantau **Purchase Order** dan **Penerimaan Barang**. |
 | **Housekeeping** | Staf Tata Graha & Kebersihan Kamar | Mengelola modul **Housekeeping** (status fisik kamar, penugasan kebersihan), melakukan **Pemeriksaan Kamar Pre-Checkout** dan input konsumsi minibar ke tagihan kamar tamu, serta mengakses menu **Employee Mobile**. |
 | **POS / Resto** | Kasir Restoran, Kafe, dan F&B | Mengoperasikan modul kasir **Point of Sale (POS)** untuk mencatat pesanan makanan/minuman, mencetak struk, menerima pembayaran langsung (*Cash*, QRIS, Transfer, EDC), atau membebankan tagihan ke nomor kamar (*Room Charge*). |

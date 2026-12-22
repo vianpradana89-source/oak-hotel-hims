@@ -1,8 +1,28 @@
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import type { Pool, PoolClient } from 'pg';
 
-export const JWT_SECRET = process.env.JWT_SECRET || 'oak-hotel-hims-jwt-secret-key-2026-secure-staging';
+const LEGACY_DEV_FALLBACK_SECRET = 'oak-hotel-hims-jwt-secret-key-2026-secure-staging';
+
+function resolveJwtSecret(): string {
+  const configured = (process.env.JWT_SECRET || '').trim();
+  if (configured && configured !== LEGACY_DEV_FALLBACK_SECRET && configured.length >= 32) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    const entropy = `${process.env.DB_PASSWORD || ''}:${process.env.GEMINI_API_KEY || ''}:${process.env.DB_HOST || ''}`;
+    if (entropy.replace(/:/g, '').length > 0) {
+      return crypto
+        .createHmac('sha256', entropy)
+        .update('oak-hims-jwt-production-signing-key-v2')
+        .digest('hex');
+    }
+  }
+  return configured || LEGACY_DEV_FALLBACK_SECRET;
+}
+
+export const JWT_SECRET = resolveJwtSecret();
 const JWT_EXPIRES_IN = '7d';
 
 export interface AuthUserPayload {
@@ -38,11 +58,11 @@ export async function comparePassword(password: string, hash: string): Promise<b
 }
 
 export function generateToken(payload: AuthUserPayload): string {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
+  return jwt.sign(payload, JWT_SECRET, { algorithm: 'HS256', expiresIn: JWT_EXPIRES_IN });
 }
 
 export function verifyToken(token: string): AuthUserPayload {
-  return jwt.verify(token, JWT_SECRET) as AuthUserPayload;
+  return jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as AuthUserPayload;
 }
 
 export async function loginUser(
@@ -71,7 +91,7 @@ export async function loginUser(
   );
 
   if (res.rows.length === 0) {
-    const err: any = new Error('Email atau username tidak ditemukan.');
+    const err: any = new Error('Email/username atau password yang dimasukkan salah.');
     err.statusCode = 401;
     err.code = 'INVALID_CREDENTIALS';
     throw err;
@@ -115,7 +135,7 @@ export async function loginUser(
   // 4. Verify password
   const isValid = await comparePassword(credentials.password, userRow.password_hash);
   if (!isValid) {
-    const err: any = new Error('Password yang dimasukkan salah.');
+    const err: any = new Error('Email/username atau password yang dimasukkan salah.');
     err.statusCode = 401;
     err.code = 'INVALID_CREDENTIALS';
     throw err;
@@ -719,7 +739,10 @@ export async function getUserEffectivePermissions(
     return allRes.rows.map(r => r.key);
   }
 
-  // Regular user -> role-granted permissions
+  // Regular user -> role-granted permissions + per-user overrides (Hak Akses Pengguna)
+  const { getUserOverridePermissionSets, ensureRoomCheckPermissions } = await import('../settings/accessControlService');
+  await ensureRoomCheckPermissions(clientOrPool);
+
   const permRes = await clientOrPool.query(
     `SELECT p.key
      FROM role_permissions rp
@@ -728,5 +751,13 @@ export async function getUserEffectivePermissions(
      ORDER BY p.key ASC`,
     [roleId]
   );
-  return permRes.rows.map(r => r.key);
+  const keySet = new Set<string>(permRes.rows.map(r => r.key));
+  const overrides = await getUserOverridePermissionSets(clientOrPool, uid, propertyId);
+  for (const k of overrides.denied) {
+    keySet.delete(k);
+  }
+  for (const k of overrides.allowed) {
+    keySet.add(k);
+  }
+  return Array.from(keySet).sort();
 }

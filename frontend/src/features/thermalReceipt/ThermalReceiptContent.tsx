@@ -31,7 +31,7 @@ export default function ThermalReceiptContent({ data, financials }: Props) {
             className="thermal-logo"
           />
         )}
-        <div className="thermal-hotel-name">{property.displayName || 'OAK HOTEL'}</div>
+        <div className="thermal-hotel-name">{property.displayName || 'OAK LAWANG'}</div>
         {property.tagline && (
           <div className="thermal-hotel-tagline">{property.tagline}</div>
         )}
@@ -68,6 +68,36 @@ export default function ThermalReceiptContent({ data, financials }: Props) {
         )}
         {reservation.source && (
           <ThermalRow label="Sumber" value={reservation.source} />
+        )}
+      </div>
+
+      <div className="thermal-divider" />
+
+      {/* ── Itemized Charge Breakdown (Option A) ── */}
+      <div className="thermal-section">
+        <ThermalRow
+          label={
+            financials.stay_type === 'DAY_USE' || reservation.nights === 0
+              ? `Sewa Kamar${reservation.room_number ? ` ${reservation.room_number}` : ''} (Day Use)`
+              : `Sewa Kamar${reservation.room_number ? ` ${reservation.room_number}` : ''}`
+          }
+          value={formatHotelCurrency(financials.room_charge ?? financials.total_price)}
+          mono
+        />
+        {(financials.additional_charges ?? []).map((item, idx) => (
+          <ThermalRow
+            key={item.id ?? `add-${idx}`}
+            label={item.label}
+            value={formatHotelCurrency(item.amount)}
+            mono
+          />
+        ))}
+        {(financials.discount_amount ?? 0) > 0 && (
+          <ThermalRow
+            label="Diskon"
+            value={`−${formatHotelCurrency(financials.discount_amount)}`}
+            mono
+          />
         )}
       </div>
 

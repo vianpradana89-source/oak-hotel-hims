@@ -1,6 +1,6 @@
 /**
  * HTTP Handlers: Purchase Order, Goods Receipt & Supplier POS (MP-04D)
- * OAK Hotel Integrated Management System (HIMS)
+ * OAK HIMS - Integrated Management System
  */
 
 import { Request, Response } from 'express';
@@ -341,6 +341,9 @@ export function createPosPurchaseOrderCreateHandler(deps: PosPurchaseOrderDeps) 
         notes,
         submit_for_approval,
         initial_status,
+        requisition_id,
+        department,
+        is_direct_purchase,
         created_by,
         actor_name_snapshot,
         items,
@@ -372,6 +375,9 @@ export function createPosPurchaseOrderCreateHandler(deps: PosPurchaseOrderDeps) 
         notes,
         submit_for_approval: Boolean(submit_for_approval),
         initial_status,
+        requisition_id: requisition_id ? Number(requisition_id) : null,
+        department: department ? String(department) : null,
+        is_direct_purchase: Boolean(is_direct_purchase),
         created_by: resolvedCreatedBy,
         actor_name_snapshot: resolvedActorName,
         items,
@@ -401,6 +407,7 @@ export function createPosPurchaseOrderUpdateHandler(deps: PosPurchaseOrderDeps) 
         destination_location_id,
         tax_amount,
         notes,
+        department,
         submit_for_approval,
         updated_by,
         actor_name_snapshot,
@@ -430,6 +437,7 @@ export function createPosPurchaseOrderUpdateHandler(deps: PosPurchaseOrderDeps) 
         destination_location_id: destination_location_id !== undefined ? (destination_location_id ? Number(destination_location_id) : null) : undefined,
         tax_amount: tax_amount !== undefined ? Number(tax_amount) : undefined,
         notes,
+        department: department !== undefined ? (department ? String(department).trim() : null) : undefined,
         submit_for_approval,
         actor_user_id: resolvedUpdatedBy,
         actor_name_snapshot: resolvedActorName,

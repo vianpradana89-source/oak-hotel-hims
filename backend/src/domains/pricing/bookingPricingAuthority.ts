@@ -63,3 +63,25 @@ export function applyManualOverrideToQuote(
 export function commercialNetTotal(discountBase: unknown, discountAmount: unknown): number {
   return Math.max(0, Math.round(Number(discountBase) || 0) - Math.max(0, Math.round(Number(discountAmount) || 0)));
 }
+
+/**
+ * Normalizes a PriceQuoteResult so that published room rates (BAR / Rate Calendar override)
+ * are treated as all-in commercial room gross without adding exclusive service charge or tax on top.
+ */
+export function normalizeQuoteToCommercialRoomGross(quote: PriceQuoteResult): PriceQuoteResult {
+  const roomGross = Math.max(0, Math.round(Number(quote.room_subtotal) || 0));
+  quote.room_subtotal = roomGross;
+  quote.service_amount = 0;
+  quote.tax_amount = 0;
+  quote.grand_total = roomGross;
+  if (Array.isArray(quote.nightly_breakdown)) {
+    for (const night of quote.nightly_breakdown) {
+      const rate = Math.max(0, Math.round(Number(night.final_room_rate) || 0));
+      night.final_room_rate = rate;
+      night.service_amount = 0;
+      night.tax_amount = 0;
+      night.total_amount = rate;
+    }
+  }
+  return quote;
+}

@@ -102,10 +102,27 @@ export default function PosThermalReceiptContent({
       {/* 3. IDENTITAS TRANSAKSI */}
       <div className="thermal-section">
         <Row label="No. Order" value={order.id ? formatPosOrderDisplayRef(order.id) : order.order_number} mono />
-        <Row label="No. Transaksi" value={sale.transaction_no} mono />
+        <Row
+          label="No. Transaksi"
+          value={
+            sale.transaction_no &&
+            !/^POS-\d{8}-[0-9a-f]{8}-[0-9a-f]{4}-/i.test(sale.transaction_no.trim())
+              ? sale.transaction_no
+              : order.id
+              ? formatPosOrderDisplayRef(order.id)
+              : sale.transaction_no
+          }
+          mono
+        />
         {txDate && <Row label="Tanggal" value={formatHotelDateTimeIndonesian(txDate)} />}
         {order.guest_name && <Row label="Tamu" value={order.guest_name} />}
-        {order.table_number && <Row label="Meja" value={order.table_number} />}
+        {order.room_number ? (
+          <Row label="Kamar" value={order.room_number} />
+        ) : order.reservation_id != null && order.table_number && !/^walk[\s_-]*in$/i.test(order.table_number.trim()) ? (
+          <Row label="Kamar" value={order.table_number} />
+        ) : (
+          order.table_number && <Row label="Meja" value={order.table_number} />
+        )}
         {order.notes && <Row label="Catatan" value={order.notes} />}
       </div>
 

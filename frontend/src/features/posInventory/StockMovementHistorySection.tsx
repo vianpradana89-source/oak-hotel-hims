@@ -6,11 +6,16 @@
  * serta Pratinjau & Cetak Laporan Mutasi Barang sesuai format standar Owner.
  */
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   fetchGlobalStockMovements,
   fetchStockTrackedProducts,
 } from './posInventoryApi';
+import {
+  TablePaginationFooter,
+  paginateRows,
+  type ReportPageSize,
+} from '../reports/laporan/laporanUi';
 import type {
   StockLocation,
   StockTrackedProductOption,
@@ -102,9 +107,10 @@ export default function StockMovementHistorySection({
   const [operationType, setOperationType] = useState<GlobalMovementOperationFilter>('ALL');
   const [direction, setDirection] = useState<'ALL' | 'IN' | 'OUT'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState<string>('');
   const [sortOrder, setSortOrder] = useState<'DESC' | 'ASC'>('DESC');
   const [page, setPage] = useState<number>(1);
-  const [limit, setLimit] = useState<number>(50);
+  const [limit, setLimit] = useState<number>(20);
 
   // Master product options for Item filter
   const [productOptions, setProductOptions] = useState<StockTrackedProductOption[]>([]);
@@ -113,11 +119,15 @@ export default function StockMovementHistorySection({
   const [report, setReport] = useState<GlobalStockMovementsReport | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [showPartitionSummary, setShowPartitionSummary] = useState<boolean>(false);
+  const [activeTableTab, setActiveTableTab] = useState<'MOVEMENTS' | 'PARTITIONS'>('MOVEMENTS');
+  const [partitionShelfTab, setPartitionShelfTab] = useState<string>('ALL');
+  const [partitionPage, setPartitionPage] = useState<number>(1);
+  const [partitionPageSize, setPartitionPageSize] = useState<ReportPageSize>(20);
   const [selectedAdjustmentDetail, setSelectedAdjustmentDetail] = useState<GlobalStockMovementItem | null>(null);
 
   // Print Preview Modal state (holds single consistent export_all=true snapshot)
   const [previewOpen, setPreviewOpenState] = useState<boolean>(false);
+  const [previewMode, setPreviewMode] = useState<'MOVEMENTS' | 'PARTITIONS'>('MOVEMENTS');
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewReport, setPreviewReport] = useState<GlobalStockMovementsReport | null>(null);
@@ -140,6 +150,13 @@ export default function StockMovementHistorySection({
   });
   void setAsyncGuard;
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
   const filterContextKey = [
     propertyId,
     selectedWarehouseId,
@@ -149,7 +166,7 @@ export default function StockMovementHistorySection({
     endDate,
     operationType,
     direction,
-    searchQuery.trim(),
+    debouncedSearchQuery.trim(),
   ].join('|');
   const tableContextKey = `${filterContextKey}|${sortOrder}|${limit}`;
 
@@ -230,7 +247,8 @@ export default function StockMovementHistorySection({
     };
   }, [propertyId, asyncGuard]);
 
-  const sublocationOptions = useMemo(() => {
+  // Build sublocation options without useMemo before return so VM source harness works seamlessly
+  const sublocationOptions = (() => {
     const map = new Map<string, string>();
     const addSub = (val: string | null | undefined) => {
       if (!val || !val.trim()) return;
@@ -239,11 +257,13 @@ export default function StockMovementHistorySection({
       if (!map.has(key)) map.set(key, trimmed);
     };
     (report?.available_sublocations || []).forEach(addSub);
-    productOptions.forEach((p) => addSub(p.storage_sublocation));
-    ['Showcase', 'Chiller', 'Freezer', 'Rak Kering', 'Lemari Linen', 'Rak Amenities', 'Gudang Kering'].forEach(addSub);
+    (report?.partition_summaries || []).forEach((ps) => addSub(ps.storage_sublocation));
+    if (selectedWarehouseId === 'ALL') {
+      productOptions.forEach((p) => addSub(p.storage_sublocation));
+    }
     if (selectedSublocation !== 'ALL') addSub(selectedSublocation);
     return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'id-ID'));
-  }, [report?.available_sublocations, productOptions, selectedSublocation]);
+  })();
 
   const loadMovements = useCallback(async () => {
     const reqId = ++asyncGuard.movementsReqSeq;
@@ -260,7 +280,7 @@ export default function StockMovementHistorySection({
         end_date: endDate || null,
         operation_type: operationType,
         direction,
-        search: searchQuery.trim() || null,
+        search: debouncedSearchQuery.trim() || null,
         sort_order: sortOrder,
         export_all: false,
         page: effectivePage,
@@ -300,7 +320,7 @@ export default function StockMovementHistorySection({
     endDate,
     operationType,
     direction,
-    searchQuery,
+    debouncedSearchQuery,
     sortOrder,
     limit,
   ]);
@@ -382,6 +402,13 @@ export default function StockMovementHistorySection({
   ]);
 
   const handleOpenPreview = () => {
+    setPreviewMode('MOVEMENTS');
+    setPreviewOpen(true);
+    void loadPreviewSnapshot();
+  };
+
+  const handleOpenPartitionPreview = () => {
+    setPreviewMode('PARTITIONS');
     setPreviewOpen(true);
     void loadPreviewSnapshot();
   };
@@ -408,12 +435,14 @@ export default function StockMovementHistorySection({
     setEndDate('');
     setSelectedWarehouseId('ALL');
     setSelectedSublocation('ALL');
+    setPartitionShelfTab('ALL');
     setSelectedProductId('ALL');
     setOperationType('ALL');
     setDirection('ALL');
     setSearchQuery('');
     setSortOrder('DESC');
     setPage(1);
+    setPartitionPage(1);
   };
 
   const applyQuickPeriod = (mode: 'TODAY' | 'MONTH' | 'ALL') => {
@@ -542,19 +571,19 @@ export default function StockMovementHistorySection({
         }
       `}</style>
 
-      {/* Filter Card */}
-      <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-2xs space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-gray-100 pb-3">
+      {/* Compact Filter Card */}
+      <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-2xs space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 border-b border-gray-100 pb-2.5">
           <div>
-            <h2 className="text-base font-extrabold text-gray-900">
+            <h2 className="text-sm font-extrabold text-gray-900">
               Filter Riwayat Mutasi &amp; Laporan Mutasi Barang
             </h2>
-            <p className="text-xs text-gray-500 mt-0.5">
-              Filter tanggal (WIB half-open), lokasi gudang/outlet, produk, dan jenis operasi dapat digabung.
+            <p className="text-[11px] text-gray-500">
+              Filter tanggal (WIB), gudang/tempat penyimpanan, produk, dan jenis operasi dapat digabung.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => applyQuickPeriod('TODAY')}
@@ -581,17 +610,29 @@ export default function StockMovementHistorySection({
               type="button"
               onClick={() => void loadMovements()}
               disabled={loading}
-              className="px-3 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 text-xs font-bold text-gray-700 cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 text-[11px] font-bold text-gray-700 cursor-pointer"
             >
               {loading ? 'Memuat...' : 'Segarkan'}
             </button>
             <button
               type="button"
+              data-testid="open-partition-report-preview-btn"
+              onClick={handleOpenPartitionPreview}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-700/30 bg-emerald-50 hover:bg-emerald-100 text-[#1b4332] text-xs font-extrabold transition-colors cursor-pointer"
+              title="Cetak khusus tabel Ringkasan Saldo Partisi (Produk + Lokasi)"
+            >
+              <svg className="w-3.5 h-3.5 text-[#1b4332]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+              </svg>
+              Cetak Ringkasan Saldo Partisi
+            </button>
+            <button
+              type="button"
               data-testid="open-mutation-report-preview-btn"
               onClick={handleOpenPreview}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1b4332] hover:bg-[#2d6a4f] text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1b4332] hover:bg-[#2d6a4f] text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
             >
-              <svg className="w-4 h-4 text-[#d4af37]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg className="w-3.5 h-3.5 text-[#d4af37]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   strokeLinecap="round"
                   strokeLinejoin="round"
@@ -604,11 +645,11 @@ export default function StockMovementHistorySection({
           </div>
         </div>
 
-        {/* Grid Filter Controls */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        {/* Grid Filter Controls (2 Compact Rows) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
           {/* Start Date */}
           <div>
-            <label className="block text-[11px] font-bold text-gray-600 mb-1">
+            <label className="block text-[10px] font-bold text-gray-600 mb-0.5">
               Dari Tanggal (WIB)
             </label>
             <input
@@ -616,13 +657,13 @@ export default function StockMovementHistorySection({
               data-testid="mutation-filter-start-date"
               value={startDate}
               onChange={(e) => setStartDate(e.target.value)}
-              className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700"
+              className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700"
             />
           </div>
 
           {/* End Date */}
           <div>
-            <label className="block text-[11px] font-bold text-gray-600 mb-1">
+            <label className="block text-[10px] font-bold text-gray-600 mb-0.5">
               Sampai Tanggal (WIB)
             </label>
             <input
@@ -630,22 +671,24 @@ export default function StockMovementHistorySection({
               data-testid="mutation-filter-end-date"
               value={endDate}
               onChange={(e) => setEndDate(e.target.value)}
-              className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700"
+              className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700"
             />
           </div>
 
           {/* Warehouse / Location */}
           <div>
-            <label className="block text-[11px] font-bold text-gray-600 mb-1">
-              Lokasi / Warehouse
+            <label className="block text-[10px] font-bold text-gray-600 mb-0.5">
+              Lokasi / Gudang
             </label>
             <select
               data-testid="mutation-filter-warehouse"
               value={selectedWarehouseId}
-              onChange={(e) =>
-                setSelectedWarehouseId(e.target.value === 'ALL' ? 'ALL' : Number(e.target.value))
-              }
-              className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
+              onChange={(e) => {
+                setSelectedWarehouseId(e.target.value === 'ALL' ? 'ALL' : Number(e.target.value));
+                setSelectedSublocation('ALL');
+                setPartitionShelfTab('ALL');
+              }}
+              className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
             >
               <option value="ALL">Semua Lokasi Penyimpanan</option>
               {locations.map((loc) => (
@@ -658,14 +701,17 @@ export default function StockMovementHistorySection({
 
           {/* Tempat Penyimpanan (Sub-Location) */}
           <div>
-            <label className="block text-[11px] font-bold text-gray-600 mb-1">
+            <label className="block text-[10px] font-bold text-gray-600 mb-0.5">
               Tempat Penyimpanan
             </label>
             <select
               data-testid="mutation-filter-sublocation"
               value={selectedSublocation}
-              onChange={(e) => setSelectedSublocation(e.target.value)}
-              className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
+              onChange={(e) => {
+                setSelectedSublocation(e.target.value);
+                setPartitionShelfTab('ALL');
+              }}
+              className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
             >
               <option value="ALL">Semua Tempat Penyimpanan</option>
               {sublocationOptions.map((sub) => (
@@ -678,7 +724,7 @@ export default function StockMovementHistorySection({
 
           {/* Item / Product */}
           <div>
-            <label className="block text-[11px] font-bold text-gray-600 mb-1">
+            <label className="block text-[10px] font-bold text-gray-600 mb-0.5">
               Item / Barang
             </label>
             <select
@@ -687,7 +733,7 @@ export default function StockMovementHistorySection({
               onChange={(e) =>
                 setSelectedProductId(e.target.value === 'ALL' ? 'ALL' : Number(e.target.value))
               }
-              className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
+              className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
             >
               <option value="ALL">Semua Item Persediaan</option>
               {productOptions.map((prod) => (
@@ -701,14 +747,14 @@ export default function StockMovementHistorySection({
 
           {/* Operation Type / Keterangan */}
           <div>
-            <label className="block text-[11px] font-bold text-gray-600 mb-1">
+            <label className="block text-[10px] font-bold text-gray-600 mb-0.5">
               Jenis Mutasi / Keterangan
             </label>
             <select
               data-testid="mutation-filter-operation-type"
               value={operationType}
               onChange={(e) => setOperationType(e.target.value as GlobalMovementOperationFilter)}
-              className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
+              className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
             >
               {OPERATION_FILTER_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -720,14 +766,14 @@ export default function StockMovementHistorySection({
 
           {/* Direction */}
           <div>
-            <label className="block text-[11px] font-bold text-gray-600 mb-1">
+            <label className="block text-[10px] font-bold text-gray-600 mb-0.5">
               Arah Mutasi
             </label>
             <select
               data-testid="mutation-filter-direction"
               value={direction}
               onChange={(e) => setDirection(e.target.value as 'ALL' | 'IN' | 'OUT')}
-              className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
+              className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
             >
               <option value="ALL">Semua Arah (Masuk &amp; Keluar)</option>
               <option value="IN">Hanya Barang Masuk (+)</option>
@@ -736,8 +782,8 @@ export default function StockMovementHistorySection({
           </div>
 
           {/* Search Query */}
-          <div>
-            <label className="block text-[11px] font-bold text-gray-600 mb-1">
+          <div className="sm:col-span-2">
+            <label className="block text-[10px] font-bold text-gray-600 mb-0.5">
               Cari Kode / Nama / Referensi / Catatan
             </label>
             <input
@@ -746,65 +792,33 @@ export default function StockMovementHistorySection({
               placeholder="Cth: GRN-, SKU, nama barang, catatan..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl bg-gray-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700"
+              className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-xl bg-gray-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700"
             />
           </div>
 
-          {/* Sort Order & Page Size */}
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="block text-[11px] font-bold text-gray-600 mb-1">
-                Urutan Waktu
-              </label>
-              <select
-                data-testid="mutation-filter-sort-order"
-                value={sortOrder}
-                onChange={(e) => setSortOrder(e.target.value as 'DESC' | 'ASC')}
-                className="w-full px-2.5 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
-              >
-                <option value="DESC">Terbaru ↓</option>
-                <option value="ASC">Kronologis ↑</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-[11px] font-bold text-gray-600 mb-1">
-                Baris / Hal
-              </label>
-              <select
-                value={limit}
-                onChange={(e) => setLimit(Number(e.target.value))}
-                className="w-full px-2.5 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
-              >
-                <option value={25}>25</option>
-                <option value={50}>50</option>
-                <option value={100}>100</option>
-              </select>
-            </div>
+          {/* Sort Order */}
+          <div>
+            <label className="block text-[10px] font-bold text-gray-600 mb-0.5">
+              Urutan Waktu
+            </label>
+            <select
+              data-testid="mutation-filter-sort-order"
+              value={sortOrder}
+              onChange={(e) => setSortOrder(e.target.value as 'DESC' | 'ASC')}
+              className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
+            >
+              <option value="DESC">Terbaru ↓</option>
+              <option value="ASC">Kronologis ↑</option>
+            </select>
           </div>
         </div>
       </div>
-
-      {/* Scope Notice Banner */}
-      {report && (
-        <div
-          data-testid="mutation-scope-notice"
-          className="px-4 py-3 rounded-xl bg-[#faf9f5] border border-[#d4af37]/40 text-xs text-stone-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-        >
-          <div className="flex items-center gap-2">
-            <span className="font-extrabold text-[#1b4332]">Aturan Saldo Partisi:</span>
-            <span>{report.scope_notice}</span>
-          </div>
-          <div className="text-[11px] text-stone-500 whitespace-nowrap">
-            Snapshot WIB: <span className="font-bold text-stone-700">{report.snapshot.as_of_wib}</span>
-          </div>
-        </div>
-      )}
 
       {/* Error Message */}
       {errorMsg && (
         <div
           data-testid="mutation-error-banner"
-          className="p-4 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-center justify-between"
+          className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-center justify-between"
         >
           <div className="flex items-center gap-2">
             <span>⚠</span>
@@ -820,61 +834,60 @@ export default function StockMovementHistorySection({
         </div>
       )}
 
-      {/* Totals By Base Unit (Separated per Unit, never mixed across units) */}
+      {/* Compact Strip: Ringkasan Kuantitas Mutasi per Satuan Dasar */}
       {report && report.totals_by_unit.length > 0 && (
-        <div className="space-y-2" data-testid="mutation-totals-by-unit">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-extrabold uppercase tracking-wider text-gray-600">
-              Ringkasan Kuantitas Mutasi per Satuan Dasar ({report.pagination.total_rows} Baris Mutasi)
-            </h3>
-            {report.partition_summaries.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowPartitionSummary((prev) => !prev)}
-                className="text-xs font-bold text-[#1b4332] hover:underline cursor-pointer"
+        <div
+          className="bg-white border border-gray-200 rounded-2xl p-3 shadow-2xs space-y-2"
+          data-testid="mutation-totals-by-unit"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-gray-700">
+                Ringkasan Mutasi per Satuan Dasar ({report.pagination.total_rows} Baris Mutasi)
+              </span>
+              <span
+                data-testid="mutation-scope-notice"
+                className="hidden xl:inline text-[11px] text-stone-500"
+                title={report.scope_notice}
               >
-                {showPartitionSummary
-                  ? 'Sembunyikan Ringkasan Saldo per Barang & Lokasi'
-                  : `Lihat Ringkasan Saldo per Barang & Lokasi (${report.partition_summaries.length} partisi)`}
-              </button>
-            )}
+                • {report.scope_notice}
+              </span>
+            </div>
+            <span className="text-[11px] text-stone-500">
+              Snapshot WIB: <strong className="text-stone-700">{report.snapshot.as_of_wib}</strong>
+            </span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
             {report.totals_by_unit.map((u) => (
               <div
                 key={u.base_unit_code}
                 data-testid={`mutation-unit-card-${u.base_unit_code}`}
-                className="bg-white border border-gray-200 rounded-2xl p-4 shadow-2xs"
+                className="bg-stone-50/80 border border-gray-200/90 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs"
               >
-                <div className="flex items-center justify-between mb-2">
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-emerald-50 text-[#1b4332] border border-emerald-200">
-                    Satuan: {u.base_unit_code}
-                  </span>
-                  <span className="text-[11px] text-gray-500 font-semibold">
-                    {u.movement_count} mutasi • {u.distinct_product_count} item
-                  </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="px-2 py-0.2 rounded-md text-[11px] font-black bg-emerald-100/80 text-[#1b4332] border border-emerald-200">
+                      {u.base_unit_code}
+                    </span>
+                    <span className="text-[10px] text-gray-500 font-medium truncate">
+                      {u.movement_count} mutasi • {u.distinct_product_count} item
+                    </span>
+                  </div>
                 </div>
-                <div className="grid grid-cols-3 gap-2 text-xs border-t border-gray-100 pt-2">
-                  <div>
-                    <div className="text-[10px] text-gray-400 uppercase font-bold">Total Masuk</div>
-                    <div className="font-extrabold text-emerald-700">
-                      +{formatQty(u.total_in)} {u.base_unit_code}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-gray-400 uppercase font-bold">Total Keluar</div>
-                    <div className="font-extrabold text-rose-700">
-                      -{formatQty(u.total_out)} {u.base_unit_code}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-gray-400 uppercase font-bold">Selisih Bersih</div>
-                    <div className="font-extrabold text-gray-900">
-                      {parseFloat(u.net_delta) > 0 ? '+' : ''}
-                      {formatQty(u.net_delta)} {u.base_unit_code}
-                    </div>
-                  </div>
+                <div className="flex items-center gap-2 shrink-0 text-[11px] tabular-nums">
+                  <span className="font-bold text-emerald-700" title="Total Masuk">
+                    +{formatQty(u.total_in)}
+                  </span>
+                  <span className="text-gray-300">|</span>
+                  <span className="font-bold text-rose-700" title="Total Keluar">
+                    -{formatQty(u.total_out)}
+                  </span>
+                  <span className="text-gray-300">=</span>
+                  <span className="font-extrabold text-gray-900" title="Selisih Bersih">
+                    {parseFloat(u.net_delta) > 0 ? '+' : ''}
+                    {formatQty(u.net_delta)}
+                  </span>
                 </div>
               </div>
             ))}
@@ -882,74 +895,54 @@ export default function StockMovementHistorySection({
         </div>
       )}
 
-      {/* Collapsible Partition Summaries Table */}
-      {report && showPartitionSummary && report.partition_summaries.length > 0 && (
-        <div className="bg-white border border-gray-200 rounded-2xl shadow-2xs overflow-hidden">
-          <div className="px-4 py-3 bg-[#faf9f5] border-b border-gray-200 flex items-center justify-between">
-            <span className="text-xs font-extrabold text-gray-800">
-              Ringkasan Saldo Partisi (Produk + Lokasi) pada Filter Aktif
-            </span>
-            <span className="text-[11px] text-gray-500">
-              {report.partition_summaries.length} partisi aktif
-            </span>
-          </div>
-          <div className="overflow-x-auto max-h-72">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-gray-50 border-b border-gray-200 text-[10px] font-bold uppercase text-gray-600">
-                <tr>
-                  <th className="px-3 py-2">Lokasi</th>
-                  <th className="px-3 py-2">Tempat Penyimpanan</th>
-                  <th className="px-3 py-2">Kode</th>
-                  <th className="px-3 py-2">Nama Barang</th>
-                  <th className="px-3 py-2 text-right">Saldo Awal</th>
-                  <th className="px-3 py-2 text-right">Total Masuk</th>
-                  <th className="px-3 py-2 text-right">Total Keluar</th>
-                  <th className="px-3 py-2 text-right">Saldo Akhir</th>
-                  <th className="px-3 py-2 text-center">Satuan</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100">
-                {report.partition_summaries.map((ps) => (
-                  <tr key={`${ps.product_id}-${ps.location_id}`} className="hover:bg-gray-50/70">
-                    <td className="px-3 py-2 font-semibold text-gray-700">
-                      {ps.location_code} ({ps.location_name})
-                    </td>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      {ps.storage_sublocation ? (
-                        <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-[#1b4332] border border-emerald-200">
-                          📍 {ps.storage_sublocation}
-                        </span>
-                      ) : (
-                        <span className="text-gray-400">-</span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-gray-600">{ps.product_code}</td>
-                    <td className="px-3 py-2 font-bold text-gray-900">{ps.product_name}</td>
-                    <td className="px-3 py-2 text-right font-semibold text-gray-700">
-                      {formatQty(ps.opening_balance)}
-                    </td>
-                    <td className="px-3 py-2 text-right font-bold text-emerald-700">
-                      {parseFloat(ps.total_in) > 0 ? `+${formatQty(ps.total_in)}` : '0'}
-                    </td>
-                    <td className="px-3 py-2 text-right font-bold text-rose-700">
-                      {parseFloat(ps.total_out) > 0 ? `-${formatQty(ps.total_out)}` : '0'}
-                    </td>
-                    <td className="px-3 py-2 text-right font-black text-gray-900">
-                      {formatQty(ps.closing_balance)}
-                    </td>
-                    <td className="px-3 py-2 text-center text-[11px] font-bold text-gray-500">
-                      {ps.base_unit_code}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* Main Movement History Table */}
+      {/* Unified 1-Table Card with 2 Tabs: [Rincian Kronologis Mutasi] vs [Ringkasan Saldo Partisi (Produk + Lokasi)] */}
       <div className="bg-white border border-gray-200 rounded-2xl shadow-2xs overflow-hidden">
+        {/* Top View Switcher Tab Bar */}
+        <div className="px-4 pt-3 pb-2.5 bg-[#faf9f5] border-b border-gray-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-stone-200/70 border border-stone-200">
+            <button
+              type="button"
+              data-testid="mutation-view-tab-movements"
+              onClick={() => setActiveTableTab('MOVEMENTS')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                activeTableTab === 'MOVEMENTS'
+                  ? 'bg-[#1b4332] text-white shadow-2xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              Rincian Kronologis Mutasi ({report?.pagination.total_rows ?? 0})
+            </button>
+            <button
+              type="button"
+              data-testid="mutation-view-tab-partitions"
+              onClick={() => {
+                setActiveTableTab('PARTITIONS');
+                setPartitionPage(1);
+              }}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                activeTableTab === 'PARTITIONS'
+                  ? 'bg-[#1b4332] text-white shadow-2xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              Ringkasan Saldo Partisi (Produk + Lokasi) ({report?.partition_summaries.length ?? 0})
+            </button>
+          </div>
+
+          {activeTableTab === 'PARTITIONS' && report && report.partition_summaries.length > 0 && (
+            <button
+              type="button"
+              onClick={handleOpenPartitionPreview}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1b4332] hover:bg-[#2d6a4f] text-white text-xs font-bold shadow-2xs transition cursor-pointer"
+            >
+              <svg className="w-3.5 h-3.5 text-[#d4af37]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+              </svg>
+              Cetak Tabel Ringkasan Saldo Partisi
+            </button>
+          )}
+        </div>
+
         {loading ? (
           <div className="py-20 text-center text-gray-400">
             <svg className="w-8 h-8 animate-spin mx-auto text-emerald-700 mb-2" fill="none" viewBox="0 0 24 24">
@@ -958,6 +951,204 @@ export default function StockMovementHistorySection({
             </svg>
             <div className="text-xs">Memuat riwayat mutasi persediaan...</div>
           </div>
+        ) : activeTableTab === 'PARTITIONS' ? (
+          /* TAB 2: RINGKASAN SALDO PARTISI (PRODUK + LOKASI) */
+          (() => {
+            const allPartitions = report?.partition_summaries || [];
+            // Build shelf tabs for partitions
+            const shelfMap = new Map<string, { key: string; label: string; count: number }>();
+            let unassignedShelfCount = 0;
+            allPartitions.forEach((ps) => {
+              const raw = (ps.storage_sublocation || '').trim();
+              if (!raw) {
+                unassignedShelfCount += 1;
+                return;
+              }
+              const norm = raw.toLowerCase();
+              const cur = shelfMap.get(norm);
+              if (cur) cur.count += 1;
+              else shelfMap.set(norm, { key: raw, label: raw, count: 1 });
+            });
+            const shelfTabs = Array.from(shelfMap.values()).sort((a, b) =>
+              a.label.localeCompare(b.label, 'id-ID')
+            );
+
+            const filteredPartitions = allPartitions.filter((ps) => {
+              if (partitionShelfTab === 'ALL') return true;
+              if (partitionShelfTab === '__UNASSIGNED__') {
+                return !(ps.storage_sublocation && ps.storage_sublocation.trim());
+              }
+              return (
+                (ps.storage_sublocation || '').trim().toLowerCase() ===
+                partitionShelfTab.toLowerCase()
+              );
+            });
+
+            const { paginatedRows: pagedPartitions, safePage: safePartPage } = paginateRows(
+              filteredPartitions,
+              partitionPage,
+              partitionPageSize
+            );
+
+            return allPartitions.length === 0 ? (
+              <div className="py-16 text-center text-gray-400">
+                <div className="text-sm font-bold text-gray-700">
+                  Tidak ada data ringkasan saldo partisi pada filter ini
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* Horizontal Shelf Sub-Tabs for Ringkasan Saldo Partisi */}
+                {shelfTabs.length > 0 && (
+                  <div className="px-3.5 pt-2.5 pb-0 bg-stone-100/80 border-b border-gray-200 flex items-center gap-1.5 overflow-x-auto">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPartitionShelfTab('ALL');
+                        setPartitionPage(1);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-xl text-xs font-extrabold border-t border-x transition-all cursor-pointer whitespace-nowrap ${
+                        partitionShelfTab === 'ALL'
+                          ? 'bg-white text-[#1b4332] border-gray-200 shadow-2xs -mb-px pb-2'
+                          : 'bg-stone-200/70 text-stone-600 border-transparent hover:bg-stone-200 hover:text-stone-900'
+                      }`}
+                    >
+                      <span>Semua Tempat</span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                          partitionShelfTab === 'ALL'
+                            ? 'bg-[#1b4332] text-white'
+                            : 'bg-stone-300/80 text-stone-700'
+                        }`}
+                      >
+                        {allPartitions.length}
+                      </span>
+                    </button>
+                    {shelfTabs.map((t) => {
+                      const isSel = partitionShelfTab.toLowerCase() === t.key.toLowerCase();
+                      return (
+                        <button
+                          key={t.key.toLowerCase()}
+                          type="button"
+                          onClick={() => {
+                            setPartitionShelfTab(t.key);
+                            setPartitionPage(1);
+                          }}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-xl text-xs font-extrabold border-t border-x transition-all cursor-pointer whitespace-nowrap ${
+                            isSel
+                              ? 'bg-white text-[#1b4332] border-gray-200 shadow-2xs -mb-px pb-2'
+                              : 'bg-stone-200/70 text-stone-600 border-transparent hover:bg-stone-200 hover:text-stone-900'
+                          }`}
+                        >
+                          <span>📍 {t.label}</span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                              isSel
+                                ? 'bg-[#1b4332] text-white'
+                                : 'bg-stone-300/80 text-stone-700'
+                            }`}
+                          >
+                            {t.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {unassignedShelfCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPartitionShelfTab('__UNASSIGNED__');
+                          setPartitionPage(1);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-xl text-xs font-extrabold border-t border-x transition-all cursor-pointer whitespace-nowrap ${
+                          partitionShelfTab === '__UNASSIGNED__'
+                            ? 'bg-white text-amber-800 border-gray-200 shadow-2xs -mb-px pb-2'
+                            : 'bg-amber-50/80 text-amber-800/80 border-transparent hover:bg-amber-100/80 hover:text-amber-900'
+                        }`}
+                      >
+                        <span>Belum Diatur</span>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                            partitionShelfTab === '__UNASSIGNED__'
+                              ? 'bg-amber-700 text-white'
+                              : 'bg-amber-200/80 text-amber-900'
+                          }`}
+                        >
+                          {unassignedShelfCount}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs" data-testid="partition-summary-table">
+                    <thead className="bg-gray-50 border-b border-gray-200 text-[10px] font-bold uppercase text-gray-600">
+                      <tr>
+                        {selectedWarehouseId === 'ALL' && <th className="px-3.5 py-2.5">Lokasi</th>}
+                        <th className="px-3.5 py-2.5">Tempat Penyimpanan</th>
+                        <th className="px-3.5 py-2.5">Kode</th>
+                        <th className="px-3.5 py-2.5">Nama Barang</th>
+                        <th className="px-3.5 py-2.5 text-right">Saldo Awal</th>
+                        <th className="px-3.5 py-2.5 text-right">Total Masuk</th>
+                        <th className="px-3.5 py-2.5 text-right">Total Keluar</th>
+                        <th className="px-3.5 py-2.5 text-right">Saldo Akhir</th>
+                        <th className="px-3.5 py-2.5 text-center">Satuan</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {pagedPartitions.map((ps) => (
+                        <tr key={`${ps.product_id}-${ps.location_id}`} className="hover:bg-gray-50/70">
+                          {selectedWarehouseId === 'ALL' && (
+                            <td className="px-3.5 py-2.5 font-semibold text-gray-700 whitespace-nowrap">
+                              {ps.location_code} ({ps.location_name})
+                            </td>
+                          )}
+                          <td className="px-3.5 py-2.5 whitespace-nowrap">
+                            {ps.storage_sublocation ? (
+                              <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-[#1b4332] border border-emerald-200">
+                                📍 {ps.storage_sublocation}
+                              </span>
+                            ) : (
+                              <span className="text-gray-400">-</span>
+                            )}
+                          </td>
+                          <td className="px-3.5 py-2.5 font-mono text-[11px] text-gray-600 whitespace-nowrap">
+                            {ps.product_code}
+                          </td>
+                          <td className="px-3.5 py-2.5 font-bold text-gray-900">{ps.product_name}</td>
+                          <td className="px-3.5 py-2.5 text-right font-semibold text-gray-700 tabular-nums">
+                            {formatQty(ps.opening_balance)}
+                          </td>
+                          <td className="px-3.5 py-2.5 text-right font-bold text-emerald-700 tabular-nums">
+                            {parseFloat(ps.total_in) > 0 ? `+${formatQty(ps.total_in)}` : '0'}
+                          </td>
+                          <td className="px-3.5 py-2.5 text-right font-bold text-rose-700 tabular-nums">
+                            {parseFloat(ps.total_out) > 0 ? `-${formatQty(ps.total_out)}` : '0'}
+                          </td>
+                          <td className="px-3.5 py-2.5 text-right font-black text-gray-900 tabular-nums">
+                            {formatQty(ps.closing_balance)}
+                          </td>
+                          <td className="px-3.5 py-2.5 text-center text-[11px] font-bold text-gray-500">
+                            {ps.base_unit_code}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <TablePaginationFooter
+                  totalFiltered={filteredPartitions.length}
+                  totalAll={allPartitions.length}
+                  page={safePartPage}
+                  pageSize={partitionPageSize}
+                  onPageChange={setPartitionPage}
+                  onPageSizeChange={setPartitionPageSize}
+                />
+              </>
+            );
+          })()
         ) : !report || report.movements.length === 0 ? (
           <div className="py-16 text-center text-gray-400" data-testid="mutation-empty-state">
             <div className="text-sm font-bold text-gray-700">
@@ -999,7 +1190,7 @@ export default function StockMovementHistorySection({
                         className="hover:bg-gray-50/80 transition-colors"
                       >
                         {/* Tgl (WIB) */}
-                        <td className="px-3.5 py-3 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 whitespace-nowrap">
                           <div className="font-bold text-gray-900">{mov.movement_date_wib}</div>
                           <div className="text-[10px] text-gray-400">
                             {mov.movement_time_wib.slice(11)} WIB
@@ -1007,14 +1198,14 @@ export default function StockMovementHistorySection({
                         </td>
 
                         {/* Lokasi */}
-                        <td className="px-3.5 py-3 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 whitespace-nowrap">
                           <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-gray-100 text-gray-700 border border-gray-200">
                             {mov.location_code} ({mov.location_name})
                           </span>
                         </td>
 
                         {/* Tempat Penyimpanan */}
-                        <td className="px-3.5 py-3 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 whitespace-nowrap">
                           {mov.storage_sublocation ? (
                             <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-[#1b4332] border border-emerald-200">
                               📍 {mov.storage_sublocation}
@@ -1025,44 +1216,44 @@ export default function StockMovementHistorySection({
                         </td>
 
                         {/* Kode */}
-                        <td className="px-3.5 py-3 font-mono text-[11px] font-bold text-gray-700 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 font-mono text-[11px] font-bold text-gray-700 whitespace-nowrap">
                           {mov.product_code}
                         </td>
 
                         {/* Nama Barang */}
-                        <td className="px-3.5 py-3">
+                        <td className="px-3.5 py-2.5">
                           <div className="font-extrabold text-gray-900">{mov.product_name}</div>
                         </td>
 
                         {/* Saldo Awal */}
-                        <td className="px-3.5 py-3 text-right font-semibold text-gray-700 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 text-right font-semibold text-gray-700 whitespace-nowrap">
                           {formatQty(mov.balance_before)}
                         </td>
 
                         {/* Masuk */}
-                        <td className="px-3.5 py-3 text-right font-extrabold text-emerald-700 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 text-right font-extrabold text-emerald-700 whitespace-nowrap">
                           {qtyIn > 0 ? `+${formatQty(mov.quantity_in)}` : '0'}
                         </td>
 
                         {/* Keluar */}
-                        <td className="px-3.5 py-3 text-right font-extrabold text-rose-700 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 text-right font-extrabold text-rose-700 whitespace-nowrap">
                           {qtyOut > 0 ? `-${formatQty(mov.quantity_out)}` : '0'}
                         </td>
 
                         {/* Saldo Akhir */}
-                        <td className="px-3.5 py-3 text-right font-black text-gray-900 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 text-right font-black text-gray-900 whitespace-nowrap">
                           {formatQty(mov.balance_after)}
                         </td>
 
                         {/* Satuan */}
-                        <td className="px-3.5 py-3 text-center whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 text-center whitespace-nowrap">
                           <span className="text-[11px] font-bold text-gray-600">
                             {mov.base_unit_code}
                           </span>
                         </td>
 
                         {/* Keterangan */}
-                        <td className="px-3.5 py-3 max-w-xs">
+                        <td className="px-3.5 py-2.5 max-w-xs">
                           <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
                             {mov.operation_type === 'STOCK_ADJUSTMENT' ? (
                               <button
@@ -1103,7 +1294,7 @@ export default function StockMovementHistorySection({
 
                         {/* Aksi Kartu Stok */}
                         {onOpenLedger && (
-                          <td className="px-3.5 py-3 text-center whitespace-nowrap">
+                          <td className="px-3.5 py-2.5 text-center whitespace-nowrap">
                             <button
                               type="button"
                               onClick={() =>
@@ -1128,30 +1319,45 @@ export default function StockMovementHistorySection({
               </table>
             </div>
 
-            {/* Pagination Footer */}
-            <div className="px-4 py-3 bg-[#faf9f5] border-t border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            {/* Pagination Footer with Page Size Selector (20 / 50 / 100) */}
+            <div className="px-4 py-2.5 bg-[#faf9f5] border-t border-gray-200 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="text-gray-600">
                 Menampilkan <span className="font-bold text-gray-900">{report.movements.length}</span> dari{' '}
                 <span className="font-bold text-gray-900">{report.pagination.total_rows}</span> baris mutasi
                 (Halaman {report.pagination.page} dari {report.pagination.total_pages})
               </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={report.pagination.page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="px-3 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 disabled:opacity-40 font-bold text-gray-700 cursor-pointer"
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={report.pagination.page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="px-3 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 disabled:opacity-40 font-bold text-gray-700 cursor-pointer"
+                  >
+                    ← Sebelumnya
+                  </button>
+                  <button
+                    type="button"
+                    disabled={report.pagination.page >= report.pagination.total_pages}
+                    onClick={() => setPage((p) => p + 1)}
+                    className="px-3 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 disabled:opacity-40 font-bold text-gray-700 cursor-pointer"
+                  >
+                    Berikutnya →
+                  </button>
+                </div>
+                <select
+                  value={limit}
+                  onChange={(e) => {
+                    setLimit(Number(e.target.value));
+                    setPage(1);
+                  }}
+                  aria-label="Jumlah baris per halaman"
+                  className="px-2.5 py-1.5 text-xs font-semibold border border-gray-200 rounded-lg bg-white text-gray-700 focus:outline-none focus:ring-1 focus:ring-emerald-700 cursor-pointer"
                 >
-                  ← Sebelumnya
-                </button>
-                <button
-                  type="button"
-                  disabled={report.pagination.page >= report.pagination.total_pages}
-                  onClick={() => setPage((p) => p + 1)}
-                  className="px-3 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 disabled:opacity-40 font-bold text-gray-700 cursor-pointer"
-                >
-                  Berikutnya →
-                </button>
+                  <option value={20}>20 / halaman</option>
+                  <option value={50}>50 / halaman</option>
+                  <option value={100}>100 / halaman</option>
+                </select>
               </div>
             </div>
           </>
@@ -1219,7 +1425,7 @@ export default function StockMovementHistorySection({
         </div>
       )}
 
-      {/* Modal Pratinjau & Cetak Laporan Mutasi Barang (8 Kolom) */}
+      {/* Modal Pratinjau & Cetak: Mendukung Mode [Rincian Mutasi (8 Kolom)] & Mode [Ringkasan Saldo Partisi (Produk + Lokasi)] */}
       {previewOpen && (
         <div
           data-testid="mutation-report-preview-modal"
@@ -1230,17 +1436,49 @@ export default function StockMovementHistorySection({
             <div className="oak-mutation-modal-toolbar px-6 py-4 bg-[#1b4332] text-white flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-extrabold tracking-wide">
-                  Pratinjau Cetak — Laporan Mutasi Barang (8 Kolom)
+                  {previewMode === 'PARTITIONS'
+                    ? 'Pratinjau Cetak — Ringkasan Saldo Partisi (Produk + Lokasi)'
+                    : 'Pratinjau Cetak — Laporan Mutasi Barang (8 Kolom)'}
                 </h3>
                 {previewReport && previewContextKey === filterContextKey && !previewError && (
                   <p className="text-[11px] text-emerald-100/90 mt-0.5">
-                    Dataset konsisten ({previewReport.pagination.total_rows} baris) • Snapshot WIB:{' '}
-                    {previewReport.snapshot.as_of_wib}
+                    {previewMode === 'PARTITIONS'
+                      ? `${previewReport.partition_summaries.length} partisi aktif`
+                      : `Dataset konsisten (${previewReport.pagination.total_rows} baris)`}{' '}
+                    • Snapshot WIB: {previewReport.snapshot.as_of_wib}
                   </p>
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Switcher Mode Cetak di dalam Modal */}
+                <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-black/25 border border-white/15">
+                  <button
+                    type="button"
+                    data-testid="preview-mode-movements-btn"
+                    onClick={() => setPreviewMode('MOVEMENTS')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition cursor-pointer ${
+                      previewMode === 'MOVEMENTS'
+                        ? 'bg-[#d4af37] text-gray-950 shadow-2xs'
+                        : 'text-white/85 hover:text-white'
+                    }`}
+                  >
+                    Rincian Mutasi (8 Kolom)
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="preview-mode-partitions-btn"
+                    onClick={() => setPreviewMode('PARTITIONS')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition cursor-pointer ${
+                      previewMode === 'PARTITIONS'
+                        ? 'bg-[#d4af37] text-gray-950 shadow-2xs'
+                        : 'text-white/85 hover:text-white'
+                    }`}
+                  >
+                    Ringkasan Saldo Partisi
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={() => void loadPreviewSnapshot()}
@@ -1307,7 +1545,9 @@ export default function StockMovementHistorySection({
                       data-testid="mutation-report-header-title"
                       className="text-base font-extrabold text-gray-900 mt-0.5"
                     >
-                      Laporan Mutasi Barang
+                      {previewMode === 'PARTITIONS'
+                        ? 'Laporan Ringkasan Saldo Partisi (Produk + Lokasi)'
+                        : 'Laporan Mutasi Barang'}
                     </div>
                     <div
                       data-testid="mutation-report-header-warehouse"
@@ -1329,7 +1569,11 @@ export default function StockMovementHistorySection({
                       data-testid="mutation-report-sublocation-label"
                       className="font-bold text-gray-800"
                     >
-                      {previewReport.storage_sublocation_label || 'Tempat penyimpanan: Belum dirinci'}
+                      {previewMode === 'PARTITIONS' && partitionShelfTab !== 'ALL'
+                        ? `Tempat penyimpanan: ${
+                            partitionShelfTab === '__UNASSIGNED__' ? 'Belum Diatur' : partitionShelfTab
+                          }`
+                        : previewReport.storage_sublocation_label || 'Tempat penyimpanan: Belum dirinci'}
                     </div>
                     <div className="text-[11px] text-gray-500">
                       Dicetak dari snapshot WIB: {previewReport.snapshot.as_of_wib}
@@ -1343,79 +1587,171 @@ export default function StockMovementHistorySection({
                     </div>
                   )}
 
-                  {/* 8-Column Canonical Table */}
-                  <table
-                    data-testid="mutation-report-8col-table"
-                    className="oak-mutation-print-table w-full text-left text-xs border border-gray-800"
-                  >
-                    <thead>
-                      <tr className="bg-gray-100 border-b border-gray-800 text-[11px] font-extrabold text-gray-900">
-                        <th className="border-r border-gray-800 px-2.5 py-2 whitespace-nowrap w-[9%]">Tgl</th>
-                        <th className="border-r border-gray-800 px-2.5 py-2 whitespace-nowrap w-[10%]">Kode</th>
-                        <th className="border-r border-gray-800 px-2.5 py-2 w-[21%]">Nama Barang</th>
-                        <th className="border-r border-gray-800 px-2.5 py-2 text-right whitespace-nowrap w-[8%]">
-                          Saldo Awal
-                        </th>
-                        <th className="border-r border-gray-800 px-2.5 py-2 text-right whitespace-nowrap w-[7%]">
-                          Masuk
-                        </th>
-                        <th className="border-r border-gray-800 px-2.5 py-2 text-right whitespace-nowrap w-[7%]">
-                          Keluar
-                        </th>
-                        <th className="border-r border-gray-800 px-2.5 py-2 text-right whitespace-nowrap w-[8%]">
-                          Saldo Akhir
-                        </th>
-                        <th className="px-2.5 py-2 w-[30%]">Keterangan</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-300">
-                      {previewReport.movements.length === 0 ? (
-                        <tr>
-                          <td colSpan={8} className="px-4 py-8 text-center text-gray-500">
-                            Tidak ada data mutasi barang pada periode dan filter ini.
-                          </td>
-                        </tr>
-                      ) : (
-                        previewReport.movements.map((mov) => {
-                          const qIn = parseFloat(mov.quantity_in);
-                          const qOut = parseFloat(mov.quantity_out);
-                          const ketWithLoc = previewReport.filters.warehouse_id
-                            ? mov.display_keterangan
-                            : `[${mov.location_code}] ${mov.display_keterangan}`;
-
-                          return (
-                            <tr key={mov.movement_id} className="border-b border-gray-300">
-                              <td className="border-r border-gray-300 px-2.5 py-1.5 whitespace-nowrap font-medium">
-                                {mov.movement_date_wib}
-                              </td>
-                              <td className="border-r border-gray-300 px-2.5 py-1.5 whitespace-nowrap font-mono text-[11px]">
-                                {mov.product_code}
-                              </td>
-                              <td className="border-r border-gray-300 px-2.5 py-1.5 font-semibold">
-                                {mov.product_name}{' '}
-                                <span className="text-[10px] font-normal text-gray-500">
-                                  ({mov.base_unit_code})
-                                </span>
-                              </td>
-                              <td className="border-r border-gray-300 px-2.5 py-1.5 text-right whitespace-nowrap">
-                                {formatQty(mov.balance_before)}
-                              </td>
-                              <td className="border-r border-gray-300 px-2.5 py-1.5 text-right whitespace-nowrap font-semibold">
-                                {qIn > 0 ? formatQty(mov.quantity_in) : '0'}
-                              </td>
-                              <td className="border-r border-gray-300 px-2.5 py-1.5 text-right whitespace-nowrap font-semibold">
-                                {qOut > 0 ? formatQty(mov.quantity_out) : '0'}
-                              </td>
-                              <td className="border-r border-gray-300 px-2.5 py-1.5 text-right whitespace-nowrap font-bold">
-                                {formatQty(mov.balance_after)}
-                              </td>
-                              <td className="px-2.5 py-1.5 text-[11px]">{ketWithLoc}</td>
+                  {previewMode === 'PARTITIONS' ? (
+                    /* 9-Column Partition Summary Table for Printing */
+                    (() => {
+                      const printablePartitions = previewReport.partition_summaries.filter((ps) => {
+                        if (partitionShelfTab === 'ALL') return true;
+                        if (partitionShelfTab === '__UNASSIGNED__') {
+                          return !(ps.storage_sublocation && ps.storage_sublocation.trim());
+                        }
+                        return (
+                          (ps.storage_sublocation || '').trim().toLowerCase() ===
+                          partitionShelfTab.toLowerCase()
+                        );
+                      });
+                      return (
+                        <table
+                          data-testid="partition-report-9col-table"
+                          className="oak-mutation-print-table w-full text-left text-xs border border-gray-800"
+                        >
+                          <thead>
+                            <tr className="bg-gray-100 border-b border-gray-800 text-[11px] font-extrabold text-gray-900">
+                              <th className="border-r border-gray-800 px-2.5 py-2 w-[15%]">Lokasi</th>
+                              <th className="border-r border-gray-800 px-2.5 py-2 w-[13%]">
+                                Tempat Penyimpanan
+                              </th>
+                              <th className="border-r border-gray-800 px-2.5 py-2 w-[11%]">Kode</th>
+                              <th className="border-r border-gray-800 px-2.5 py-2 w-[23%]">
+                                Nama Barang
+                              </th>
+                              <th className="border-r border-gray-800 px-2.5 py-2 text-right w-[8%]">
+                                Saldo Awal
+                              </th>
+                              <th className="border-r border-gray-800 px-2.5 py-2 text-right w-[8%]">
+                                Total Masuk
+                              </th>
+                              <th className="border-r border-gray-800 px-2.5 py-2 text-right w-[8%]">
+                                Total Keluar
+                              </th>
+                              <th className="border-r border-gray-800 px-2.5 py-2 text-right w-[8%]">
+                                Saldo Akhir
+                              </th>
+                              <th className="px-2.5 py-2 text-center w-[6%]">Satuan</th>
                             </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
+                          </thead>
+                          <tbody className="divide-y divide-gray-300">
+                            {printablePartitions.length === 0 ? (
+                              <tr>
+                                <td colSpan={9} className="px-4 py-8 text-center text-gray-500">
+                                  Tidak ada data ringkasan saldo partisi pada periode dan filter ini.
+                                </td>
+                              </tr>
+                            ) : (
+                              printablePartitions.map((ps) => (
+                                <tr
+                                  key={`${ps.product_id}-${ps.location_id}`}
+                                  className="border-b border-gray-300"
+                                >
+                                  <td className="border-r border-gray-300 px-2.5 py-1.5 font-medium">
+                                    {ps.location_code} ({ps.location_name})
+                                  </td>
+                                  <td className="border-r border-gray-300 px-2.5 py-1.5">
+                                    {ps.storage_sublocation || '-'}
+                                  </td>
+                                  <td className="border-r border-gray-300 px-2.5 py-1.5 font-mono text-[11px]">
+                                    {ps.product_code}
+                                  </td>
+                                  <td className="border-r border-gray-300 px-2.5 py-1.5 font-semibold">
+                                    {ps.product_name}
+                                  </td>
+                                  <td className="border-r border-gray-300 px-2.5 py-1.5 text-right tabular-nums">
+                                    {formatQty(ps.opening_balance)}
+                                  </td>
+                                  <td className="border-r border-gray-300 px-2.5 py-1.5 text-right font-semibold tabular-nums">
+                                    {parseFloat(ps.total_in) > 0 ? `+${formatQty(ps.total_in)}` : '0'}
+                                  </td>
+                                  <td className="border-r border-gray-300 px-2.5 py-1.5 text-right font-semibold tabular-nums">
+                                    {parseFloat(ps.total_out) > 0 ? `-${formatQty(ps.total_out)}` : '0'}
+                                  </td>
+                                  <td className="border-r border-gray-300 px-2.5 py-1.5 text-right font-bold tabular-nums">
+                                    {formatQty(ps.closing_balance)}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-center font-semibold text-[11px]">
+                                    {ps.base_unit_code}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      );
+                    })()
+                  ) : (
+                    /* 8-Column Canonical Movement Table */
+                    <table
+                      data-testid="mutation-report-8col-table"
+                      className="oak-mutation-print-table w-full text-left text-xs border border-gray-800"
+                    >
+                      <thead>
+                        <tr className="bg-gray-100 border-b border-gray-800 text-[11px] font-extrabold text-gray-900">
+                          <th className="border-r border-gray-800 px-2.5 py-2 whitespace-nowrap w-[9%]">Tgl</th>
+                          <th className="border-r border-gray-800 px-2.5 py-2 whitespace-nowrap w-[10%]">Kode</th>
+                          <th className="border-r border-gray-800 px-2.5 py-2 w-[21%]">Nama Barang</th>
+                          <th className="border-r border-gray-800 px-2.5 py-2 text-right whitespace-nowrap w-[8%]">
+                            Saldo Awal
+                          </th>
+                          <th className="border-r border-gray-800 px-2.5 py-2 text-right whitespace-nowrap w-[7%]">
+                            Masuk
+                          </th>
+                          <th className="border-r border-gray-800 px-2.5 py-2 text-right whitespace-nowrap w-[7%]">
+                            Keluar
+                          </th>
+                          <th className="border-r border-gray-800 px-2.5 py-2 text-right whitespace-nowrap w-[8%]">
+                            Saldo Akhir
+                          </th>
+                          <th className="px-2.5 py-2 w-[30%]">Keterangan</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-300">
+                        {previewReport.movements.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="px-4 py-8 text-center text-gray-500">
+                              Tidak ada data mutasi barang pada periode dan filter ini.
+                            </td>
+                          </tr>
+                        ) : (
+                          previewReport.movements.map((mov) => {
+                            const qIn = parseFloat(mov.quantity_in);
+                            const qOut = parseFloat(mov.quantity_out);
+                            const ketWithLoc = previewReport.filters.warehouse_id
+                              ? mov.display_keterangan
+                              : `[${mov.location_code}] ${mov.display_keterangan}`;
+
+                            return (
+                              <tr key={mov.movement_id} className="border-b border-gray-300">
+                                <td className="border-r border-gray-300 px-2.5 py-1.5 whitespace-nowrap font-medium">
+                                  {mov.movement_date_wib}
+                                </td>
+                                <td className="border-r border-gray-300 px-2.5 py-1.5 whitespace-nowrap font-mono text-[11px]">
+                                  {mov.product_code}
+                                </td>
+                                <td className="border-r border-gray-300 px-2.5 py-1.5 font-semibold">
+                                  {mov.product_name}{' '}
+                                  <span className="text-[10px] font-normal text-gray-500">
+                                    ({mov.base_unit_code})
+                                  </span>
+                                </td>
+                                <td className="border-r border-gray-300 px-2.5 py-1.5 text-right whitespace-nowrap">
+                                  {formatQty(mov.balance_before)}
+                                </td>
+                                <td className="border-r border-gray-300 px-2.5 py-1.5 text-right whitespace-nowrap font-semibold">
+                                  {qIn > 0 ? formatQty(mov.quantity_in) : '0'}
+                                </td>
+                                <td className="border-r border-gray-300 px-2.5 py-1.5 text-right whitespace-nowrap font-semibold">
+                                  {qOut > 0 ? formatQty(mov.quantity_out) : '0'}
+                                </td>
+                                <td className="border-r border-gray-300 px-2.5 py-1.5 text-right whitespace-nowrap font-bold">
+                                  {formatQty(mov.balance_after)}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-[11px]">{ketWithLoc}</td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  )}
 
                   {/* Summary Per Base Unit */}
                   {previewReport.totals_by_unit.length > 0 && (

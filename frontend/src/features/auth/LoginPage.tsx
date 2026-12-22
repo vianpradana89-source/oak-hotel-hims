@@ -98,7 +98,7 @@ export const LoginPage: React.FC = () => {
               letterSpacing: '0.05em',
             }}
           >
-            OAK TREE HOTEL
+            OAK HIMS
           </h1>
           <p
             style={{

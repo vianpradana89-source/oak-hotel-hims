@@ -25,7 +25,7 @@ export function nextQuickBookingOrdinaryAmount(input: {
   if (input.otaCollect || input.mode !== 'PAY_BILL') return 0;
   if (input.isOta && !input.touched) return 0;
   if (input.touched) return Math.min(input.amountPaid, input.grandTotal);
-  return input.amountPaid === 0 || input.amountPaid > input.grandTotal ? input.grandTotal : input.amountPaid;
+  return input.grandTotal;
 }
 
 function validAmount(value: number, positive: boolean): boolean {

@@ -21,6 +21,7 @@ export const DAILY_KPI_DRILLDOWN_TYPES = [
   'checkout',
   'dirty',
   'vacant_clean',
+  'available_rooms',
   'checkout_check',
   'maintenance',
 ] as const;
@@ -54,6 +55,7 @@ export interface DailyKpiResult {
   rooms: {
     dirty: number;
     vacant_clean: number;
+    available: number;
     maintenance_ooo_oos: number;
   };
   checkout_check: { pending: number };
@@ -121,6 +123,9 @@ export interface DailyKpiMaintenanceItem {
   room_status: string | null;
   from_room_status: boolean;
   from_operational_block: boolean;
+  from_blocking_finding?: boolean;
+  finding_label?: string | null;
+  finding_notes?: string | null;
   block_type: string | null;
 }
 
@@ -129,6 +134,15 @@ interface DailyKpiDrilldownBase {
   business_date: string;
   timezone: string;
   count: number;
+}
+
+export interface DailyKpiAvailableRoomTypeSummary {
+  room_type_id: number | null;
+  room_type_name: string;
+  available_count: number;
+  clean_count: number;
+  dirty_count: number;
+  rooms: DailyKpiRoomItem[];
 }
 
 export type DailyKpiDrilldownResult =
@@ -140,9 +154,19 @@ export type DailyKpiDrilldownResult =
       rooms: number;
     })
   | (DailyKpiDrilldownBase & { type: 'checkin'; items: DailyKpiStayItem[] })
-  | (DailyKpiDrilldownBase & { type: 'checkout'; items: DailyKpiStayItem[] })
+  | (DailyKpiDrilldownBase & {
+      type: 'checkout';
+      items: DailyKpiStayItem[];
+      checkout_check_items?: DailyKpiCheckoutCheckItem[];
+      checkout_check_pending?: number;
+    })
   | (DailyKpiDrilldownBase & { type: 'dirty'; items: DailyKpiRoomItem[] })
   | (DailyKpiDrilldownBase & { type: 'vacant_clean'; items: DailyKpiRoomItem[] })
+  | (DailyKpiDrilldownBase & {
+      type: 'available_rooms';
+      items: DailyKpiRoomItem[];
+      by_room_type: DailyKpiAvailableRoomTypeSummary[];
+    })
   | (DailyKpiDrilldownBase & { type: 'checkout_check'; items: DailyKpiCheckoutCheckItem[] })
   | (DailyKpiDrilldownBase & { type: 'maintenance'; items: DailyKpiMaintenanceItem[] });
 
@@ -181,6 +205,12 @@ const BLOCKED_ROOMS_CTE = `
     SELECT DISTINCT ar.id
     FROM active_rooms ar
     WHERE UPPER(ar.status) IN ('OUT_OF_ORDER', 'OUT_OF_SERVICE')
+      AND NOT EXISTS (
+        SELECT 1 FROM room_operational_blocks b_any
+        WHERE b_any.property_id = $1
+          AND b_any.room_id = ar.id
+          AND b_any.status = 'ACTIVE'
+      )
     UNION
     SELECT DISTINCT b.room_id
     FROM room_operational_blocks b
@@ -191,6 +221,15 @@ const BLOCKED_ROOMS_CTE = `
       AND b.start_date <= $2::date
       AND b.end_date > $2::date
       AND b.room_id IS NOT NULL
+    UNION
+    SELECT DISTINCT f.room_id
+    FROM housekeeping_task_findings f
+    JOIN active_rooms ar ON ar.id = f.room_id
+    LEFT JOIN housekeeping_finding_types ft ON ft.id = f.finding_type_id
+    WHERE f.property_id = $1
+      AND UPPER(f.status) IN ('OPEN', 'ACTIVE')
+      AND COALESCE(f.block_room_ready, ft.block_room_ready, FALSE) = TRUE
+      AND f.room_id IS NOT NULL
   )
 `;
 
@@ -430,6 +469,34 @@ export async function getDailyKpis(
       SELECT COUNT(*)::int AS pending
       FROM housekeeping_tasks t
       WHERE ${CHECKOUT_PENDING_PREDICATE('$4')}
+    ),
+    occupied_room_ids AS (
+      SELECT DISTINCT r.room_id AS id
+      FROM reservations r
+      JOIN bookings b ON b.id = r.booking_id
+      WHERE ${OCCUPANCY_PREDICATE}
+        AND r.room_id IS NOT NULL
+      UNION
+      SELECT ar.id
+      FROM active_rooms ar
+      WHERE $2::date = (NOW() AT TIME ZONE $3)::date
+        AND UPPER(ar.status) IN ('OCCUPIED_CLEAN', 'OCCUPIED_DIRTY')
+    ),
+    unassigned_occupied AS (
+      SELECT COUNT(*)::int AS cnt
+      FROM reservations r
+      JOIN bookings b ON b.id = r.booking_id
+      WHERE ${OCCUPANCY_PREDICATE}
+        AND r.room_id IS NULL
+    ),
+    available_rooms AS (
+      SELECT GREATEST(
+        0,
+        COUNT(*)::int - COALESCE((SELECT cnt FROM unassigned_occupied), 0)
+      ) AS available
+      FROM active_rooms ar
+      WHERE ar.id NOT IN (SELECT id FROM blocked_rooms WHERE id IS NOT NULL)
+        AND ar.id NOT IN (SELECT id FROM occupied_room_ids WHERE id IS NOT NULL)
     )
     SELECT
       (SELECT COUNT(*)::int FROM active_rooms) AS gross_active,
@@ -441,6 +508,7 @@ export async function getDailyKpis(
       (SELECT rooms FROM check_out_today) AS check_out_rooms,
       (SELECT COUNT(*)::int FROM active_rooms WHERE ${DIRTY_STATUS_PREDICATE}) AS dirty,
       (SELECT COUNT(*)::int FROM active_rooms WHERE ${VACANT_CLEAN_STATUS_PREDICATE}) AS vacant_clean,
+      (SELECT available FROM available_rooms) AS available_rooms,
       (SELECT pending FROM checkout_pending) AS checkout_pending
     `,
     kpiParams(propertyId, businessDate, timezone)
@@ -451,6 +519,7 @@ export async function getDailyKpis(
   const oooOosRooms = toCount(row.ooo_oos_rooms);
   const grossActive = toCount(row.gross_active);
   const sellableRooms = Math.max(0, grossActive - oooOosRooms);
+  const availableRooms = toCount(row.available_rooms);
 
   return {
     property_id: propertyId,
@@ -471,6 +540,7 @@ export async function getDailyKpis(
     rooms: {
       dirty: toCount(row.dirty),
       vacant_clean: toCount(row.vacant_clean),
+      available: availableRooms,
       maintenance_ooo_oos: oooOosRooms,
     },
     checkout_check: { pending: toCount(row.checkout_pending) },
@@ -588,22 +658,195 @@ export async function getDailyKpiDrilldown(
   }
 
   if (typeValue === 'checkout') {
-    const result = await client.query(
-      `
-      SELECT ${STAY_SELECT}, r.checked_in_at, r.checked_out_at
-      ${STAY_JOINS}
-      WHERE ${CHECK_OUT_TODAY_PREDICATE(checkedOutHotelDate)}
-      ORDER BY r.checked_out_at, r.id
-      `,
-      tzParams
-    );
+    const [result, chkResult] = await Promise.all([
+      client.query(
+        `
+        SELECT ${STAY_SELECT}, r.checked_in_at, r.checked_out_at
+        ${STAY_JOINS}
+        WHERE ${CHECK_OUT_TODAY_PREDICATE(checkedOutHotelDate)}
+        ORDER BY r.checked_out_at, r.id
+        `,
+        tzParams
+      ),
+      client.query(
+        `
+        SELECT
+          t.id AS task_id,
+          t.task_number,
+          t.status,
+          t.room_id,
+          rm.room_number,
+          rt.name AS room_type_name,
+          t.reservation_id,
+          COALESCE(res.guest_name, b.guest_name_snapshot) AS guest_name,
+          COALESCE(b.bid, res.booking_number) AS bid,
+          t.created_at
+        FROM housekeeping_tasks t
+        LEFT JOIN rooms rm ON rm.id = t.room_id
+        LEFT JOIN room_types rt ON rt.id = rm.room_type_id
+        LEFT JOIN reservations res ON res.id = t.reservation_id
+        LEFT JOIN bookings b ON b.id = res.booking_id
+        WHERE ${CHECKOUT_PENDING_PREDICATE('$2')}
+        ORDER BY t.created_at, t.id
+        `,
+        [propertyId, CHECKOUT_ROOM_CHECK_PENDING_STATUSES]
+      ),
+    ]);
     const items = result.rows.map((row) =>
       mapStayItem(row, {
         checked_in_at: asIso(row.checked_in_at),
         checked_out_at: asIso(row.checked_out_at),
       })
     );
-    return { ...base, type: 'checkout', count: items.length, items };
+    const checkoutCheckItems: DailyKpiCheckoutCheckItem[] = chkResult.rows.map((row) => ({
+      task_id: Number(row.task_id),
+      task_number: asText(row.task_number),
+      status: asText(row.status),
+      room_id: toNullableInt(row.room_id),
+      room_number: asText(row.room_number),
+      room_type_name: asText(row.room_type_name),
+      reservation_id: toNullableInt(row.reservation_id),
+      guest_name: asText(row.guest_name),
+      bid: asText(row.bid),
+      created_at: asIso(row.created_at),
+    }));
+    return {
+      ...base,
+      type: 'checkout',
+      count: items.length,
+      items,
+      checkout_check_items: checkoutCheckItems,
+      checkout_check_pending: checkoutCheckItems.length,
+    };
+  }
+
+  if (typeValue === 'available_rooms') {
+    const todayInTz = hotelDateFromInstant(new Date(), timezone);
+    const isTodayTarget = businessDate === todayInTz;
+
+    const [result, unassignedRes] = await Promise.all([
+      client.query(
+        `
+        WITH ${ACTIVE_ROOMS_CTE},
+        ${BLOCKED_ROOMS_CTE},
+        occupied_room_ids AS (
+          SELECT DISTINCT r.room_id AS id
+          FROM reservations r
+          JOIN bookings b ON b.id = r.booking_id
+          WHERE ${OCCUPANCY_PREDICATE}
+            AND r.room_id IS NOT NULL
+          UNION
+          SELECT ar.id
+          FROM active_rooms ar
+          WHERE $2::date = (NOW() AT TIME ZONE $3)::date
+            AND UPPER(ar.status) IN ('OCCUPIED_CLEAN', 'OCCUPIED_DIRTY')
+        )
+        SELECT
+          ar.id AS room_id,
+          rm.room_number,
+          rm.room_type_id,
+          COALESCE(rt.name, 'Lainnya') AS room_type_name,
+          COALESCE(rt.display_order, 9999) AS display_order,
+          ar.status
+        FROM active_rooms ar
+        JOIN rooms rm ON rm.id = ar.id
+        LEFT JOIN room_types rt ON rt.id = rm.room_type_id
+        WHERE ar.id NOT IN (SELECT id FROM blocked_rooms WHERE id IS NOT NULL)
+          AND ar.id NOT IN (SELECT id FROM occupied_room_ids WHERE id IS NOT NULL)
+        ORDER BY COALESCE(rt.display_order, 9999) ASC, COALESCE(rt.name, 'Lainnya') ASC, rm.room_number ASC, ar.id ASC
+        `,
+        tzParams
+      ),
+      client.query(
+        `
+        SELECT
+          r.booked_room_type_id_snapshot AS room_type_id,
+          COUNT(*)::int AS unassigned_cnt
+        FROM reservations r
+        JOIN bookings b ON b.id = r.booking_id
+        WHERE ${OCCUPANCY_PREDICATE}
+          AND r.room_id IS NULL
+          AND r.booked_room_type_id_snapshot IS NOT NULL
+        GROUP BY r.booked_room_type_id_snapshot
+        `,
+        dateParams
+      ),
+    ]);
+
+    const unassignedByType = new Map<number, number>();
+    for (const u of unassignedRes.rows) {
+      const rtId = toNullableInt(u.room_type_id);
+      if (rtId !== null) {
+        unassignedByType.set(rtId, toCount(u.unassigned_cnt));
+      }
+    }
+
+    const typeMap = new Map<string, DailyKpiAvailableRoomTypeSummary>();
+
+    for (const row of result.rows) {
+      const rtId = toNullableInt(row.room_type_id);
+      const rtName = asText(row.room_type_name) || 'Lainnya';
+      const key = `${rtId ?? 'null'}:${rtName}`;
+      if (!typeMap.has(key)) {
+        typeMap.set(key, {
+          room_type_id: rtId,
+          room_type_name: rtName,
+          available_count: 0,
+          clean_count: 0,
+          dirty_count: 0,
+          rooms: [],
+        });
+      }
+      const group = typeMap.get(key)!;
+      const effectiveStatus = isTodayTarget ? asText(row.status) : 'VACANT_CLEAN';
+      const roomItem: DailyKpiRoomItem = {
+        room_id: Number(row.room_id),
+        room_number: asText(row.room_number),
+        room_type_name: asText(row.room_type_name),
+        status: effectiveStatus,
+      };
+      const st = String(effectiveStatus || '').toUpperCase();
+      group.available_count += 1;
+      if (st === 'VACANT_CLEAN' || st === 'INSPECTED') {
+        group.clean_count += 1;
+      } else {
+        group.dirty_count += 1;
+      }
+      group.rooms.push(roomItem);
+    }
+
+    // Deduct any unassigned bookings on that date from the corresponding room type
+    const finalGroups: DailyKpiAvailableRoomTypeSummary[] = [];
+    const finalItems: DailyKpiRoomItem[] = [];
+    for (const grp of typeMap.values()) {
+      const unassigned = grp.room_type_id != null ? (unassignedByType.get(grp.room_type_id) || 0) : 0;
+      if (unassigned > 0 && grp.rooms.length > 0) {
+        const remainingRooms = grp.rooms.slice(0, Math.max(0, grp.rooms.length - unassigned));
+        let cleanCnt = 0;
+        let dirtyCnt = 0;
+        for (const rm of remainingRooms) {
+          const st = String(rm.status || '').toUpperCase();
+          if (st === 'VACANT_CLEAN' || st === 'INSPECTED') cleanCnt += 1;
+          else dirtyCnt += 1;
+        }
+        grp.rooms = remainingRooms;
+        grp.available_count = remainingRooms.length;
+        grp.clean_count = cleanCnt;
+        grp.dirty_count = dirtyCnt;
+      }
+      if (grp.available_count > 0) {
+        finalGroups.push(grp);
+        finalItems.push(...grp.rooms);
+      }
+    }
+
+    return {
+      ...base,
+      type: 'available_rooms',
+      count: finalItems.length,
+      items: finalItems,
+      by_room_type: finalGroups,
+    };
   }
 
   if (typeValue === 'dirty' || typeValue === 'vacant_clean') {
@@ -688,6 +931,20 @@ export async function getDailyKpiDrilldown(
         AND b.start_date <= $2::date
         AND b.end_date > $2::date
         AND b.room_id IS NOT NULL
+    ),
+    finding_blocked AS (
+      SELECT DISTINCT ON (f.room_id)
+        f.room_id AS id,
+        f.finding_type_label,
+        f.notes
+      FROM housekeeping_task_findings f
+      JOIN active_rooms ar ON ar.id = f.room_id
+      LEFT JOIN housekeeping_finding_types ft ON ft.id = f.finding_type_id
+      WHERE f.property_id = $1
+        AND UPPER(f.status) IN ('OPEN', 'ACTIVE')
+        AND COALESCE(f.block_room_ready, ft.block_room_ready, FALSE) = TRUE
+        AND f.room_id IS NOT NULL
+      ORDER BY f.room_id, f.id DESC
     )
     SELECT
       ar.id AS room_id,
@@ -696,6 +953,9 @@ export async function getDailyKpiDrilldown(
       ar.status AS room_status,
       EXISTS (SELECT 1 FROM status_blocked sb WHERE sb.id = ar.id) AS from_room_status,
       EXISTS (SELECT 1 FROM op_blocked ob WHERE ob.id = ar.id) AS from_operational_block,
+      EXISTS (SELECT 1 FROM finding_blocked fb WHERE fb.id = ar.id) AS from_blocking_finding,
+      (SELECT fb.finding_type_label FROM finding_blocked fb WHERE fb.id = ar.id LIMIT 1) AS finding_label,
+      (SELECT fb.notes FROM finding_blocked fb WHERE fb.id = ar.id LIMIT 1) AS finding_notes,
       (SELECT ob.block_type FROM op_blocked ob WHERE ob.id = ar.id ORDER BY ob.block_type LIMIT 1) AS block_type
     FROM blocked_rooms br
     JOIN active_rooms ar ON ar.id = br.id
@@ -712,6 +972,9 @@ export async function getDailyKpiDrilldown(
     room_status: asText(row.room_status),
     from_room_status: asBool(row.from_room_status),
     from_operational_block: asBool(row.from_operational_block),
+    from_blocking_finding: asBool(row.from_blocking_finding),
+    finding_label: asText(row.finding_label),
+    finding_notes: asText(row.finding_notes),
     block_type: asText(row.block_type),
   }));
   return { ...base, type: 'maintenance', count: items.length, items };

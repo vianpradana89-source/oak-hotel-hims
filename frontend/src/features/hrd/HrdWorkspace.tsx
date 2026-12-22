@@ -41,6 +41,11 @@ interface HrEmployee {
   account_status?: string | null;
   user_is_active?: boolean | null;
   has_face_photo?: boolean;
+  complimentary_quota_enabled?: boolean;
+  complimentary_quota_limit?: number;
+  complimentary_pin?: string | null;
+  complimentary_quota_used?: number;
+  complimentary_quota_remaining?: number;
   created_at?: string;
   updated_at?: string;
 }
@@ -85,6 +90,21 @@ interface DiagnosisData {
   mismatch_reasons: string[];
 }
 
+
+interface ComplimentaryUsageItem {
+  id: number;
+  pos_order_id: number | null;
+  order_number: string | null;
+  order_status: string | null;
+  amount: number;
+  category: string;
+  guest_name_or_note: string | null;
+  usage_month: string;
+  status: 'ACTIVE' | 'CANCELLED';
+  created_at: string;
+  items?: Array<{ name: string; quantity: number; price: number }>;
+}
+
 interface HrdWorkspaceProps {
   propertyId: number;
   propertyName?: string;
@@ -124,7 +144,7 @@ const formatDateDisplay = (dateStr?: string | null): string => {
   return String(dateStr);
 };
 
-export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, propertyName, onPermissionsUpdated }) => {
+export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, onPermissionsUpdated }) => {
   const [activeTab, setActiveTab] = useState<'EMPLOYEES' | 'DEPARTMENTS_POSITIONS' | 'ROLES_PERMISSIONS' | 'JADWAL_KERJA' | 'DATA_TEST'>('EMPLOYEES');
   const [employees, setEmployees] = useState<HrEmployee[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
@@ -132,9 +152,31 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
   const [dynamicRoles, setDynamicRoles] = useState<DynamicRole[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [departmentFilter, setDepartmentFilter] = useState<string>('ALL');
   const [showAddModal, setShowAddModal] = useState(false);
 
   const [editingEmployee, setEditingEmployee] = useState<HrEmployee | null>(null);
+  const [complimentaryUsages, setComplimentaryUsages] = useState<ComplimentaryUsageItem[]>([]);
+  const [loadingComplimentaryUsages, setLoadingComplimentaryUsages] = useState(false);
+  const [showUsagesDropdown, setShowUsagesDropdown] = useState(true);
+
+  const loadComplimentaryUsages = async (employeeId: number) => {
+    try {
+      setLoadingComplimentaryUsages(true);
+      const res = await fetch(`/api/hrd/employees/${employeeId}/complimentary-usages?property_id=${propertyId}`, {
+        headers: getAuthHeaders(),
+      });
+      const data = await res.json();
+      if (data.status === 'OK' && Array.isArray(data.data)) {
+        setComplimentaryUsages(data.data);
+      }
+    } catch (err) {
+      console.error('Failed to load complimentary usages', err);
+    } finally {
+      setLoadingComplimentaryUsages(false);
+    }
+  };
+
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
 
@@ -152,7 +194,10 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
     access_type: 'PMS_STAFF' as 'PMS_STAFF' | 'MANAGER' | 'MOBILE_ONLY' | 'ADMIN',
     hire_date: getTodayCalendarDate(),
     create_login_account: true,
-    is_active: true
+    is_active: true,
+    complimentary_quota_enabled: false,
+    complimentary_quota_limit: 0,
+    complimentary_pin: ''
   });
 
   // One-time credential modal state
@@ -210,7 +255,7 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
     setHardDeleting(true);
     setHardDeleteError(null);
     try {
-      const res = await fetch(`/api/hrd/employees/${hardDeleteTarget.id}/hard-delete?property_id=${propertyId}`, {
+      const res = await fetch(`/api/hrd/employees/${hardDeleteTarget.id}/hard-delete?property_id=${propertyId}&cascade=true`, {
         method: 'DELETE',
         headers: getAuthHeaders()
       });
@@ -305,7 +350,10 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
       access_type: 'PMS_STAFF',
       hire_date: getTodayCalendarDate(),
       create_login_account: true,
-      is_active: true
+      is_active: true,
+      complimentary_quota_enabled: false,
+      complimentary_quota_limit: 0,
+      complimentary_pin: ''
     });
     setEditingEmployee(null);
     setShowAddModal(true);
@@ -332,9 +380,16 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
       access_type: (emp.access_type as any) || 'PMS_STAFF',
       hire_date: toCalendarDateInput(emp.hire_date),
       create_login_account: false,
-      is_active: emp.is_active !== false
+      is_active: emp.is_active !== false,
+      complimentary_quota_enabled: !!emp.complimentary_quota_enabled,
+      complimentary_quota_limit: Number(emp.complimentary_quota_limit || 0),
+      complimentary_pin: emp.complimentary_pin || ''
     });
     setEditingEmployee(emp);
+    setComplimentaryUsages([]);
+    if (emp.complimentary_quota_enabled || (emp.complimentary_quota_used && emp.complimentary_quota_used > 0)) {
+      loadComplimentaryUsages(emp.id);
+    }
     setShowAddModal(true);
   };
 
@@ -365,7 +420,10 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
             role: selectedRole?.name || formPayload.role,
             access_type: formPayload.access_type,
             hire_date: safeHireDate,
-            is_active: formPayload.is_active
+            is_active: formPayload.is_active,
+            complimentary_quota_enabled: formPayload.complimentary_quota_enabled,
+            complimentary_quota_limit: Number(formPayload.complimentary_quota_limit) || 0,
+            complimentary_pin: formPayload.complimentary_pin || null
           })
         });
         const data = await res.json();
@@ -390,7 +448,10 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
             role: selectedRole?.name || formPayload.role,
             access_type: formPayload.access_type,
             hire_date: safeHireDate,
-            create_login_account: formPayload.create_login_account
+            create_login_account: formPayload.create_login_account,
+            complimentary_quota_enabled: formPayload.complimentary_quota_enabled,
+            complimentary_quota_limit: Number(formPayload.complimentary_quota_limit) || 0,
+            complimentary_pin: formPayload.complimentary_pin || null
           })
         });
         const data = await res.json();
@@ -832,6 +893,10 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
   const archiveEmployeesList = employees.filter(emp => emp.is_active === false || emp.status !== 'ACTIVE');
 
   const displayedEmployees = (employeeScopeTab === 'ACTIVE' ? activeEmployeesList : archiveEmployeesList).filter(emp => {
+    if (departmentFilter !== 'ALL') {
+      const empDept = emp.department || '';
+      if (empDept.toLowerCase() !== departmentFilter.toLowerCase()) return false;
+    }
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase();
     const fullName = (emp.full_name || `${emp.first_name || ''} ${emp.last_name || ''}`).toLowerCase();
@@ -846,18 +911,20 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
     <div className="space-y-6">
       {/* Header Banner */}
       <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-[#1b4332]/10 text-[#1b4332] border border-[#1b4332]/20">
-              DEPARTEMEN
-            </span>
-            <h1 className="text-xl font-bold font-serif text-slate-900">
-              HRD — Manajemen Karyawan & Hak Akses
-            </h1>
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z" />
+            </svg>
           </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Pengelolaan identitas staf, peran otorisasi, dan pembuatan akun login untuk properti {propertyName || 'OAK Hotel'}.
-          </p>
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 leading-tight">
+              HRD &amp; Hak Akses
+            </h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Pengelolaan identitas staf, departemen, jadwal kerja, dan otorisasi hak akses pengguna.
+            </p>
+          </div>
         </div>
 
         {activeTab === 'EMPLOYEES' && (
@@ -1025,21 +1092,33 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
           </div>
 
           <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden">
-            {/* Search Bar */}
-            <div className="p-4 border-b border-slate-100 flex items-center justify-between gap-4">
-              <div className="relative flex-1 max-w-sm">
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Cari karyawan berdasarkan nama, role, atau email..."
-                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#1b4332]"
-                />
-                <svg className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                </svg>
+            {/* Search Bar & Department Filter */}
+            <div className="p-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 flex-1 max-w-xl">
+                <div className="relative flex-1">
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Cari karyawan berdasarkan nama, role, atau email..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#1b4332]"
+                  />
+                  <svg className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                  </svg>
+                </div>
+                <select
+                  value={departmentFilter}
+                  onChange={(e) => setDepartmentFilter(e.target.value)}
+                  className="py-2 px-3 rounded-xl border border-slate-200 text-xs bg-white text-slate-700 font-medium focus:outline-none focus:ring-2 focus:ring-[#1b4332] shrink-0"
+                >
+                  <option value="ALL">Semua Departemen</option>
+                  {departments.map((dept) => (
+                    <option key={dept.id} value={dept.name}>{dept.name}</option>
+                  ))}
+                </select>
               </div>
-              <span className="text-xs text-slate-500 font-medium">
+              <span className="text-xs text-slate-500 font-medium shrink-0">
                 Total: <strong>{displayedEmployees.length}</strong> Karyawan
               </span>
             </div>
@@ -1109,7 +1188,20 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
                             </span>
                           </td>
                           <td className="py-3 px-3 text-slate-600 font-medium break-words">
-                            {emp.department || 'Front Office'}
+                            <div>{emp.department || 'Front Office'}</div>
+                            {emp.complimentary_quota_enabled && (
+                              <div className="mt-1">
+                                <span
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200"
+                                  title={`Batas: Rp ${Number(emp.complimentary_quota_limit || 0).toLocaleString('id-ID')} | Terpakai: Rp ${Number(emp.complimentary_quota_used || 0).toLocaleString('id-ID')}`}
+                                >
+                                  <span>🎁 Kuota:</span>
+                                  <span className="font-bold">
+                                    Rp {Number(emp.complimentary_quota_remaining ?? emp.complimentary_quota_limit ?? 0).toLocaleString('id-ID')}
+                                  </span>
+                                </span>
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-3 text-center">
                             {getAccountStatusBadge(emp)}
@@ -1451,6 +1543,155 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
                   )}
                 </div>
               )}
+
+              {/* Otorisasi Kuota Komplimentari POS */}
+              <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-xl space-y-2.5">
+                <label className="flex items-center gap-2 cursor-pointer font-bold text-amber-900">
+                  <input
+                    type="checkbox"
+                    checked={formPayload.complimentary_quota_enabled}
+                    onChange={(e) => setFormPayload(p => ({ ...p, complimentary_quota_enabled: e.target.checked }))}
+                    className="rounded border-amber-300 text-amber-800 focus:ring-amber-500"
+                  />
+                  <span>🎁 Kuota Komplimentari POS (F&B / Resto)</span>
+                </label>
+                <p className="text-[11px] text-amber-800/80 pl-6 leading-relaxed">
+                  Izinkan karyawan memberikan otorisasi pesanan komplimentari (100% Free) di kasir POS dengan batas kuota nominal bulanan. Kuota akan otomatis reset setiap tanggal 1 awal bulan.
+                </p>
+
+                {formPayload.complimentary_quota_enabled && (
+                  <div className="space-y-2 pl-6 pt-1 border-t border-amber-200/60">
+                    <div>
+                      <label className="block text-[11px] text-amber-900 font-bold mb-1">
+                        Batas Kuota Bulanan (Rp):
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="50000"
+                        value={formPayload.complimentary_quota_limit}
+                        onChange={(e) => setFormPayload(p => ({ ...p, complimentary_quota_limit: Number(e.target.value) }))}
+                        placeholder="Contoh: 500000 atau 1000000"
+                        className="w-full p-2 rounded-lg border border-amber-300 bg-white text-slate-900 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-amber-900 font-bold mb-1">
+                        PIN Otorisasi Kasir (4–6 Angka):
+                      </label>
+                      <input
+                        type="password"
+                        maxLength={6}
+                        value={formPayload.complimentary_pin}
+                        onChange={(e) => setFormPayload(p => ({ ...p, complimentary_pin: e.target.value }))}
+                        placeholder="Contoh: 123456"
+                        className="w-full p-2 rounded-lg border border-amber-300 bg-white text-slate-900 text-xs tracking-widest font-mono focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                      <p className="text-[10px] text-amber-700 mt-0.5">
+                        PIN ini harus dimasukkan kasir saat pesanan dibebankan ke kuota karyawan ini.
+                      </p>
+                    </div>
+
+                    {editingEmployee && (
+                      <div className="space-y-2">
+                        <div className="p-2 rounded bg-amber-100/70 border border-amber-300 text-[11px] text-amber-900 space-y-0.5 font-medium">
+                          <div className="flex justify-between">
+                            <span>Terpakai Bulan Ini:</span>
+                            <strong>Rp {Number(editingEmployee.complimentary_quota_used || 0).toLocaleString('id-ID')}</strong>
+                          </div>
+                          <div className="flex justify-between">
+                            <span>Sisa Kuota Bulan Ini:</span>
+                            <strong className={Number(editingEmployee.complimentary_quota_remaining || 0) <= 0 ? 'text-red-700' : 'text-emerald-800'}>
+                              Rp {Number(editingEmployee.complimentary_quota_remaining ?? formPayload.complimentary_quota_limit).toLocaleString('id-ID')}
+                            </strong>
+                          </div>
+                        </div>
+
+                        {/* Rincian Pemakaian Transaksi Bulan Ini */}
+                        <div className="rounded-lg border border-amber-200 bg-white/95 overflow-hidden shadow-xs">
+                          <button
+                            type="button"
+                            onClick={() => setShowUsagesDropdown(!showUsagesDropdown)}
+                            className="w-full px-2.5 py-1.5 flex items-center justify-between text-[11px] font-bold text-amber-900 bg-amber-50 hover:bg-amber-100/80 transition cursor-pointer"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <span>📋 Rincian Transaksi Bulan Ini</span>
+                              <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-amber-200 text-amber-900 font-semibold">
+                                {complimentaryUsages.length}
+                              </span>
+                            </span>
+                            <span className="text-amber-700 text-xs">
+                              {showUsagesDropdown ? '▲ Tutup' : '▼ Lihat'}
+                            </span>
+                          </button>
+
+                          {showUsagesDropdown && (
+                            <div className="p-2 max-h-48 overflow-y-auto space-y-2 text-[11px]">
+                              {loadingComplimentaryUsages ? (
+                                <p className="text-stone-500 italic text-center py-2 text-[10px]">Memuat rincian transaksi...</p>
+                              ) : complimentaryUsages.length === 0 ? (
+                                <p className="text-stone-400 italic text-center py-2 text-[10px]">Belum ada transaksi komplimentari tercatat bulan ini.</p>
+                              ) : (
+                                complimentaryUsages.map(usage => {
+                                  const isCancelled = usage.status === 'CANCELLED' || usage.order_status === 'VOIDED' || usage.order_status === 'CANCELLED';
+                                  const formattedDate = usage.created_at ? new Date(usage.created_at).toLocaleString('id-ID', {
+                                    day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit'
+                                  }) : '-';
+
+                                  return (
+                                    <div
+                                      key={usage.id}
+                                      className={`p-2 rounded border transition ${
+                                        isCancelled
+                                          ? 'bg-stone-50/90 border-stone-200 text-stone-400'
+                                          : 'bg-amber-50/40 border-amber-200/80 text-stone-800'
+                                      }`}
+                                    >
+                                      <div className="flex items-start justify-between gap-1">
+                                        <div>
+                                          <div className="flex items-center gap-1.5">
+                                            <span className={`font-mono font-bold text-[10px] ${isCancelled ? 'line-through text-stone-400' : 'text-stone-800'}`}>
+                                              {usage.order_number || `POS-#${usage.pos_order_id}`}
+                                            </span>
+                                            {isCancelled ? (
+                                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-stone-200 text-stone-600">
+                                                Dibatalkan (Saldo Kembali)
+                                              </span>
+                                            ) : (
+                                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800">
+                                                Aktif
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="text-[10px] text-stone-500 mt-0.5">
+                                            {formattedDate} • {usage.category || 'Operasional'}
+                                            {usage.guest_name_or_note && ` • ${usage.guest_name_or_note}`}
+                                          </div>
+                                          {usage.items && usage.items.length > 0 && (
+                                            <div className="text-[9.5px] text-stone-500 italic mt-0.5">
+                                              Item: {usage.items.map(it => `${it.name} (${it.quantity}x)`).join(', ')}
+                                            </div>
+                                          )}
+                                        </div>
+                                        <div className="text-right shrink-0">
+                                          <span className={`font-bold ${isCancelled ? 'line-through text-stone-400' : 'text-stone-900'}`}>
+                                            Rp {usage.amount.toLocaleString('id-ID')}
+                                          </span>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
               <div className="pt-3 border-t border-slate-200 flex gap-2">
                 <button
@@ -1997,7 +2238,7 @@ export const HrdWorkspace: React.FC<HrdWorkspaceProps> = ({ propertyId, property
             </div>
 
             <p className="text-xs text-slate-600">
-              Yakin ingin menghapus data ini? Data akan dihapus permanen.
+              Yakin ingin menghapus karyawan <strong>{hardDeleteTarget.full_name || hardDeleteTarget.employee_code}</strong>? Data karyawan beserta riwayat jadwal kerja dan absensi terkait akan dihapus permanen.
             </p>
 
             {hardDeleteError && (

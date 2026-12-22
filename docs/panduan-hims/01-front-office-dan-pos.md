@@ -62,15 +62,17 @@ Pembuatan reservasi baru dilakukan dari menu **Kalender & Kamar** dengan menekan
    * Pilih **Nomor Kamar Fisik** (atau biarkan otomatis dipilihkan sistem jika kamar akan ditetapkan nanti).
    * Tentukan jumlah tamu (**Dewasa** dan **Anak**).
    * Pilih **Paket Tarif (Rate Plan)** (misalnya: *Room Only*, *Room with Breakfast / - BF*). Harga kamar per malam akan terisi otomatis, dan nominal **Jumlah Dibayar** otomatis menyesuaikan mengikuti **Grand Total** selama belum diubah manual sehingga **Sisa Tagihan** tetap **Rp 0**.
-   * **Khusus Paket Kamar Dengan Sarapan (`With Breakfast / - BF`)**:
-     * Saat memilih Rate Plan yang menyertakan sarapan (`- BF` / `WB`), kotak **Pilihan Menu Paket Sarapan (With Breakfast)** otomatis muncul tepat di bawah pilihan Rate Plan.
+   * **Khusus Paket Kamar Dengan Sarapan (`With Breakfast / - BF`) & Tambahan Menu Breakfast (`Room Only` / `Day Use`)**:
+     * Saat memilih Rate Plan yang menyertakan sarapan (`- BF` / `WB`), kotak **Pilihan Menu Paket Sarapan (With Breakfast)** otomatis muncul tepat di bawah pilihan Rate Plan untuk jatah pax gratis kamar.
+     * Untuk reservasi **Room Only** maupun **Day Use**, kotak **Menu Breakfast** tetap tersedia di bawah Rate Plan dengan tombol **`Extra Adult (40k)`** dan **`Child (30k)`** sehingga tamu dapat memesan tambahan paket sarapan berbayar lengkap dengan pilihan menu makan dan minumnya.
      * Pilih kombinasi menu sarapan sesuai pesanan masing-masing tamu (contoh: Tamu A memilih `BF NASI GORENG + BF OMELET + BF POTONGAN BUAH`, Tamu B memilih `BF BAKMI GORENG + BF OMELET + BF POTONGAN BUAH`) menggunakan tombol **Paket Cepat** atau tombol **`+` / `-`** per menu.
      * Pilihan menu sarapan juga dapat dipilih atau diperbarui saat tamu Check-In melalui **Laci Detail Reservasi** (tombol **Simpan Menu Sarapan**) maupun melalui **Edit Reservasi**.
 5. **Tambahkan Layanan Tambahan (Stay Charge) jika diperlukan**:
    * Jika tamu meminta layanan ekstra, klik tombol tambah biaya tambahan, lalu pilih layanan yang diinginkan:
      * *Extra Bed* (Tempat tidur tambahan)
      * *Breakfast Tambahan*
-     * *Early Check-In* / *Late Check-Out*
+     * *Early Check-In* / *Late Check-Out* / *Extra Hours Day Use*
+   * Pada kotak **Ringkasan Finansial** di panel kanan, setiap layanan tambahan akan langsung ditampilkan nama layanannya satu per satu beserta nominalnya tepat di bawah harga sewa kamar sebelum baris **Gross Total**, sehingga rincian biaya terbaca lurus dan jelas.
 6. **Rincian Pembayaran Awal / Deposit Jaminan**:
    * **Belum Bayar (Bayar Nanti saat Check-in)**: Pilih opsi ini jika tamu belum memberikan uang muka.
    * **Uang Muka (Deposit Sebagian)**: Masukkan jumlah uang deposit yang dibayarkan dan pilih metode bayar (Tunai, Transfer Bank, EDC, QRIS).
@@ -227,6 +229,41 @@ Sistem dilengkapi alarm audio canggih (*reception chime* Ding-Dong-Ding) untuk m
    * **Di Pop-up Pesanan Kamar**: Staf dapat mengklik ikon speaker di pojok kanan atas pop-up notifikasi untuk membuka laci pengaturan volume dan frekuensi secara instan.
 6. **Penyimpanan Lokal Mandiri**: Pengaturan suara tersimpan otomatis di perangkat/browser staf (*local storage*) sehingga setiap komputer kerja dapat memiliki setelan volume yang disesuaikan dengan kondisi ruangannya masing-masing.
 
+#### 6.4 Pemesanan Mandiri Meja & Area Restoran (Table QR Dine-In):
+Selain pemesanan dari kamar, OAK HIMS menyediakan portal pemesanan mandiri untuk meja restoran, gazebo, area kolam (*poolside*), dan area publik lainnya:
+1. **Akses Langsung Tanpa Perlu Check-In Kamar**:
+   * Berbeda dengan QR Kamar yang mewajibkan status kamar *CHECKED IN*, QR Meja dan Area dapat langsung dipindai oleh siapa saja (baik tamu *walk-in* restoran maupun tamu hotel yang sedang bersantai di area publik).
+2. **Pengelolaan Meja di Tab "QR Meja & Area"**:
+   * Buka modul **DOKU** → klik tab **QR Meja & Area**.
+   * Staf dapat melihat daftar seluruh meja makan, gazebo, dan spot bersantai yang terdaftar beserta status aktif/nonaktif, area lokasi, dan kapasitas kursi.
+   * Tombol **+ Tambah Meja / Spot**: Daftarkan meja atau area baru dengan menentukan nama meja (misal: `Meja 09`, `Gazebo 03`), area lokasi, dan kapasitas kursi.
+   * Tombol **Cetak QR**: Mencetak kartu akrilik meja (*tent card standee*) dengan logo OAK, nomor meja, dan panduan pemesanan tamu.
+   * Tombol **Regenerate QR**: Membuat ulang kode QR jika kartu akrilik lama hilang atau ingin diperbarui kodenya.
+3. **Alur Pemesanan Tamu di Meja**:
+   * Tamu memindai kode QR akrilik di mejanya menggunakan kamera smartphone.
+   * Halaman web pemesanan OAK Restaurant langsung terbuka dengan lencana identitas meja (contoh: *Meja 05 - Restoran Indoor*).
+   * Tamu menjelajahi katalog menu, memilih hidangan atau minuman, dan membuka keranjang pesanan.
+4. **Formulir Identitas Pemesan**:
+   * **Nama Pemesan / Panggilan**: Kolam nama opsional (contoh: *"Bpk. Hendra"*).
+   * **Nomor WhatsApp (WAJIB DIISI)**: Kolom nomor telepon WhatsApp wajib diisi (minimal 5 digit) sebagai identifikasi pesanan dan bukti struk digital.
+   * **Catatan untuk Dapur**: Kolom opsional untuk instruksi khusus hidangan (contoh: *"Pedas sedang, es dipisah"*).
+5. **Pilihan Metode Pembayaran di Meja / Area**:
+   * **Bayar Sekarang via QRIS (Opsi Baku / Default No. 1)**: Tamu membayar langsung di awal secara instan menggunakan QRIS dari aplikasi mobile banking atau e-wallet (BCA, Mandiri, GoPay, OVO, ShopeePay, DANA, dll). Pesanan otomatis terverifikasi lunas oleh sistem DOKU dan langsung diteruskan ke kasir serta dapur untuk diproses.
+   * **Bayar Nanti di Kasir Restoran (Opsi No. 2)**: Tamu memilih untuk membayar langsung di kasir fisik restoran. Pesanan masuk ke sistem kasir dengan status **MENUNGGU KASIR** (kuning).
+   *(Catatan: Opsi tagihkan ke kamar sengaja ditiadakan pada QR meja umum demi keamanan dan mencegah sengketa tagihan antar-tamu).*
+
+6. **Pengamanan Anti-Spam Pesanan Belum Bayar (Invarian Meja & Kamar)**:
+   * Sama seperti aturan pada QR Kamar, portal pemesanan QR Meja & Area secara otomatis mengunci pembuatan pesanan baru jika masih ada pesanan sebelumnya yang berstatus belum lunas (*MENUNGGU KASIR* atau *PENDING QRIS*).
+   * Tamu diarahkan untuk menyelesaikan pembayaran pesanan yang sedang berjalan terlebih dahulu atau menunggu pesanan tersebut diproses oleh kasir sebelum dapat membuat pesanan tambahan baru.
+
+7. **Alur Operasional Kasir Restoran untuk Opsi "Bayar di Kasir" (Opsi 1 Terverifikasi)**:
+   * **Langkah 1 (Notifikasi Pesanan Masuk)**: Pop-up pesanan muncul di layar kasir dengan lencana kuning **MENUNGGU BAYAR KASIR • KASIR RESTORAN** dan baris total tagihan bertuliskan **Total Tagihan (Belum Lunas)**.
+   * **Langkah 2 (Penerimaan Pembayaran Fisik)**: Tamu mendatangi meja kasir untuk membayar tunai, kartu debit/kredit EDC hotel, atau QRIS kasir.
+   * **Langkah 3 (Konfirmasi & Teruskan ke Dapur)**: Setelah uang diterima, kasir menekan tombol hijau **Terima Pembayaran di Kasir & Buat Pesanan**.
+   * **Langkah 4 (Status Lunas Kasir & Cetak Struk)**: Sistem seketika memperbarui status pesanan menjadi **LUNAS KASIR** (hijau), baris total berubah menjadi **Total Dibayar (LUNAS KASIR)**, pesanan terbit di dapur untuk dimasak, dan kasir dapat mencetak struk bertanda **LUNAS (DIBAYAR DI KASIR)**.
+   * **Langkah 5 (Pengantaran Hidangan)**: Setelah hidangan selesai diantar oleh pramusaji ke meja tamu, kasir menekan tombol **Pesanan Sudah Diantar ke [Nama Meja]** untuk menyelesaikan alur.
+   * **Pencatatan di Workspace DOKU**: Transaksi bayar kasir tercatat dengan metode **KASIR** dan status **MENUNGGU KASIR** atau **LUNAS KASIR**. Transaksi ini otomatis dipisahkan dari rekonsiliasi pencairan bank DOKU (*Settlement*) sehingga saldo bank DOKU tetap 100% akurat sesuai transferan riil payment gateway.
+
 ---
 
 ### 7. Alur Kerja 5: Proses Check-Out, Pemeriksaan Kamar Pre-Checkout & Pelunasan
@@ -253,7 +290,11 @@ Saat tamu menyatakan hendak check-out di meja resepsionis, lakukan langkah-langk
      * **Tagihkan ke Folio**: Memasukkan total biaya minibar ke dalam total tagihan akhir kamar tamu.
      * **Potong Deposit**: Memotong langsung dari uang deposit jaminan yang telah dititipkan tamu di awal check-in.
      * **Bayar Langsung**: Tamu membayar minibar secara tunai terpisah di meja resepsionis.
-   * Klik tombol konfirmasi untuk membukukan penjualan minibar.
+   * Klik tombol konfirmasi untuk membukukan penjualan minibar dan otomatis memotong persediaan stok Gudang HKP.
+   * **Cetak Struk Thermal Konsumsi Minibar**:
+     * Begitu konfirmasi berhasil, sistem otomatis membuka jendela pratinjau **Cetak Struk Minibar** format printer thermal (tersedia pilihan lebar 58mm dan 80mm).
+     * Struk memuat identitas hotel, logo, nomor kamar, nama tamu, rincian produk minibar, total rupiah, dan status pelunasan (baik dipotong dari Deposit, dibayar langsung di FO, maupun dibebankan ke Folio Kamar) dengan format ringkas tanpa kolom tanda tangan untuk efisiensi operasional.
+     * Jika tamu atau resepsionis membutuhkan struk fisik sewaktu-waktu, klik tombol **Cetak Struk** yang terdapat pada kartu hijau konfirmasi minibar.
 
 #### Langkah 3: Pelunasan Sisa Tagihan & Pengembalian Deposit
 1. Periksa kotak ringkasan keuangan pada laci reservasi:
@@ -261,17 +302,37 @@ Saat tamu menyatakan hendak check-out di meja resepsionis, lakukan langkah-langk
    * **Total Pembayaran / Deposit Diterima**: Total uang yang sudah disetorkan tamu sebelumnya.
    * **Sisa Tagihan (Balance)**: Jumlah kekurangan yang wajib dilunasi tamu saat ini.
 2. Jika masih terdapat sisa tagihan:
-   * Klik tombol **Pelunasan / Bayar Tagihan**.
-   * Pilih metode pembayaran: **Tunai (CASH)**, **Kartu Debit / Kredit (EDC)**, **Transfer Bank**, atau **QRIS**.
+   * Klik tombol **Catat Pembayaran** pada tab **Pembayaran**.
+   * **Khusus Reservasi Grup (Multi-Kamar)**:
+     * Di bagian atas tab **Pembayaran** dan **Edit Reservasi**, tersedia kotak **Ringkasan Tagihan Seluruh Grup** yang menampilkan *Total Tagihan Grup*, *Total Dibayar Grup*, dan *Sisa Tagihan Grup*.
+     * Pada bagian **+ Catat Pembayaran Baru**, Anda dapat memilih mode **Kamar Ini** (melunasi kamar yang sedang dibuka saja) atau **Seluruh Grup** (melunasi sisa tagihan seluruh kamar aktif dalam grup sekaligus cukup dengan 1 kali unggah bukti transaksi).
+   * Pilih metode pembayaran: **Tunai (Cash)**, **Transfer Bank**, **QRIS / E-Wallet**, **Kartu Debit**, atau **Kartu Kredit**.
    * Masukkan nominal dan simpan pembayaran.
-3. Jika tamu memiliki sisa deposit jaminan yang belum terpakai:
-   * Klik tombol **Kembalikan Deposit (Refund)**.
-   * Serahkan uang tunai jaminan kepada tamu dan simpan bukti pengembalian di sistem.
+3. Jika tamu menitipkan uang muka tambahan (cicilan DP grup) atau jaminan:
+   * Buka tab **Jaminan**, klik **+ Tambah Jaminan**, lalu pilih **Uang Muka / DP** (dapat digunakan memotong tagihan kamar/grup melalui tombol **Gunakan Deposit Grup ke Tagihan**) atau **Jaminan (Security Deposit)** (titipan jaminan yang dikembalikan saat check-out).
+   * Jika tamu memiliki sisa deposit yang belum terpakai saat check-out, klik tombol **Kembalikan Deposit (Refund)**, serahkan uang kepada tamu, dan simpan bukti pengembalian di sistem.
 
 #### Langkah 4: Finalisasi Check-Out
 1. Setelah sisa tagihan mencapai **Rp 0** (lunas) dan deposit telah diselesaikan:
 2. Klik tombol **Check Out**.
-3. Sistem secara resmi menyelesaikan masa menginap tamu, status reservasi berubah menjadi **CHECKED_OUT**, dan status fisik kamar di sistem Housekeeping otomatis berganti menjadi **Vacant Dirty** (Kamar Kosong Kotor) untuk segera dibersihkan.
+3. Sistem akan menampilkan jendela **Konfirmasi Check-out** dengan rincian status pembayaran yang jelas:
+   * **Status Pembayaran: ✓ LUNAS (Rp 0)**: Menandakan seluruh transaksi kamar dan biaya tambahan (seperti Minibar atau Resto) telah dilunasi sepenuhnya.
+   * **Total Transaksi Kamar & Ekstra**: Menampilkan riwayat akumulasi biaya yang pernah tercatat selama tamu menginap.
+   * **Sisa Tagihan (Wajib Bayar): Rp 0**: Menegaskan tamu tidak memiliki tanggungan biaya lagi.
+   * Khusus reservasi pihak ketiga / OTA (*Agoda, Booking.com, dll.*): Rincian reservasi otomatis menampilkan status **Lunas (OTA)** setelah seluruh tagihan langsung di hotel (seperti minibar) telah diselesaikan oleh tamu.
+4. Klik tombol **Proses Check-out**.
+5. Sistem secara resmi menyelesaikan masa menginap tamu, status reservasi berubah menjadi **CHECKED_OUT**, dan status fisik kamar di sistem Housekeeping otomatis berganti menjadi **Vacant Dirty** (Kamar Kosong Kotor) untuk segera dibersihkan.
+
+#### Penanganan Tamu No-Show (Tidak Hadir Saat Check-In) & Klaim Penalti:
+Jika tamu yang berstatus **BOOKED** tidak hadir hingga melewati batas waktu check-in (atau saat pergantian hari *Night Audit*) dan tidak dapat dihubungi:
+1. Buka **Detail Reservasi** tamu yang bersangkutan, lalu klik tombol **No-Show** di bilah aksi bawah.
+2. Pada jendela **Tandai Tamu No-Show (Tidak Hadir)**, tentukan kebijakan penalti keuangan:
+   * **Klaim Penalti 1 Malam Pertama**: Memotong dan mengakui tarif 1 malam pertama sebagai pemasukan penalti hotel.
+   * **Klaim Seluruh DP / Dana Masuk (100% Hangus)**: Mengakui seluruh uang muka / deposit yang sudah disetor tamu sebagai pemasukan hotel (*Non-Refundable*).
+   * **Nominal Penalti Kustom**: Mengisi nominal penalti sesuai kesepakatan manajemen.
+   * **Tanpa Penalti (Rp 0)**: Menutup reservasi sebagai No-Show tanpa klaim pemasukan (untuk reservasi *Pay at Hotel* / belum ada DP).
+3. Pilih catatan alasan No-Show dan klik **Konfirmasi Tamu No-Show**.
+4. Sistem otomatis melepaskan kamar kembali menjadi **Vacant Clean** agar siap dijual, mengubah status menjadi **NO-SHOW**, serta membukukan pemasukan penalti (jika ada) langsung ke **Laporan Pemasukan**, **Laporan Laba Rugi**, dan **Laporan Dibatalkan & No-Show**.
 
 ---
 
@@ -292,11 +353,33 @@ Menu **Dokumen** digunakan untuk menerbitkan dokumen resmi hotel dengan tata let
        * *Cakupan Tagihan*: Tagihan kamar ini saja (*Guest Folio*) atau seluruh kamar dalam satu grup booking (*Full Reservation*).
        * *Mode Tampilan*: Ringkasan bersih (*Effective*) atau rincian riwayat lengkap (*Audit*).
        * *Catatan Kaki*: Menambahkan catatan khusus resepsionis di bagian bawah tagihan.
-   * **Quotation (Penawaran Harga)**:
-     * Digunakan oleh staf sales/FO untuk menyusun penawaran harga sewa kamar atau paket acara kepada instansi/perusahaan rekanan.
+   * **Quotation & Pro Forma (Penawaran Tarif & Tagihan Sementara)**:
+     * Digunakan oleh staf resepsionis atau sales hotel dengan dua pilihan format:
+       * **Quotation / Penawaran Tarif**: Digunakan pada tahap awal saat calon tamu meminta informasi harga. Dokumen menampilkan daftar pilihan tipe kamar, tarif per malam/satuan, dan fasilitas kamar. Kalkulasi total harga dan nomor kamar sengaja disembunyikan agar calon tamu fokus membandingkan opsi kamar.
+       * **Pro Forma Invoice**: Digunakan setelah calon tamu menetapkan pilihan kamar dan tanggal menginap pasti. Dokumen menampilkan nomor kamar fisik yang dialokasikan, rincian biaya, kalkulasi total tagihan, serta nomor rekening bank resmi hotel untuk pembayaran uang muka (DP) atau pelunasan.
+     * Terdapat tombol opsi untuk mengaktifkan atau menyembunyikan ringkasan finansial dan informasi rekening bank sesuai kebutuhan.
+     * **Pencarian Cerdas Tipe Kamar & Tarif Kalender Otomatis**:
+       * Saat mengetik nama tipe kamar di kolom **Deskripsi item** (misalnya: *Deluxe* atau *Stand*), sistem secara otomatis menampilkan daftar saran tipe kamar dan paket tarif yang tersedia (*Room Only* / *With Breakfast*).
+       * Jika tanggal menginap (*Check-in* & *Check-out*) telah diisi pada bagian **Informasi Menginap**, harga kamar akan otomatis dihitung berdasarkan kalender tarif resmi hotel.
+       * **Perhitungan Menginap Campuran (Weekday & Weekend)**:
+         * Apabila calon tamu menginap beberapa malam yang melintasi hari kerja (*weekday*) dan akhir pekan (*weekend*) dengan tarif berbeda, sistem menyediakan 2 pilihan praktis:
+           1. **Rata-rata (1 Baris)**: Memasukkan 1 baris item dengan tarif rata-rata harian (*Average Daily Rate / ADR*) dan mencatat rincian harga per tanggal menginap secara otomatis di kolom catatan.
+           2. **Pecah per Malam**: Memecah penawaran menjadi baris terpisah untuk masing-masing tanggal menginap dengan harga spesifik harinya (misalnya: baris malam Jumat dan baris malam Sabtu).
+     * **Pemilih Kamar Fisik Tersedia Khusus Pro Forma Invoice**:
+       * Pada mode **Pro Forma Invoice**, sistem menyediakan penentuan nomor kamar yang praktis dan akurat:
+         1. **Alokasi Nomor Kamar melalui Informasi Menginap & Popover Tarif**:
+            * Nomor kamar fisik hotel ditampilkan pada bagian header **RINCIAN PENGINAPAN** dokumen cetak / PDF sehingga tampilan dokumen tetap bersih, rapi, dan mudah dibaca oleh tamu.
+            * Staf dapat mengalokasikan nomor kamar melalui tombol hijau **Pilih Kamar Tersedia** di samping kolom Nomor Kamar pada bagian atas formulir, atau dengan mengeklik pil nomor kamar yang tersedia di jendela referensi tarif (*✓ Kamar 104*).
+            * Sistem otomatis memindai seluruh kamar yang berstatus kosong (*vacant*) dan tidak bentrok dengan reservasi aktif tamu lain (*Booked* / *Checked In*) maupun kamar yang sedang perbaikan (*Out of Order*).
+         2. **Perhitungan Otomatis Baris Tarif (ADR & Malam Menginap)**:
+            * Saat memilih opsi **Rata-rata (1 Baris)**, Deskripsi item terisi nama tipe kamar dan paket tarif (misalnya: *Deluxe King — With Breakfast*), jumlah (*Qty*) otomatis terisi jumlah malam menginap dengan satuan *malam*, harga satuan terisi tarif rata-rata, dan kolom catatan item memuat rincian tarif per tanggal (misalnya: *Rata-rata 2 Malam: Rp 550.000/malam (Kam: Rp 500.000, Jum: Rp 600.000)*).
+            * Kolom Tipe Kamar pada header tetap independen dan tidak terisi otomatis secara keliru saat memilih baris penawaran.
 4. **Mencetak & Menyimpan Dokumen**:
    * Klik tombol **Cetak Dokumen** untuk langsung mencetak ke printer kertas biasa atau printer kasir.
    * Klik tombol **Unduh PDF Resmi** untuk mengunduh dokumen dalam format PDF berukuran A4 rapi yang siap dikirimkan ke tamu via WhatsApp atau email.
+   * **Cetak Struk Reservasi / Menginap (Printer Thermal 58mm & 80mm)**:
+     * Melalui tombol cetak struk pada detail reservasi (**Cetak Dokumen Reservasi** -> **Struk Reservasi / Menginap**), staf dapat mencetak bukti transaksi ukuran 58mm atau 80mm.
+     * Struk secara otomatis memisahkan rincian baris **Sewa Kamar** dan setiap item **Layanan Tambahan** (seperti *Extra Bed*, *Extra Hours Day Use*, atau biaya tambahan lainnya) sebelum menjumlahkannya ke **Total Tagihan**, dikurangi **Sudah Dibayar**, hingga menghasilkan **Sisa Tagihan** dan status **LUNAS**.
 
 ---
 
@@ -393,6 +476,8 @@ Bagi manajemen yang ingin proses pengiriman pesan berlangsung otomatis tanpa int
    * **Penyedia Gateway**: Pilih *Fonnte API*.
    * **Token API Fonnte**: Masukkan token API dari dashboard Fonnte Anda.
    * **Uji Kirim Pesan (Test Gateway)**: Masukkan nomor WhatsApp pengujian lalu klik **Kirim Pesan Tes** untuk memastikan koneksi gateway berhasil (*Terkirim*).
-   * **Saklar Otomasi Pesan Checkout**: Aktifkan saklar **Kirim Pesan Ulasan Otomatis Saat Tamu Checkout**. Saat aktif, setiap kali resepsionis menekan tombol **Checkout** di sistem, sistem HIMS di latar belakang akan otomatis mengirimkan pesan permintaan ulasan ke nomor WhatsApp tamu dalam hitungan detik.
-   * **Pengaturan Template Pesan**: Anda dapat menyesuaikan teks pesan bawaan untuk *Ulasan Tamu OTA*, *Ulasan Tamu Walk-in (Google Maps)*, *Tautan Google Review*, dan *Pengingat Check-in (Pre-Arrival)* menggunakan variabel dinamis `{nama}`, `{nama_ota}`, dan `{link_ulasan}`.
+   * **Saklar Otomasi Pesan Sambutan Check-in**: Aktifkan saklar **Kirim Pesan Sambutan & Menu Kamar Otomatis Saat Tamu Check-in**. Saat resepsionis menekan tombol **Check-in Tamu**, sistem otomatis mengirimkan pesan selamat datang beserta tautan QR Menu Kamar ke nomor WhatsApp tamu (dilengkapi pengunci anti-duplikasi 1x kirim dan penyatuan otomatis daftar nomor kamar untuk koordinator rombongan/grup dengan nomor WhatsApp yang sama).
+   * **Saklar Otomasi Pesan Checkout**: Aktifkan saklar **Kirim Pesan Ulasan Otomatis Saat Tamu Checkout**. Saat aktif, setiap kali resepsionis menekan tombol **Checkout** di sistem, sistem HIMS di latar belakang akan otomatis mengirimkan pesan permintaan ulasan ke nomor WhatsApp tamu dalam hitungan detik (1x kirim per nomor tamu/grup).
+   * **Tombol Kirim WA Sambutan Check-In Hari Ini**: Jika terdapat tamu yang telah berhasil proses *Check-In* hari ini namun pesan otomatis WhatsApp belum terkirim (misalnya saat gateway baru diaktifkan atau kendala jaringan), staf Front Office / Manager dapat mengetuk tombol **Kirim WA Sambutan Check-In Hari Ini** di bawah Template 4. Sistem akan secara cerdas memindai seluruh tamu aktif yang check-in hari ini dan mengirimkan pesan sambutan serta tautan menu kamar secara susulan (*catch-up*) dengan pengaman anti-duplikasi.
+   * **Pengaturan Template Pesan**: Anda dapat menyesuaikan teks pesan bawaan untuk *Pesan Sambutan Check-in (`{nama}`, `{kamar}`, `{link_menu_kamar}`)*, *Ulasan Tamu OTA*, *Ulasan Tamu Walk-in (Google Maps)*, *Tautan Google Review*, dan *Pengingat Check-in (Pre-Arrival)* menggunakan variabel dinamis `{nama}`, `{nama_ota}`, dan `{link_ulasan}`.
 3. Klik tombol **Simpan Pengaturan Gateway & Pesan** untuk menyimpan seluruh konfigurasi.

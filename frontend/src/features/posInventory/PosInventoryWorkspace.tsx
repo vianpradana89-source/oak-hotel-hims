@@ -23,6 +23,11 @@ import StockTransferModal from './StockTransferModal';
 import StockOpeningBalanceModal from './StockOpeningBalanceModal';
 import StockMovementHistorySection from './StockMovementHistorySection';
 import PrintStockPositionModal from './PrintStockPositionModal';
+import {
+  TablePaginationFooter,
+  paginateRows,
+  type ReportPageSize,
+} from '../reports/laporan/laporanUi';
 
 interface Props {
   propertyId: number | null;
@@ -56,15 +61,16 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
 
-  // Filters
+  // Filters & Pagination
   const [activeSubTab, setActiveSubTab] = useState<InventorySubTab>('VALUATION');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState<string>('');
   const [selectedLocationId, setSelectedLocationId] = useState<number | 'ALL'>('ALL');
   const [selectedSublocation, setSelectedSublocation] = useState<string>('ALL');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [stockStatusFilter, setStockStatusFilter] = useState<StockStatusFilter>('ALL');
-  const [groupByStorage, setGroupByStorage] = useState<boolean>(false);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [page, setPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<ReportPageSize>(20);
   const [cachedLocationCounts, setCachedLocationCounts] = useState<Record<number, number>>({});
 
   // Modal / Drawer States
@@ -171,38 +177,36 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
     }
   }, [successToast]);
 
-  // Load locations and valuation
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    fetchStockLocations(activePropertyId)
+      .then((locs) => setLocations(locs.filter((l) => l.is_active)))
+      .catch(() => {});
+  }, [activePropertyId]);
+
+  // Load valuation
   const loadData = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [locsOutcome, valOutcome] = await Promise.allSettled([
-        fetchStockLocations(activePropertyId),
-        fetchInventoryValuation(activePropertyId, {
-          location_id: selectedLocationId === 'ALL' ? null : selectedLocationId,
-          search: searchQuery.trim() || null,
-        }),
-      ]);
-
-      if (locsOutcome.status === 'fulfilled') {
-        setLocations(locsOutcome.value.filter((l) => l.is_active));
-      }
-      if (valOutcome.status === 'fulfilled') {
-        setItems(valOutcome.value.items || []);
-        setSummary(valOutcome.value.summary || null);
-      }
-
-      if (locsOutcome.status === 'rejected' && valOutcome.status === 'rejected') {
-        setErrorMsg(locsOutcome.reason?.message || valOutcome.reason?.message || 'Gagal memuat data persediaan');
-      } else if (valOutcome.status === 'rejected') {
-        setErrorMsg(valOutcome.reason?.message || 'Gagal memuat saldo persediaan');
-      }
+      const valRes = await fetchInventoryValuation(activePropertyId, {
+        location_id: selectedLocationId === 'ALL' ? null : selectedLocationId,
+        search: debouncedSearchQuery.trim() || null,
+      });
+      setItems(valRes.items || []);
+      setSummary(valRes.summary || null);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Gagal memuat data persediaan');
+      setErrorMsg(err?.message || 'Gagal memuat saldo persediaan');
     } finally {
       setLoading(false);
     }
-  }, [activePropertyId, selectedLocationId, searchQuery]);
+  }, [activePropertyId, selectedLocationId, debouncedSearchQuery]);
 
   useEffect(() => {
     void loadData();
@@ -217,56 +221,115 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
     return Array.from(set).sort();
   }, [items]);
 
-  // Distinct storage sublocations for filter
-  const sublocations = useMemo(() => {
-    const set = new Set<string>();
+  // Distinct storage sublocation tabs for the active warehouse (case-insensitive grouping)
+  const sublocationTabs = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; count: number }>();
+    let unassignedCount = 0;
+
     items.forEach((it) => {
-      if (it.storage_sublocation && it.storage_sublocation.trim()) {
-        set.add(it.storage_sublocation.trim());
+      const raw = (it.storage_sublocation || '').trim();
+      if (!raw) {
+        unassignedCount += 1;
+        return;
+      }
+      const normKey = raw.toLowerCase();
+      const existing = map.get(normKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(normKey, { key: raw, label: raw, count: 1 });
       }
     });
-    return Array.from(set).sort();
+
+    const sorted = Array.from(map.values()).sort((a, b) =>
+      a.label.localeCompare(b.label, 'id-ID')
+    );
+    return { tabs: sorted, unassignedCount, totalCount: items.length };
   }, [items]);
 
-  // Filtered items
-  const filteredItems = useMemo(() => {
+  // Reset selectedSublocation if it no longer exists in the newly selected warehouse
+  useEffect(() => {
+    if (selectedSublocation === 'ALL') return;
+    if (selectedSublocation === '__UNASSIGNED__') {
+      if (sublocationTabs.unassignedCount === 0) setSelectedSublocation('ALL');
+      return;
+    }
+    const exists = sublocationTabs.tabs.some(
+      (t) => t.key.toLowerCase() === selectedSublocation.toLowerCase()
+    );
+    if (!exists && items.length > 0) {
+      setSelectedSublocation('ALL');
+    }
+  }, [selectedSublocation, sublocationTabs, items.length]);
+
+  // Items matching Sublocation + Category (used for Kondisi Stok counts so clicking status badges keeps context)
+  const sublocationAndCategoryItems = useMemo(() => {
     return items.filter((item) => {
-      // Sublocation filter
-      if (selectedSublocation !== 'ALL') {
+      if (selectedSublocation === '__UNASSIGNED__') {
+        const sub = (item.storage_sublocation || '').trim();
+        if (sub !== '') return false;
+      } else if (selectedSublocation !== 'ALL') {
         const sub = (item.storage_sublocation || '').trim();
         if (sub.toLowerCase() !== selectedSublocation.toLowerCase()) {
           return false;
         }
       }
-
-      // Category filter
       if (selectedCategory !== 'ALL' && item.category_name !== selectedCategory) {
         return false;
       }
+      return true;
+    });
+  }, [items, selectedSublocation, selectedCategory]);
 
-      // Stock status filter
+  // Filtered items (including stockStatusFilter)
+  const filteredItems = useMemo(() => {
+    return sublocationAndCategoryItems.filter((item) => {
       const qty = parseFloat(item.quantity);
       if (stockStatusFilter === 'SAFE' && qty < 10) return false;
       if (stockStatusFilter === 'LOW' && (qty <= 0 || qty >= 10)) return false;
       if (stockStatusFilter === 'OUT' && qty > 0) return false;
-
       return true;
     });
-  }, [items, selectedSublocation, selectedCategory, stockStatusFilter]);
+  }, [sublocationAndCategoryItems, stockStatusFilter]);
 
-  // Aggregated status counts
+  // Dynamic KPI summary reflecting the active filters (Gudang + Tempat Penyimpanan + Kategori + Status + Search)
+  const dynamicSummary = useMemo(() => {
+    let totalQty = 0;
+    let totalVal = 0;
+    let unknownCostCount = 0;
+    for (const it of filteredItems) {
+      totalQty += parseFloat(it.quantity) || 0;
+      if (
+        it.total_value !== null &&
+        it.total_value !== undefined &&
+        it.cost_status !== 'UNKNOWN'
+      ) {
+        totalVal += parseFloat(String(it.total_value)) || 0;
+      } else {
+        unknownCostCount += 1;
+      }
+    }
+    return {
+      total_items: filteredItems.length,
+      total_quantity: totalQty,
+      total_valuation_value: totalVal,
+      unknown_cost_items: unknownCostCount,
+    };
+  }, [filteredItems]);
+
+  // Dynamic status counts reflecting the active Gudang + Tempat Penyimpanan + Kategori + Search
   const statusCounts = useMemo(() => {
     let safe = 0;
     let low = 0;
     let out = 0;
-    items.forEach((it) => {
+    sublocationAndCategoryItems.forEach((it) => {
       const q = parseFloat(it.quantity);
       if (q >= 10) safe++;
       else if (q > 0) low++;
       else out++;
     });
-    return { safe, low, out, total: items.length };
-  }, [items]);
+    return { safe, low, out, total: sublocationAndCategoryItems.length };
+  }, [sublocationAndCategoryItems]);
 
   // Cache item counts per location when viewing all locations without search
   useEffect(() => {
@@ -302,55 +365,7 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
     return found ? `${found.name} (${found.code})` : 'Lokasi Terpilih';
   }, [selectedLocationId, locations]);
 
-  // Grouped by Location & Storage Sublocation
-  interface StorageGroup {
-    groupKey: string;
-    locationId: number;
-    locationName: string;
-    locationCode: string;
-    storageSublocation: string;
-    items: InventoryValuationItem[];
-    totalQty: number;
-    totalValuation: number;
-  }
-
-  const groupedStorageData = useMemo(() => {
-    if (!groupByStorage) return [];
-    const groupsMap = new Map<string, StorageGroup>();
-
-    for (const item of filteredItems) {
-      const sub = (item.storage_sublocation && item.storage_sublocation.trim()) || 'Belum Ditentukan';
-      const key = `${item.location_id}__${sub}`;
-      let grp = groupsMap.get(key);
-      if (!grp) {
-        grp = {
-          groupKey: key,
-          locationId: item.location_id,
-          locationName: item.location_name,
-          locationCode: item.location_code || '',
-          storageSublocation: sub,
-          items: [],
-          totalQty: 0,
-          totalValuation: 0,
-        };
-        groupsMap.set(key, grp);
-      }
-      grp.items.push(item);
-      grp.totalQty += parseFloat(item.quantity) || 0;
-      grp.totalValuation += item.total_value ? parseFloat(item.total_value as any) || 0 : 0;
-    }
-
-    return Array.from(groupsMap.values()).sort((a, b) => {
-      if (a.locationName !== b.locationName) return a.locationName.localeCompare(b.locationName);
-      if (a.storageSublocation === 'Belum Ditentukan') return 1;
-      if (b.storageSublocation === 'Belum Ditentukan') return -1;
-      return a.storageSublocation.localeCompare(b.storageSublocation);
-    });
-  }, [filteredItems, groupByStorage]);
-
-  const toggleGroupCollapse = (key: string) => {
-    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
+  const { paginatedRows: paginatedItems, safePage } = paginateRows(filteredItems, page, pageSize);
 
   const handleActionSuccess = (message: string) => {
     setSuccessToast(message);
@@ -704,7 +719,11 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
           <button
             type="button"
             data-testid="location-pill-all"
-            onClick={() => setSelectedLocationId('ALL')}
+            onClick={() => {
+              setSelectedLocationId('ALL');
+              setSelectedSublocation('ALL');
+              setPage(1);
+            }}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer whitespace-nowrap ${
               selectedLocationId === 'ALL'
                 ? 'bg-[#1b4332] text-white shadow-2xs border border-[#1b4332]'
@@ -730,7 +749,11 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
                 key={loc.id}
                 type="button"
                 data-testid={`location-pill-${loc.id}`}
-                onClick={() => setSelectedLocationId(loc.id)}
+                onClick={() => {
+                  setSelectedLocationId(loc.id);
+                  setSelectedSublocation('ALL');
+                  setPage(1);
+                }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer whitespace-nowrap ${
                   isSelected
                     ? 'bg-[#1b4332] text-white shadow-2xs border border-[#1b4332]'
@@ -754,27 +777,30 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
         </div>
       </div>
 
-      {/* KPI Overview Cards */}
+      {/* KPI Overview Cards (100% Dynamic per Gudang + Tempat Penyimpanan + Filter Aktif) */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
         {/* Total Item SKU */}
         <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-2xs">
           <div className="text-xs text-gray-500 font-semibold">Total Item Persediaan</div>
-          <div className="text-2xl font-black text-gray-900 mt-1">
-            {summary ? summary.total_items : items.length}
+          <div className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
+            {dynamicSummary.total_items}
           </div>
-          <div className="text-[11px] text-gray-400 mt-0.5">
-            Daftar saldo aktif di seluruh lokasi properti
+          <div className="text-[11px] text-gray-400 mt-0.5 truncate">
+            {selectedLocationName}
+            {selectedSublocation !== 'ALL'
+              ? ` • ${selectedSublocation === '__UNASSIGNED__' ? 'Belum Diatur' : selectedSublocation}`
+              : ''}
           </div>
         </div>
 
         {/* Total Kuantitas Tercatat */}
         <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-2xs">
           <div className="text-xs text-gray-500 font-semibold">Total Stok Tercatat</div>
-          <div className="text-2xl font-black text-[#1b4332] mt-1">
-            {summary ? formatQty(summary.total_quantity) : '0'}
+          <div className="text-2xl font-black text-[#1b4332] mt-1 tabular-nums">
+            {formatQty(dynamicSummary.total_quantity)}
           </div>
-          <div className="text-[11px] text-gray-400 mt-0.5">
-            Akumulasi unit stok tercatat di semua lokasi
+          <div className="text-[11px] text-gray-400 mt-0.5 truncate">
+            Akumulasi unit stok pada filter aktif
           </div>
         </div>
 
@@ -782,24 +808,24 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
         <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-2xs">
           <div className="flex items-center justify-between gap-2">
             <div className="text-xs text-gray-500 font-semibold">Total Valuasi Persediaan</div>
-            {(summary?.unknown_cost_items ?? 0) > 0 && (
+            {dynamicSummary.unknown_cost_items > 0 && (
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
                 Valuasi Parsial
               </span>
             )}
           </div>
-          <div className="text-2xl font-black text-[#bfa15f] mt-1">
-            {!summary
-              ? 'Rp 0'
-              : (summary.unknown_cost_items ?? 0) > 0 && summary.total_items > 0 && summary.unknown_cost_items === summary.total_items
-                ? 'Belum diketahui'
-                : formatIDR(summary.total_valuation_value)}
+          <div className="text-2xl font-black text-[#bfa15f] mt-1 tabular-nums">
+            {dynamicSummary.total_items > 0 &&
+            dynamicSummary.unknown_cost_items === dynamicSummary.total_items
+              ? 'Belum diketahui'
+              : formatIDR(dynamicSummary.total_valuation_value)}
           </div>
-          {(summary?.unknown_cost_items ?? 0) > 0 ? (
+          {dynamicSummary.unknown_cost_items > 0 ? (
             <div className="text-[11px] text-amber-700 font-medium mt-0.5">
-              {summary && summary.total_items > 0 && summary.unknown_cost_items === summary.total_items
-                ? `${summary.unknown_cost_items} item belum memiliki biaya rata-rata terverifikasi`
-                : `Hanya mencakup item dengan biaya terverifikasi (${summary?.unknown_cost_items} item belum diketahui)`}
+              {dynamicSummary.total_items > 0 &&
+              dynamicSummary.unknown_cost_items === dynamicSummary.total_items
+                ? `${dynamicSummary.unknown_cost_items} item belum memiliki biaya rata-rata terverifikasi`
+                : `Hanya mencakup item dengan biaya terverifikasi (${dynamicSummary.unknown_cost_items} item belum diketahui)`}
             </div>
           ) : (
             <div className="text-[11px] text-gray-400 mt-0.5">
@@ -808,28 +834,64 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
           )}
         </div>
 
-        {/* Status Kesehatan Stok */}
+        {/* Status Kesehatan Stok (Interactive Quick Filter Badges) */}
         <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-2xs">
           <div className="text-xs text-gray-500 font-semibold">Kondisi Stok</div>
-          <div className="flex items-center gap-2 mt-2">
-            <span className="px-2 py-1 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+          <div className="flex flex-wrap items-center gap-1.5 mt-2">
+            <button
+              type="button"
+              onClick={() => {
+                setStockStatusFilter((prev) => (prev === 'SAFE' ? 'ALL' : 'SAFE'));
+                setPage(1);
+              }}
+              className={`px-2 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                stockStatusFilter === 'SAFE'
+                  ? 'bg-emerald-700 text-white border-emerald-800 shadow-2xs'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+              }`}
+              title="Klik untuk memfilter khusus Stok Aman"
+            >
               Aman: {statusCounts.safe}
-            </span>
-            <span className="px-2 py-1 rounded-lg text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStockStatusFilter((prev) => (prev === 'LOW' ? 'ALL' : 'LOW'));
+                setPage(1);
+              }}
+              className={`px-2 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                stockStatusFilter === 'LOW'
+                  ? 'bg-amber-600 text-white border-amber-700 shadow-2xs'
+                  : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+              }`}
+              title="Klik untuk memfilter khusus Stok Menipis"
+            >
               Menipis: {statusCounts.low}
-            </span>
-            <span className="px-2 py-1 rounded-lg text-xs font-bold bg-rose-50 text-rose-800 border border-rose-200">
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStockStatusFilter((prev) => (prev === 'OUT' ? 'ALL' : 'OUT'));
+                setPage(1);
+              }}
+              className={`px-2 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                stockStatusFilter === 'OUT'
+                  ? 'bg-rose-700 text-white border-rose-800 shadow-2xs'
+                  : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+              }`}
+              title="Klik untuk memfilter khusus Stok Habis"
+            >
               Habis: {statusCounts.out}
-            </span>
+            </button>
           </div>
           <div className="text-[11px] text-gray-400 mt-1.5">
-            Berdasarkan batas minimum stok produk
+            Berdasarkan batas minimum stok produk (klik badge untuk filter)
           </div>
         </div>
       </div>
 
-      {/* Filter and Search Bar */}
-      <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-2xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+      {/* Filter and Search Bar (Streamlined: Search + Category + Status) */}
+      <div className="bg-white border border-gray-200 rounded-2xl p-3.5 shadow-2xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
         {/* Search Input */}
         <div className="relative flex-1">
           <svg className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -839,48 +901,24 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
             type="text"
             placeholder="Cari nama produk atau kode SKU..."
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setPage(1);
+            }}
             className="w-full pl-9 pr-4 py-2 text-xs border border-gray-300 rounded-xl bg-gray-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 transition-all"
           />
         </div>
 
         {/* Filter Dropdowns */}
         <div className="flex flex-wrap items-center gap-2">
-          {/* Location Filter */}
-          <select
-            value={selectedLocationId}
-            onChange={(e) => setSelectedLocationId(e.target.value === 'ALL' ? 'ALL' : Number(e.target.value))}
-            className="px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
-          >
-            <option value="ALL">Semua Lokasi Penyimpanan</option>
-            {locations.map((loc) => (
-              <option key={loc.id} value={loc.id}>
-                {loc.name} ({loc.code})
-              </option>
-            ))}
-          </select>
-
-          {/* Storage Sublocation Filter */}
-          {sublocations.length > 0 && (
-            <select
-              value={selectedSublocation}
-              onChange={(e) => setSelectedSublocation(e.target.value)}
-              className="px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
-            >
-              <option value="ALL">Semua Tempat Penyimpanan</option>
-              {sublocations.map((sub) => (
-                <option key={sub} value={sub}>
-                  📍 {sub}
-                </option>
-              ))}
-            </select>
-          )}
-
           {/* Category Filter */}
           {categories.length > 0 && (
             <select
               value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
+              onChange={(e) => {
+                setSelectedCategory(e.target.value);
+                setPage(1);
+              }}
               className="px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
             >
               <option value="ALL">Semua Kategori</option>
@@ -895,7 +933,10 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
           {/* Status Filter */}
           <select
             value={stockStatusFilter}
-            onChange={(e) => setStockStatusFilter(e.target.value as StockStatusFilter)}
+            onChange={(e) => {
+              setStockStatusFilter(e.target.value as StockStatusFilter);
+              setPage(1);
+            }}
             className="px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700 cursor-pointer"
           >
             <option value="ALL">Semua Status Stok</option>
@@ -904,30 +945,24 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
             <option value="OUT">Stok Habis (0)</option>
           </select>
 
-          {/* Toggle Group by Storage Sublocation */}
-          <button
-            type="button"
-            data-testid="toggle-group-by-storage-btn"
-            onClick={() => setGroupByStorage((prev) => !prev)}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl border transition-all cursor-pointer ${
-              groupByStorage
-                ? 'bg-[#1b4332] text-white border-[#1b4332] shadow-2xs'
-                : 'bg-white text-gray-700 border-gray-300 hover:bg-stone-50'
-            }`}
-            title="Kelompokkan tampilan stok berdasarkan Tempat Penyimpanan / Rak di masing-masing gudang"
-          >
-            <svg className="w-3.5 h-3.5 text-[#d4af37]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
-            </svg>
-            <span>Kelompokkan Penyimpanan</span>
-            <span
-              className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                groupByStorage ? 'bg-[#d4af37] text-[#123524]' : 'bg-stone-100 text-stone-600'
-              }`}
+          {(selectedSublocation !== 'ALL' ||
+            selectedCategory !== 'ALL' ||
+            stockStatusFilter !== 'ALL' ||
+            searchQuery.trim() !== '') && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedSublocation('ALL');
+                setSelectedCategory('ALL');
+                setStockStatusFilter('ALL');
+                setSearchQuery('');
+                setPage(1);
+              }}
+              className="px-3 py-2 text-xs font-bold rounded-xl border border-rose-200 bg-rose-50/70 text-rose-700 hover:bg-rose-100 transition cursor-pointer"
             >
-              {groupByStorage ? 'AKTIF' : 'OFF'}
-            </span>
-          </button>
+              Reset Filter
+            </button>
+          )}
         </div>
       </div>
 
@@ -942,8 +977,99 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
         </div>
       )}
 
-      {/* Persediaan & Valuasi Table */}
+      {/* Persediaan & Valuasi Table with Shelf Sub-Tabs (Gambar 2 Design) */}
       <div className="bg-white border border-gray-200 rounded-2xl shadow-2xs overflow-hidden">
+        {/* Horizontal Shelf / Storage Sublocation Tabs (Lemari 1 | Lemari 2 | Lemari 3 ...) */}
+        {!loading && items.length > 0 && (
+          <div
+            data-testid="storage-sublocation-tabs-bar"
+            className="px-3.5 pt-3 pb-0 bg-stone-100/80 border-b border-gray-200 flex items-center gap-1.5 overflow-x-auto"
+          >
+            <button
+              type="button"
+              data-testid="sublocation-tab-all"
+              onClick={() => {
+                setSelectedSublocation('ALL');
+                setPage(1);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-t-xl text-xs font-extrabold border-t border-x transition-all cursor-pointer whitespace-nowrap ${
+                selectedSublocation === 'ALL'
+                  ? 'bg-white text-[#1b4332] border-gray-200 shadow-2xs -mb-px pb-2.5'
+                  : 'bg-stone-200/70 text-stone-600 border-transparent hover:bg-stone-200 hover:text-stone-900'
+              }`}
+            >
+              <span>Semua Tempat</span>
+              <span
+                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                  selectedSublocation === 'ALL'
+                    ? 'bg-[#1b4332] text-white'
+                    : 'bg-stone-300/80 text-stone-700'
+                }`}
+              >
+                {sublocationTabs.totalCount}
+              </span>
+            </button>
+
+            {sublocationTabs.tabs.map((tab) => {
+              const isSelected = selectedSublocation.toLowerCase() === tab.key.toLowerCase();
+              return (
+                <button
+                  key={tab.key.toLowerCase()}
+                  type="button"
+                  data-testid={`sublocation-tab-${tab.key}`}
+                  onClick={() => {
+                    setSelectedSublocation(tab.key);
+                    setPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-t-xl text-xs font-extrabold border-t border-x transition-all cursor-pointer whitespace-nowrap ${
+                    isSelected
+                      ? 'bg-white text-[#1b4332] border-gray-200 shadow-2xs -mb-px pb-2.5'
+                      : 'bg-stone-200/70 text-stone-600 border-transparent hover:bg-stone-200 hover:text-stone-900'
+                  }`}
+                >
+                  <span>📍 {tab.label}</span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                      isSelected
+                        ? 'bg-[#1b4332] text-white'
+                        : 'bg-stone-300/80 text-stone-700'
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
+
+            {sublocationTabs.unassignedCount > 0 && (
+              <button
+                type="button"
+                data-testid="sublocation-tab-unassigned"
+                onClick={() => {
+                  setSelectedSublocation('__UNASSIGNED__');
+                  setPage(1);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-t-xl text-xs font-extrabold border-t border-x transition-all cursor-pointer whitespace-nowrap ${
+                  selectedSublocation === '__UNASSIGNED__'
+                    ? 'bg-white text-amber-800 border-gray-200 shadow-2xs -mb-px pb-2.5'
+                    : 'bg-amber-50/80 text-amber-800/80 border-transparent hover:bg-amber-100/80 hover:text-amber-900'
+                }`}
+              >
+                <span>Belum Diatur</span>
+                <span
+                  className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                    selectedSublocation === '__UNASSIGNED__'
+                      ? 'bg-amber-700 text-white'
+                      : 'bg-amber-200/80 text-amber-900'
+                  }`}
+                >
+                  {sublocationTabs.unassignedCount}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
+
         {loading ? (
           <div className="py-20 text-center text-gray-400">
             <svg className="w-8 h-8 animate-spin mx-auto text-emerald-700 mb-2" fill="none" viewBox="0 0 24 24">
@@ -959,8 +1085,8 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
             </svg>
             <div className="text-sm font-bold text-gray-700">Tidak ada saldo persediaan ditemukan</div>
             <div className="text-xs text-gray-400 mt-1">
-              {searchQuery || selectedLocationId !== 'ALL' || stockStatusFilter !== 'ALL'
-                ? 'Coba sesuaikan kata kunci pencarian atau filter lokasi/status.'
+              {searchQuery || selectedLocationId !== 'ALL' || selectedSublocation !== 'ALL' || stockStatusFilter !== 'ALL'
+                ? 'Coba sesuaikan kata kunci pencarian atau pilih tab tempat penyimpanan/filter lainnya.'
                 : 'Belum ada saldo stok tercatat. Lakukan penerimaan barang pembelian (PO) atau catat saldo awal.'}
             </div>
             <div className="mt-4 flex justify-center">
@@ -973,103 +1099,37 @@ export default function PosInventoryWorkspace({ propertyId, onRefreshParent }: P
               </button>
             </div>
           </div>
-        ) : groupByStorage ? (
-          /* Grouped by Location & Storage Sublocation */
-          <div className="p-4 space-y-4 bg-stone-50/50">
-            {groupedStorageData.map((group) => {
-              const isCollapsed = collapsedGroups[group.groupKey] || false;
-              return (
-                <div
-                  key={group.groupKey}
-                  data-testid={`storage-group-${group.groupKey}`}
-                  className="bg-white border border-gray-200 rounded-2xl shadow-2xs overflow-hidden"
-                >
-                  {/* Group Header */}
-                  <div
-                    onClick={() => toggleGroupCollapse(group.groupKey)}
-                    className="px-5 py-3.5 bg-[#faf9f5] border-b border-gray-200 flex flex-wrap items-center justify-between gap-3 cursor-pointer select-none hover:bg-stone-100 transition-colors"
-                  >
-                    <div className="flex items-center gap-3">
-                      <span className="text-gray-400 font-mono text-xs">
-                        {isCollapsed ? '▶' : '▼'}
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-stone-200 text-stone-800 border border-stone-300">
-                          {group.locationName} ({group.locationCode})
-                        </span>
-                        <span className="text-sm font-extrabold text-stone-900 flex items-center gap-1">
-                          <span>📍</span>
-                          <span>{group.storageSublocation}</span>
-                          {group.storageSublocation === 'Belum Ditentukan' && (
-                            <span className="ml-1.5 px-2 py-0.2 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
-                              Perlu Diatur
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-3 text-xs">
-                      <span className="px-2.5 py-1 rounded-lg bg-white border border-stone-200 font-bold text-stone-700">
-                        {group.items.length} Item
-                      </span>
-                      <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 font-bold text-[#1b4332]">
-                        Total Stok: {formatQty(group.totalQty)}
-                      </span>
-                      <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 font-extrabold text-amber-900">
-                        Valuasi: {formatIDR(group.totalValuation)}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Group Items Table */}
-                  {!isCollapsed && (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-[#faf9f5]/50 border-b border-gray-200 text-gray-600 font-bold uppercase text-[10px] tracking-wider">
-                          <tr>
-                            <th className="px-4 py-3">Produk &amp; SKU</th>
-                            <th className="px-4 py-3">Kategori</th>
-                            <th className="px-4 py-3">Tempat Penyimpanan</th>
-                            <th className="px-4 py-3 text-right">Stok Tercatat</th>
-                            <th className="px-4 py-3 text-center">Status</th>
-                            <th className="px-4 py-3 text-right">Biaya Satuan (Rata-Rata)</th>
-                            <th className="px-4 py-3 text-right">Total Valuasi</th>
-                            <th className="px-4 py-3 text-center">Aksi Cepat</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-gray-100">
-                          {group.items.map((item) => renderStockRow(item, false))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
         ) : (
-          /* Default Flat Table */
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-[#faf9f5] border-b border-gray-200 text-gray-600 font-bold uppercase text-[10px] tracking-wider">
-                <tr>
-                  <th className="px-4 py-3">Produk &amp; SKU</th>
-                  <th className="px-4 py-3">Kategori</th>
-                  <th className="px-4 py-3">Lokasi</th>
-                  <th className="px-4 py-3">Tempat Penyimpanan</th>
-                  <th className="px-4 py-3 text-right">Stok Tercatat</th>
-                  <th className="px-4 py-3 text-center">Status</th>
-                  <th className="px-4 py-3 text-right">Biaya Satuan (Rata-Rata)</th>
-                  <th className="px-4 py-3 text-right">Total Valuasi</th>
-                  <th className="px-4 py-3 text-center">Aksi Cepat</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100">
-                {filteredItems.map((item) => renderStockRow(item, true))}
-              </tbody>
-            </table>
-          </div>
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#faf9f5] border-b border-gray-200 text-gray-600 font-bold uppercase text-[10px] tracking-wider">
+                  <tr>
+                    <th className="px-4 py-3">Produk &amp; SKU</th>
+                    <th className="px-4 py-3">Kategori</th>
+                    {selectedLocationId === 'ALL' && <th className="px-4 py-3">Lokasi</th>}
+                    <th className="px-4 py-3">Tempat Penyimpanan</th>
+                    <th className="px-4 py-3 text-right">Stok Tercatat</th>
+                    <th className="px-4 py-3 text-center">Status</th>
+                    <th className="px-4 py-3 text-right">Biaya Satuan (Rata-Rata)</th>
+                    <th className="px-4 py-3 text-right">Total Valuasi</th>
+                    <th className="px-4 py-3 text-center">Aksi Cepat</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {paginatedItems.map((item) => renderStockRow(item, selectedLocationId === 'ALL'))}
+                </tbody>
+              </table>
+            </div>
+            <TablePaginationFooter
+              totalFiltered={filteredItems.length}
+              totalAll={items.length}
+              page={safePage}
+              pageSize={pageSize}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
+            />
+          </>
         )}
       </div>
 

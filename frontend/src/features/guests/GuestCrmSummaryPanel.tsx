@@ -3,23 +3,30 @@ import {
   AlertTriangle,
   Cake,
   Calendar,
+  Check,
+  CheckCircle2,
   Clock,
+  Copy,
+  Filter,
   Globe2,
   MapPin,
   MessageCircle,
-  SlidersHorizontal,
-  Users,
   Repeat,
-  UserPlus,
+  SlidersHorizontal,
+  Star,
   UserCheck,
+  UserPlus,
+  Users,
   Wallet,
 } from 'lucide-react';
 import type {
   GuestCrmSummary,
   GuestCrmBirthdayItem,
   GuestCrmFollowUpItem,
+  GuestCrmRecentCheckoutReviewItem,
   PropertyLoyaltySettings,
 } from './guestTypes';
+import { authenticatedFetch } from '../../lib/authenticatedFetch';
 
 interface GuestCrmSummaryPanelProps {
   summary: GuestCrmSummary | null;
@@ -31,7 +38,9 @@ interface GuestCrmSummaryPanelProps {
   onSelectGuest: (guestId: number) => void;
   onOpenDuplicateReview: () => void;
   duplicateCount: number;
-  onOpenWaTemplateModal: (target: 'birthday' | 'followup' | 'database') => void;
+  onOpenWaTemplateModal: (
+    target: 'birthday' | 'followup' | 'database' | 'review_ota' | 'review_direct' | 'checkin_reminder'
+  ) => void;
   onQuickFilterDatabase?: (query: string) => void;
 }
 
@@ -141,8 +150,8 @@ export function renderWaTemplate(
 
   return out
     .replace(/\{nama\}/gi, vars.nama || 'Pelanggan')
-    .replace(/\{toko\}/gi, vars.toko || 'OAK Hotel Lawang')
-    .replace(/\{hotel\}/gi, vars.toko || 'OAK Hotel Lawang')
+    .replace(/\{toko\}/gi, vars.toko || 'OAK LAWANG')
+    .replace(/\{hotel\}/gi, vars.toko || 'OAK LAWANG')
     .replace(/\{terakhir\}/gi, vars.terakhir || '-')
     .replace(/\{total\}/gi, vars.total || 'Rp 0')
     .replace(/\{ulangtahun\}/gi, vars.ulangtahun || '-');
@@ -152,7 +161,7 @@ export const GuestCrmSummaryPanel: React.FC<GuestCrmSummaryPanelProps> = ({
   summary,
   loading,
   loyaltySettings,
-  propertyName = 'OAK Hotel Lawang',
+  propertyName = 'OAK LAWANG',
   demographicsMonth = 'ALL',
   onChangeDemographicsMonth,
   onSelectGuest,
@@ -165,11 +174,20 @@ export const GuestCrmSummaryPanel: React.FC<GuestCrmSummaryPanelProps> = ({
     loyaltySettings?.followup_threshold_days || 90
   );
 
+  const [reviewsList, setReviewsList] = useState<GuestCrmRecentCheckoutReviewItem[]>([]);
+  const [reviewFilterChannel, setReviewFilterChannel] = useState<'ALL' | 'OTA' | 'DIRECT'>('ALL');
+  const [reviewFilterStatus, setReviewFilterStatus] = useState<'ALL' | 'PENDING' | 'DONE'>('ALL');
+  const [copiedReservationId, setCopiedReservationId] = useState<number | null>(null);
+
   useEffect(() => {
     if (loyaltySettings?.followup_threshold_days) {
       setFollowUpDays(loyaltySettings.followup_threshold_days);
     }
   }, [loyaltySettings?.followup_threshold_days]);
+
+  useEffect(() => {
+    setReviewsList(summary?.recent_checkout_reviews || []);
+  }, [summary?.recent_checkout_reviews]);
 
   if (loading && !summary) {
     return (
@@ -226,6 +244,89 @@ export const GuestCrmSummaryPanel: React.FC<GuestCrmSummaryPanelProps> = ({
       total: formatRupiah(item.total_spend),
     });
     window.open(`https://wa.me/${wa}?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+  };
+
+  const otaReviewsCount = reviewsList.filter((r) => r.channel_type === 'OTA').length;
+  const directReviewsCount = reviewsList.filter((r) => r.channel_type === 'DIRECT').length;
+  const pendingReviewsCount = reviewsList.filter((r) => !r.is_contacted).length;
+  const doneReviewsCount = reviewsList.filter((r) => r.is_contacted).length;
+
+  const filteredReviews = reviewsList.filter((item) => {
+    if (reviewFilterChannel === 'OTA' && item.channel_type !== 'OTA') return false;
+    if (reviewFilterChannel === 'DIRECT' && item.channel_type !== 'DIRECT') return false;
+    if (reviewFilterStatus === 'PENDING' && item.is_contacted) return false;
+    if (reviewFilterStatus === 'DONE' && !item.is_contacted) return false;
+    return true;
+  });
+
+  const getReviewMessage = (item: GuestCrmRecentCheckoutReviewItem): string => {
+    if (item.channel_type === 'OTA') {
+      const tpl =
+        loyaltySettings?.wa_ota_review_message ||
+        'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang melalui {nama_ota}! 🙏😊\n\nJika berkenan, bantu kami untuk terus bertumbuh dengan memberikan ulasan positif Kakak di {nama_ota} yuk. Masukan dari Kak {nama} sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!';
+      return tpl
+        .replace(/\{nama\}/gi, item.guest_name || 'Pelanggan')
+        .replace(/\{nama_ota\}/gi, item.ota_source_name || 'OTA')
+        .replace(/\{hotel\}/gi, propertyName)
+        .replace(/\{toko\}/gi, propertyName);
+    } else {
+      const tpl =
+        loyaltySettings?.wa_direct_review_message ||
+        'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang! 🙏😊\n\nSemoga pengalaman menginap Kakak menyenangkan. Jika berkenan, bantu kami dengan memberikan ulasan bintang 5 di Google Maps yuk:\n{google_review_link}\n\nUlasan Kakak sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!';
+      const gLink =
+        loyaltySettings?.google_review_link || 'https://maps.app.goo.gl/oaN1B6rC7dK3x5p66';
+      return tpl
+        .replace(/\{nama\}/gi, item.guest_name || 'Pelanggan')
+        .replace(/\{google_review_link\}/gi, gLink)
+        .replace(/\{hotel\}/gi, propertyName)
+        .replace(/\{toko\}/gi, propertyName);
+    }
+  };
+
+  const handleSendReviewWa = async (item: GuestCrmRecentCheckoutReviewItem) => {
+    const wa = normalizeWaPhone(item.guest_phone);
+    if (!wa) return;
+    const text = getReviewMessage(item);
+
+    const nowIso = new Date().toISOString();
+    setReviewsList((prev) =>
+      prev.map((r) =>
+        r.reservation_id === item.reservation_id
+          ? { ...r, is_contacted: true, contacted_at: nowIso }
+          : r
+      )
+    );
+
+    window.open(`https://wa.me/${wa}?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+
+    try {
+      await authenticatedFetch('/api/guests/communications/log-review-chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          property_id: loyaltySettings?.property_id || 1,
+          reservation_id: item.reservation_id,
+          guest_id: item.guest_id,
+          guest_name: item.guest_name,
+          destination: item.guest_phone,
+          channel_type: item.channel_type,
+          platform_name: item.review_platform,
+          message: text,
+          notes: `Chat ulasan ${item.channel_type === 'OTA' ? item.ota_source_name || 'OTA' : 'Google Maps'} dikirim oleh resepsionis`,
+        }),
+      });
+    } catch (e) {
+      console.error('Failed to log review chat', e);
+    }
+  };
+
+  const handleCopyReviewText = (item: GuestCrmRecentCheckoutReviewItem) => {
+    const text = getReviewMessage(item);
+    if (navigator?.clipboard?.writeText) {
+      navigator.clipboard.writeText(text);
+      setCopiedReservationId(item.reservation_id);
+      setTimeout(() => setCopiedReservationId(null), 2500);
+    }
   };
 
   return (
@@ -337,6 +438,276 @@ export const GuestCrmSummaryPanel: React.FC<GuestCrmSummaryPanelProps> = ({
           <p className="text-[11px] text-stone-500 mt-1">
             Rata-rata {formatRupiah(avgLtv)} / tamu menginap
           </p>
+        </div>
+      </div>
+
+      {/* Minta Ulasan Tamu Baru Checkout (OTA & Direct/Google Maps) */}
+      <div className="bg-white border border-stone-200 rounded-2xl shadow-xs overflow-hidden">
+        {/* Header */}
+        <div className="px-5 py-4 bg-gradient-to-r from-amber-50/60 via-stone-50/40 to-white border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-100 text-amber-800 border border-amber-200/80 shadow-2xs shrink-0">
+              <Star className="w-4 h-4 fill-amber-500 text-amber-600" />
+            </span>
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-bold text-stone-900">
+                  Minta Ulasan Tamu Baru Checkout ({reviewsList.length})
+                </h3>
+                {pendingReviewsCount > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 animate-pulse">
+                    🟡 {pendingReviewsCount} Perlu Chat
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                    🟢 Semua Selesai
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-stone-500 mt-0.5">
+                Kirim chat WhatsApp meminta ulasan positif ke OTA masing-masing (Trip.com, Agoda, Tiket.com, Booking.com, Traveloka) atau ulasan bintang 5 Google Maps untuk tamu Walk-in / Direct.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenWaTemplateModal('review_ota')}
+              className="px-3 py-1.5 bg-white hover:bg-stone-50 text-stone-700 border border-stone-200 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors shadow-2xs cursor-pointer"
+              title="Atur Template Pesan Ulasan OTA"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-stone-500" />
+              <span>Template OTA</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenWaTemplateModal('review_direct')}
+              className="px-3 py-1.5 bg-white hover:bg-stone-50 text-stone-700 border border-stone-200 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors shadow-2xs cursor-pointer"
+              title="Atur Template Pesan Ulasan Direct / Google Maps"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-stone-500" />
+              <span>Template Google</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Filter Toolbar */}
+        <div className="px-5 py-2.5 bg-stone-50/70 border-b border-stone-100 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          {/* Channel Filters */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-stone-400 mr-1 flex items-center gap-1">
+              <Filter className="w-3 h-3" />
+              Saluran:
+            </span>
+            <button
+              type="button"
+              onClick={() => setReviewFilterChannel('ALL')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                reviewFilterChannel === 'ALL'
+                  ? 'bg-stone-800 text-white shadow-2xs'
+                  : 'bg-white text-stone-600 border border-stone-200 hover:bg-stone-100'
+              }`}
+            >
+              Semua ({reviewsList.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewFilterChannel('OTA')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                reviewFilterChannel === 'OTA'
+                  ? 'bg-purple-700 text-white shadow-2xs'
+                  : 'bg-white text-purple-700 border border-purple-200 hover:bg-purple-50'
+              }`}
+            >
+              Tamu OTA ({otaReviewsCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewFilterChannel('DIRECT')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                reviewFilterChannel === 'DIRECT'
+                  ? 'bg-emerald-700 text-white shadow-2xs'
+                  : 'bg-white text-emerald-800 border border-emerald-200 hover:bg-emerald-50'
+              }`}
+            >
+              Walk-in / Direct ({directReviewsCount})
+            </button>
+          </div>
+
+          {/* Status Filters */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-stone-400 mr-1">
+              Status:
+            </span>
+            <button
+              type="button"
+              onClick={() => setReviewFilterStatus('ALL')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                reviewFilterStatus === 'ALL'
+                  ? 'bg-stone-700 text-white'
+                  : 'bg-white text-stone-600 border border-stone-200 hover:bg-stone-100'
+              }`}
+            >
+              Semua
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewFilterStatus('PENDING')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                reviewFilterStatus === 'PENDING'
+                  ? 'bg-amber-600 text-white'
+                  : 'bg-white text-amber-700 border border-amber-200 hover:bg-amber-50'
+              }`}
+            >
+              🟡 Belum Chat ({pendingReviewsCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewFilterStatus('DONE')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                reviewFilterStatus === 'DONE'
+                  ? 'bg-emerald-700 text-white'
+                  : 'bg-white text-emerald-700 border border-emerald-200 hover:bg-emerald-50'
+              }`}
+            >
+              🟢 Sudah Chat ({doneReviewsCount})
+            </button>
+          </div>
+        </div>
+
+        {/* List of checkout review items */}
+        <div className="divide-y divide-stone-100 max-h-96 overflow-y-auto">
+          {filteredReviews.length === 0 ? (
+            <div className="p-8 text-center text-stone-400 text-xs">
+              Tidak ada data tamu checkout yang cocok dengan filter aktif (14 hari terakhir).
+            </div>
+          ) : (
+            filteredReviews.map((item) => {
+              const hasWa = Boolean(normalizeWaPhone(item.guest_phone));
+              const isCopied = copiedReservationId === item.reservation_id;
+              const isOta = item.channel_type === 'OTA';
+              const targetName = isOta ? item.ota_source_name || 'OTA' : 'Google Maps';
+
+              return (
+                <div
+                  key={item.reservation_id}
+                  className={`p-3.5 sm:px-5 hover:bg-stone-50/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                    !item.is_contacted ? 'bg-amber-50/20' : ''
+                  }`}
+                >
+                  {/* Guest & Room & Stay Info */}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onSelectGuest(item.guest_id)}
+                        className="text-xs font-bold text-stone-900 hover:text-[#1E392A] hover:underline cursor-pointer truncate"
+                      >
+                        {item.guest_name}
+                      </button>
+
+                      {/* Channel Badge */}
+                      {isOta ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200">
+                          <Globe2 className="w-2.5 h-2.5" />
+                          <span>{item.ota_source_name || 'OTA'}</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                          <MapPin className="w-2.5 h-2.5" />
+                          <span>Walk-in / Direct</span>
+                        </span>
+                      )}
+
+                      {/* Room Badge */}
+                      <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-stone-100 text-stone-700 border border-stone-200">
+                        {item.room_number ? `Kmr ${item.room_number}` : 'Kamar -'} &middot; {item.room_type_name || 'Standar'}
+                      </span>
+
+                      {/* Contacted status */}
+                      {item.is_contacted ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100/90 text-emerald-800 border border-emerald-300">
+                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                          <span>Sudah Dihubungi</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                          <Clock className="w-3 h-3 text-amber-600" />
+                          <span>Wajib Chat Ulasan</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center flex-wrap gap-x-3 gap-y-1 text-[11px] text-stone-500 mt-1">
+                      <span>
+                        Checkout: <strong>{formatIndoShortDate(item.checked_out_at ? item.checked_out_at.slice(0, 10) : item.check_out)}</strong>
+                        {item.checked_out_at ? ` · ${String(item.checked_out_at).slice(11, 16)} WIB` : ''}
+                      </span>
+                      <span>&middot;</span>
+                      <span>
+                        Target Ulasan:{' '}
+                        <strong className={isOta ? 'text-purple-700' : 'text-emerald-700'}>
+                          {targetName}
+                        </strong>
+                      </span>
+                      {item.guest_phone && (
+                        <>
+                          <span>&middot;</span>
+                          <span className="font-mono text-stone-600">{item.guest_phone}</span>
+                        </>
+                      )}
+                      {item.contacted_at && (
+                        <>
+                          <span>&middot;</span>
+                          <span className="text-emerald-700 font-medium">
+                            Dihubungi {String(item.contacted_at).slice(0, 10) !== String(item.checked_out_at || item.check_out || '').slice(0, 10) ? `${formatIndoShortDate(item.contacted_at.slice(0, 10))} ` : ''}{String(item.contacted_at).slice(11, 16)} WIB
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Actions: WA Chat button & Copy button */}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyReviewText(item)}
+                      className="p-1.5 rounded-xl border border-stone-200 bg-white hover:bg-stone-50 text-stone-600 hover:text-stone-900 transition-colors cursor-pointer shadow-2xs"
+                      title="Salin template teks pesan ulasan"
+                    >
+                      {isCopied ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!hasWa}
+                      onClick={() => handleSendReviewWa(item)}
+                      className={`px-3.5 py-1.5 text-xs font-semibold rounded-xl border flex items-center gap-2 transition-all cursor-pointer shadow-2xs ${
+                        !hasWa
+                          ? 'bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed opacity-60'
+                          : item.is_contacted
+                          ? 'bg-[#FAF8F3] hover:bg-[#F1EDE2] text-stone-700 border-[#E6DFC8]'
+                          : 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700 font-bold shadow-xs'
+                      }`}
+                      title={
+                        hasWa
+                          ? `Kirim chat WhatsApp meminta ulasan ${targetName} ke ${item.guest_name}`
+                          : 'Nomor telepon tidak tersedia'
+                      }
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>{item.is_contacted ? 'Chat Ulang (WA)' : 'Chat Minta Ulasan'}</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
         </div>
       </div>
 

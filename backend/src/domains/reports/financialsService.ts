@@ -74,6 +74,8 @@ export interface FinancialsReportResult {
     room_count: number;
     pos_total: number;
     pos_count: number;
+    minibar_total: number;
+    minibar_count: number;
     paid_total: number;
     unpaid_total: number;
   };
@@ -189,15 +191,44 @@ export async function calculateFinancials(
       )
   `;
 
-  // 0. Sales Breakdown (Room vs POS vs Total SALE — strictly excluding cancelled reservations/bookings/POS orders)
+  const isMinibarSql = `(
+    UPPER(COALESCE(t.category_code, '')) = 'MINIBAR_SALES'
+    OR UPPER(COALESCE(t.source_type, '')) = 'MINIBAR'
+    OR (
+      UPPER(COALESCE(t.source_type, '')) = 'FOLIO_ENTRY'
+      AND EXISTS (
+        SELECT 1 FROM folio_entries fe_mb
+        WHERE fe_mb.id::text = COALESCE(t.source_id, '')
+          AND fe_mb.property_id = t.property_id
+          AND (
+            UPPER(COALESCE(fe_mb.entry_type, '')) = 'MINIBAR'
+            OR UPPER(COALESCE(fe_mb.source_type, '')) = 'MINIBAR'
+            OR UPPER(COALESCE(fe_mb.revenue_category, '')) = 'MINIBAR_SALES'
+          )
+      )
+    )
+  )`;
+  const isPosSql = `(
+    NOT ${isMinibarSql}
+    AND (
+      UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER')
+      OR UPPER(COALESCE(t.category_code, '')) LIKE '%POS%'
+      OR UPPER(COALESCE(t.category_code, '')) LIKE '%FNB%'
+    )
+  )`;
+  const isRoomSql = `(NOT ${isMinibarSql} AND NOT ${isPosSql})`;
+
+  // 0. Sales Breakdown (Room vs POS vs Minibar vs Total SALE — strictly excluding cancelled reservations/bookings/POS orders)
   const salesBreakdownQuery = `
     SELECT
       COALESCE(SUM(t.net_amount), 0)::numeric(14,2) AS total,
       COUNT(*)::int AS count,
-      COALESCE(SUM(CASE WHEN UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER') OR UPPER(COALESCE(t.category_code, '')) LIKE '%POS%' OR UPPER(COALESCE(t.category_code, '')) LIKE '%FNB%' THEN t.net_amount ELSE 0 END), 0)::numeric(14,2) AS pos_total,
-      COUNT(*) FILTER (WHERE UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER') OR UPPER(COALESCE(t.category_code, '')) LIKE '%POS%' OR UPPER(COALESCE(t.category_code, '')) LIKE '%FNB%')::int AS pos_count,
-      COALESCE(SUM(CASE WHEN UPPER(COALESCE(t.source_type, '')) NOT IN ('POS', 'POS_ORDER') AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%POS%' AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%FNB%' THEN t.net_amount ELSE 0 END), 0)::numeric(14,2) AS room_total,
-      COUNT(*) FILTER (WHERE UPPER(COALESCE(t.source_type, '')) NOT IN ('POS', 'POS_ORDER') AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%POS%' AND UPPER(COALESCE(t.category_code, '')) NOT LIKE '%FNB%')::int AS room_count,
+      COALESCE(SUM(CASE WHEN ${isPosSql} THEN t.net_amount ELSE 0 END), 0)::numeric(14,2) AS pos_total,
+      COUNT(*) FILTER (WHERE ${isPosSql})::int AS pos_count,
+      COALESCE(SUM(CASE WHEN ${isMinibarSql} THEN t.net_amount ELSE 0 END), 0)::numeric(14,2) AS minibar_total,
+      COUNT(*) FILTER (WHERE ${isMinibarSql})::int AS minibar_count,
+      COALESCE(SUM(CASE WHEN ${isRoomSql} THEN t.net_amount ELSE 0 END), 0)::numeric(14,2) AS room_total,
+      COUNT(*) FILTER (WHERE ${isRoomSql})::int AS room_count,
       COALESCE(SUM(CASE WHEN UPPER(COALESCE(t.payment_status, '')) = 'PAID' THEN t.net_amount ELSE 0 END), 0)::numeric(14,2) AS paid_total,
       COALESCE(SUM(CASE WHEN UPPER(COALESCE(t.payment_status, '')) != 'PAID' THEN t.net_amount ELSE 0 END), 0)::numeric(14,2) AS unpaid_total
     FROM transactions t
@@ -361,7 +392,7 @@ export async function calculateFinancials(
   `;
   const incomeByMethodRes = await pool.query(incomeByMethodQuery, [propertyId, startDate, endDate]);
 
-  // 2. Expense (EXPENSE transaction type, reporting-eligible)
+  // 2. Expense (EXPENSE transaction type, reporting-eligible: APPROVED and not REJECTED/PENDING_APPROVAL)
   const expenseQuery = `
     SELECT
       COALESCE(SUM(t.net_amount), 0)::numeric(14,2) AS total,
@@ -371,6 +402,8 @@ export async function calculateFinancials(
       AND t.transaction_type = 'EXPENSE'
       AND t.deleted_at IS NULL
       AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+      AND COALESCE(UPPER(t.approval_status), 'APPROVED') = 'APPROVED'
+      AND UPPER(COALESCE(t.payment_status, 'PAID')) = 'PAID'
       AND t.transaction_date >= $2::date
       AND t.transaction_date <= $3::date
   `;
@@ -389,6 +422,8 @@ export async function calculateFinancials(
       AND t.transaction_type = 'EXPENSE'
       AND t.deleted_at IS NULL
       AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+      AND COALESCE(UPPER(t.approval_status), 'APPROVED') = 'APPROVED'
+      AND UPPER(COALESCE(t.payment_status, 'PAID')) = 'PAID'
       AND t.transaction_date >= $2::date
       AND t.transaction_date <= $3::date
     GROUP BY t.category_code, COALESCE(t.category_name, t.category_code)
@@ -406,6 +441,8 @@ export async function calculateFinancials(
       AND t.transaction_type = 'EXPENSE'
       AND t.deleted_at IS NULL
       AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+      AND COALESCE(UPPER(t.approval_status), 'APPROVED') = 'APPROVED'
+      AND UPPER(COALESCE(t.payment_status, 'PAID')) = 'PAID'
       AND t.transaction_date >= $2::date
       AND t.transaction_date <= $3::date
     GROUP BY t.department_code
@@ -452,6 +489,7 @@ export async function calculateFinancials(
       AND t.transaction_type = 'EXPENSE'
       AND t.deleted_at IS NULL
       AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+      AND COALESCE(UPPER(t.approval_status), 'APPROVED') = 'APPROVED'
       AND t.transaction_date >= $2::date
       AND t.transaction_date <= $3::date
     ORDER BY t.transaction_date DESC, t.id DESC
@@ -471,6 +509,7 @@ export async function calculateFinancials(
         AND t.transaction_type = 'PURCHASE'
         AND t.deleted_at IS NULL
         AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+        AND COALESCE(UPPER(t.approval_status), 'APPROVED') != 'REJECTED'
         AND t.transaction_date >= $2::date
         AND t.transaction_date <= $3::date
       UNION ALL
@@ -479,7 +518,8 @@ export async function calculateFinancials(
         CASE WHEN ppo.status = 'COMPLETED' THEN 'PAID' ELSE 'UNPAID' END AS payment_status
       FROM pos_purchase_orders ppo
       WHERE ppo.property_id = $1
-        AND COALESCE(ppo.status, 'DRAFT') != 'CANCELLED'
+        AND COALESCE(UPPER(ppo.status), 'DRAFT') = 'COMPLETED'
+        AND COALESCE(UPPER(ppo.approval_status), 'APPROVED') = 'APPROVED'
         AND ppo.order_date >= $2::date
         AND ppo.order_date <= $3::date
         AND NOT EXISTS (
@@ -599,9 +639,10 @@ export async function calculateFinancials(
       COUNT(*) FILTER (WHERE transaction_type = 'PURCHASE')::int AS purchase_count,
       COALESCE(SUM(CASE WHEN transaction_type = 'EXPENSE' THEN net_amount ELSE 0 END), 0)::numeric(14,2) AS expense_total,
       COUNT(*) FILTER (WHERE transaction_type = 'EXPENSE')::int AS expense_count,
-      COALESCE(SUM(net_amount), 0)::numeric(14,2) AS grand_total,
-      COUNT(*)::int AS grand_count
+      COALESCE(SUM(CASE WHEN transaction_type IN ('SALE', 'INCOME') THEN net_amount ELSE 0 END), 0)::numeric(14,2) AS grand_total,
+      COUNT(*) FILTER (WHERE transaction_type IN ('SALE', 'INCOME'))::int AS grand_count
     FROM tx_with_resolved_method
+    WHERE UPPER(COALESCE(resolved_method, '')) <> 'COMPLIMENTARY'
     GROUP BY resolved_method
     ORDER BY grand_total DESC, grand_count DESC
   `;
@@ -672,6 +713,8 @@ export async function calculateFinancials(
       room_count: Number(sbRow.room_count || 0),
       pos_total: Number(sbRow.pos_total || 0),
       pos_count: Number(sbRow.pos_count || 0),
+      minibar_total: Number(sbRow.minibar_total || 0),
+      minibar_count: Number(sbRow.minibar_count || 0),
       paid_total: Number(sbRow.paid_total || 0),
       unpaid_total: Number(sbRow.unpaid_total || 0),
     },

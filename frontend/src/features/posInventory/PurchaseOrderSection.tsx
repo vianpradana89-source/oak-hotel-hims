@@ -600,19 +600,14 @@ export default function PurchaseOrderSection({
                             className="w-full text-xs p-1.5 border border-gray-300 rounded focus:outline-none"
                           >
                             <option value="">-- Pilih Bahan Baku / Produk Stok --</option>
-                            {rawMaterials.map((rm) => {
-                              const isTracked = rm.track_stock !== false && rm.track_inventory !== false;
-                              return (
-                                <option
-                                  key={rm.id}
-                                  value={rm.id}
-                                  disabled={!isTracked && Number(rm.id) !== Number(item.product_id)}
-                                >
-                                  {rm.name} ({rm.canonical_base_unit_code || rm.base_unit || 'UNIT'})
-                                  {!isTracked ? ' — [Non-Stok: Aktifkan Lacak Stok di Master Barang & Produk]' : ''}
-                                </option>
-                              );
-                            })}
+                            {rawMaterials.map((rm) => (
+                              <option
+                                key={rm.id}
+                                value={rm.id}
+                              >
+                                {rm.name} ({rm.canonical_base_unit_code || rm.base_unit || 'UNIT'})
+                              </option>
+                            ))}
                           </select>
                         </div>
 

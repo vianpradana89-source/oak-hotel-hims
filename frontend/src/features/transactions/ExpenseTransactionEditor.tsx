@@ -53,6 +53,7 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
   const [recipientBankName, setRecipientBankName] = useState<string>('');
   const [recipientBankAccount, setRecipientBankAccount] = useState<string>('');
   const [recipientBankHolder, setRecipientBankHolder] = useState<string>('');
+  const [recipientEmail, setRecipientEmail] = useState<string>('');
 
   // Upload Evidence
   const [paymentProofFile, setPaymentProofFile] = useState<File | null>(null);
@@ -61,6 +62,35 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
+
+  const normalizeDeptCodeToAvailable = (
+    rawCode: string | null | undefined,
+    depts: DepartmentOption[]
+  ): string => {
+    const code = String(rawCode || '').trim();
+    if (!depts || depts.length === 0) return code || 'MAINTENANCE';
+    const upper = code.toUpperCase();
+    const direct = depts.find(
+      (d) => d.code.toUpperCase() === upper || d.name.toUpperCase() === upper
+    );
+    if (direct) return direct.code;
+
+    const legacyMap: Record<string, string> = {
+      FRONT_OFFICE: 'FO',
+      HOUSEKEEPING: 'HK',
+      FNB: 'FB',
+      MAINTENANCE: 'EN',
+      ADMIN: 'FA',
+      HRD: 'HR',
+      GENERAL: 'GA',
+    };
+    const mapped = legacyMap[upper];
+    if (mapped) {
+      const found = depts.find((d) => d.code.toUpperCase() === mapped);
+      if (found) return found.code;
+    }
+    return code || depts[0].code;
+  };
 
   // EDIT-1B: Load initial data in edit mode
   useEffect(() => {
@@ -71,7 +101,9 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
         .then((data) => {
           setTxDate(data.transaction_date || new Date().toISOString().split('T')[0]);
           setCategoryCode(data.category_code || 'EXPENSE_UTILITIES');
-          setDepartmentCode(data.department_code || 'MAINTENANCE');
+          setDepartmentCode((prev) =>
+            normalizeDeptCodeToAvailable(data.department_code || prev || 'MAINTENANCE', departments)
+          );
           setPartyName(data.party_name || '');
           setSelectedSupplier(initialSupplier);
           setDescription(data.description || '');
@@ -79,9 +111,10 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
           setPaymentMethod(data.payment_method || 'CASH');
           setSourceRef(data.source_reference || '');
           setNotes(data.notes || '');
-          setRecipientBankName(data.recipient_bank_name || '');
-          setRecipientBankAccount(data.recipient_bank_account || '');
-          setRecipientBankHolder(data.recipient_bank_holder || '');
+          setRecipientBankName(data.recipient_bank_name || data.supplier_bank_name || '');
+          setRecipientBankAccount(data.recipient_bank_account || data.supplier_bank_account || '');
+          setRecipientBankHolder(data.recipient_bank_holder || data.supplier_bank_holder || '');
+          setRecipientEmail(data.recipient_email || data.supplier_email || '');
           setLoading(false);
         })
         .catch(() => {
@@ -91,6 +124,12 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
     }
   }, [propertyId, editMode, initialData, initialSupplier]);
 
+  useEffect(() => {
+    if (departments.length > 0) {
+      setDepartmentCode((prev) => normalizeDeptCodeToAvailable(prev, departments));
+    }
+  }, [departments]);
+
   const loadCategories = async () => {
     try {
       const data = await fetchCategoriesApi(propertyId);
@@ -99,7 +138,12 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
       setDepartments(data.departments);
       if (expenseCats.length > 0 && !editMode) {
         setCategoryCode(expenseCats[0].code);
-        setDepartmentCode(expenseCats[0].default_department || 'GENERAL');
+        setDepartmentCode(
+          normalizeDeptCodeToAvailable(
+            expenseCats[0].default_department || 'GENERAL',
+            data.departments
+          )
+        );
       }
     } catch (err: any) {
       console.error('Failed to load categories', err);
@@ -110,7 +154,7 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
     setCategoryCode(code);
     const cat = categories.find((c) => c.code === code);
     if (cat && cat.default_department) {
-      setDepartmentCode(cat.default_department);
+      setDepartmentCode(normalizeDeptCodeToAvailable(cat.default_department, departments));
     }
   };
 
@@ -156,26 +200,27 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
           recipient_bank_name: recipientBankName.trim() || null,
           recipient_bank_account: recipientBankAccount.trim() || null,
           recipient_bank_holder: recipientBankHolder.trim() || null,
+          recipient_email: recipientEmail.trim() || null,
         });
 
-        // Upload Payment Proof Attachment (if provided)
+        // Upload Nota Pengajuan Attachment (if provided)
         if (paymentProofFile) {
           try {
             await uploadTransactionAttachmentApi(
               updated.id,
               propertyId,
               paymentProofFile,
-              'PAYMENT_PROOF',
+              'INVOICE',
               actorName
             );
           } catch (_e) {
-            console.error('Failed to upload expense payment proof', _e);
+            console.error('Failed to upload expense invoice attachment', _e);
           }
         }
 
         onSuccess(updated.id);
       } else {
-        // CREATE mode (unchanged)
+        // CREATE mode: Pengajuan Pengeluaran (is_paid: false -> Menunggu Persetujuan & Belum Bayar)
         const created = await createExpenseTransactionApi({
           property_id: propertyId,
           transaction_date: txDate,
@@ -188,25 +233,27 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
           amount: numAmount,
           payment_method: paymentMethod,
           source_reference: sourceRef.trim() || null,
+          is_paid: false,
           notes: notes.trim() || null,
           actor_name: actorName,
           recipient_bank_name: recipientBankName.trim() || null,
           recipient_bank_account: recipientBankAccount.trim() || null,
           recipient_bank_holder: recipientBankHolder.trim() || null,
+          recipient_email: recipientEmail.trim() || null,
         });
 
-        // Upload Payment Proof Attachment
+        // Upload Supporting Invoice/Nota Attachment if provided during submission
         if (paymentProofFile) {
           try {
             await uploadTransactionAttachmentApi(
               created.id,
               propertyId,
               paymentProofFile,
-              'PAYMENT_PROOF',
+              'INVOICE',
               actorName
             );
           } catch (_e) {
-            console.error('Failed to upload expense payment proof', _e);
+            console.error('Failed to upload expense attachment', _e);
           }
         }
 
@@ -234,12 +281,12 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
           </button>
           <div>
             <h2 className="text-lg font-bold text-slate-800">
-              {editMode ? 'Edit Transaksi Pengeluaran' : 'Transaksi Pengeluaran Operasional'}
+              {editMode ? 'Edit Pengajuan / Transaksi Pengeluaran' : 'Pengajuan Pengeluaran Operasional'}
             </h2>
             <p className="text-xs text-slate-500">
               {editMode
                 ? `Edit transaksi ${initialData?.transaction_no || ''} — hanya bisa diedit saat status PROSES`
-                : 'Catat biaya utilitas, gaji/upah harian, operasional front desk, marketing, perbaikan gedung, atau kas kecil'}
+                : 'Ajukan biaya utilitas, gaji/upah tukang & harian, operasional front desk, atau perbaikan. Pembayaran dilakukan setelah disetujui.'}
             </p>
           </div>
         </div>
@@ -346,8 +393,8 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
               </div>
             </div>
 
-            {/* EXPENSE-1D: Recipient Bank Snapshot */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* EXPENSE-1D: Recipient Bank & Email Snapshot */}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
                   Nama Bank (Opsional)
@@ -381,6 +428,18 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
                   placeholder="Contoh: PT Listrik Jaya"
                   value={recipientBankHolder}
                   onChange={(e) => setRecipientBankHolder(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-emerald-600 outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Email Penerima / Vendor (Opsional)
+                </label>
+                <input
+                  type="email"
+                  placeholder="Contoh: billing@pln.co.id"
+                  value={recipientEmail}
+                  onChange={(e) => setRecipientEmail(e.target.value)}
                   className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-emerald-600 outline-none"
                 />
               </div>
@@ -510,7 +569,7 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Metode Pembayaran <span className="text-rose-500">*</span>
+                    Rencana Metode Pembayaran <span className="text-rose-500">*</span>
                   </label>
                   <select
                     value={paymentMethod}
@@ -522,6 +581,11 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
                     <option value="QRIS">QRIS</option>
                     <option value="EDC">Debit / Kartu Kredit Perusahaan</option>
                   </select>
+                  {!editMode && (
+                    <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-2">
+                      <strong>Alur Pengajuan:</strong> Pengeluaran akan tercatat sebagai <strong>Menunggu Persetujuan (Belum Bayar)</strong>. Setelah <strong>Disetujui</strong>, otomatis masuk ke daftar <strong>Hutang</strong> dan siap dilunasi dengan klik tombol <strong>Bayar</strong>.
+                    </p>
+                  )}
                 </div>
               </div>
             </div>
@@ -532,13 +596,13 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
                 <svg className="w-4 h-4 text-emerald-700" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
                 </svg>
-                4. Lampiran Bukti Pembayaran
+                4. Lampiran Nota / Dokumen Pengajuan
               </h3>
 
               <div className="space-y-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Bukti Nota / Struk / Slip Transfer
+                    Lampiran Nota Tagihan / Bon / Bukti Pendukung (Opsional)
                   </label>
                   <input
                     type="file"
@@ -580,8 +644,8 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7" />
               </svg>
               {submitting
-                ? (editMode ? 'Menyimpan Perubahan...' : 'Menyimpan Pengeluaran...')
-                : editMode ? 'Simpan Perubahan' : 'Simpan Transaksi Pengeluaran'}
+                ? (editMode ? 'Menyimpan Perubahan...' : 'Mengajukan Pengeluaran...')
+                : editMode ? 'Simpan Perubahan' : 'Ajukan Pengeluaran'}
             </button>
           </div>
         </form>
@@ -596,6 +660,10 @@ export const ExpenseTransactionEditor: React.FC<ExpenseTransactionEditorProps> =
         onSelect={(sup) => {
           setSelectedSupplier(sup);
           setPartyName(sup.name);
+          if (sup.bank_name) setRecipientBankName(sup.bank_name);
+          if (sup.bank_account) setRecipientBankAccount(sup.bank_account);
+          if (sup.bank_holder) setRecipientBankHolder(sup.bank_holder);
+          if (sup.email) setRecipientEmail(sup.email);
         }}
         onClose={() => setShowSupplierModal(false)}
       />

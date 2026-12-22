@@ -31,6 +31,7 @@ export interface PosRecipeIngredient {
 export interface PosProductRecipeResponse {
   product_id: number;
   product_name: string;
+  is_recipe_active?: boolean;
   ingredients: PosRecipeIngredient[];
 }
 
@@ -151,6 +152,33 @@ export async function saveRecipeIngredient(
   }
   const json = await res.json();
   return json.data;
+}
+
+/**
+ * Mengubah status aktif/nonaktif formula resep produk
+ */
+export async function toggleProductRecipeStatus(
+  productId: number,
+  is_recipe_active: boolean,
+  propertyId?: number
+): Promise<{ product_id: number; is_recipe_active: boolean; message: string }> {
+  const query = propertyId ? `?property_id=${propertyId}` : '';
+  const res = await authenticatedFetch(`/api/pos/products/${productId}/recipe/toggle${query}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ is_recipe_active, is_active: is_recipe_active }),
+  });
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({}));
+    throw new Error(errorData.message || 'Gagal mengubah status aktif formula resep');
+  }
+  const json = await res.json();
+  const d = json.data || {};
+  return {
+    product_id: d.product_id ?? d.productId ?? productId,
+    is_recipe_active: typeof d.is_recipe_active === 'boolean' ? d.is_recipe_active : is_recipe_active,
+    message: d.message || '',
+  };
 }
 
 /**

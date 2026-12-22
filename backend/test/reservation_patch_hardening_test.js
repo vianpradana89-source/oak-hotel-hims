@@ -1,7 +1,15 @@
 const { Pool } = require('pg');
+const {
+  assertSafeTestDatabase,
+  captureBaselineGuestFloor,
+  resolveSuperAdminActor,
+  cleanupReservationDependencyTree
+} = require('./legacy_integration_fixture_support');
 
 const baseUrl = (process.argv[2] || 'http://localhost:5000').replace(/\/$/, '');
 const runId = `PATCH-HARDEN-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+let superAdminActor = null;
+let baselineMaxGuestId = 0;
 
 let fetchFn = globalThis.fetch;
 if (!fetchFn) {
@@ -67,12 +75,16 @@ function computeBillingSummary(baseSubtotal, discountAmountInput, discountPercen
 
 async function request(method, path, body, correlationSuffix = '') {
   const correlationId = `${runId}${correlationSuffix ? `-${correlationSuffix}` : ''}`;
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Correlation-Id': correlationId
+  };
+  if (superAdminActor?.token) {
+    headers['Authorization'] = `Bearer ${superAdminActor.token}`;
+  }
   const response = await fetchFn(`${baseUrl}${path}`, {
     method,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Correlation-Id': correlationId
-    },
+    headers,
     body: body ? JSON.stringify(body) : undefined
   });
   const text = await response.text();
@@ -87,7 +99,7 @@ async function request(method, path, body, correlationSuffix = '') {
 
 async function getRooms() {
   const result = await pool.query(`
-    SELECT r.id, COALESCE(rt.name, r.name) AS room_type
+    SELECT r.id, r.property_id, COALESCE(rt.name, r.name) AS room_type
     FROM rooms r
     LEFT JOIN room_types rt ON rt.id = r.room_type_id
     ORDER BY r.id ASC
@@ -95,6 +107,7 @@ async function getRooms() {
   assert(result.rows.length > 0, 'No rooms available for hardening test');
   return result.rows.map((row) => ({
     id: Number(row.id),
+    propertyId: Number(row.property_id || 0),
     roomType: String(row.room_type || '')
   }));
 }
@@ -102,6 +115,7 @@ async function getRooms() {
 async function findReservationCandidate() {
   const rooms = await getRooms();
   const offsets = [45, 52, 59, 66, 73, 80, 87, 94, 101, 108, 115, 122, 129, 136];
+  let lastFailure = null;
 
   for (const room of rooms.slice(0, 8)) {
     for (const offset of offsets) {
@@ -125,10 +139,25 @@ async function findReservationCandidate() {
           response: result.json.data
         };
       }
+      lastFailure = {
+        roomId: room.id,
+        offset,
+        status: result.status,
+        text: String(result.text || '').slice(0, 240)
+      };
+      if (result.status === 401 || result.status === 403) {
+        break;
+      }
+    }
+    if (lastFailure && (lastFailure.status === 401 || lastFailure.status === 403)) {
+      break;
     }
   }
 
-  throw new Error('Unable to create a stable reservation candidate for patch hardening test');
+  const diagnosticSuffix = lastFailure
+    ? ` (lastStatus=${lastFailure.status} room=${lastFailure.roomId} offset=${lastFailure.offset} body=${lastFailure.text})`
+    : '';
+  throw new Error(`Unable to create a stable reservation candidate for patch hardening test${diagnosticSuffix}`);
 }
 
 async function fetchReservation(reservationId) {
@@ -211,6 +240,7 @@ async function cleanup(context) {
   try {
     await client.query('BEGIN');
     const reservation = await client.query('SELECT * FROM reservations WHERE id = $1 FOR UPDATE', [context.reservationId]);
+    let cleanupPlan = null;
     if (reservation.rows.length === 1) {
       const roomType = String(context.room.roomType || '');
       const dates = [];
@@ -230,15 +260,20 @@ async function cleanup(context) {
         );
       }
 
-      await client.query('DELETE FROM audit_logs WHERE entity = $1 AND record_id = $2::text', ['RESERVATION', String(context.reservationId)]);
-      await client.query('DELETE FROM audit_logs WHERE entity = $1 AND record_id = $2::text', ['BOOKING', String(context.bookingId)]);
-      await client.query('DELETE FROM folio_entries WHERE reservation_id = $1', [context.reservationId]);
-      await client.query('DELETE FROM payment_transactions WHERE reservation_id = $1', [context.reservationId]);
-      await client.query('DELETE FROM reservations WHERE id = $1', [context.reservationId]);
-      await client.query('DELETE FROM bookings WHERE id = $1', [context.bookingId]);
+      cleanupPlan = await cleanupReservationDependencyTree(client, {
+        reservationIds: [Number(context.reservationId)],
+        bookingIds: context.bookingId ? [Number(context.bookingId)] : [],
+        correlationPrefixes: [runId],
+        ownedGuestNamePrefixes: [runId],
+        baselineMaxGuestId,
+        evidenceFilePaths: []
+      });
     }
 
     await client.query('COMMIT');
+    if (cleanupPlan) {
+      await cleanupPlan.flushEvidenceFiles();
+    }
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -253,6 +288,13 @@ async function main() {
   let baselineAuditCount = null;
 
   try {
+    await assertSafeTestDatabase(pool);
+    baselineMaxGuestId = await captureBaselineGuestFloor(pool);
+    const rooms = await getRooms();
+    superAdminActor = await resolveSuperAdminActor(pool, {
+      propertyId: rooms[0].propertyId
+    });
+
     context = await findReservationCandidate();
     const reservationId = Number(context.response.id);
     assert(Number.isFinite(reservationId), 'Reservation creation did not return a valid id');

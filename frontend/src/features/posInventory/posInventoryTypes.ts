@@ -28,6 +28,9 @@ export interface InventoryValuationItem {
   location_type: string;
   storage_sublocation?: string | null;
   base_unit_code: string;
+  default_packaging_code?: string | null;
+  default_packaging_label?: string | null;
+  default_packaging_factor?: string | null;
   quantity: string;
   unit_cost: string | null;
   last_unit_cost?: string | null;
@@ -141,9 +144,15 @@ export type StockAdjustmentReasonCode =
   | 'KADALUARSA'
   | 'PEMAKAIAN_INTERNAL'
   | 'KOREKSI_ADMIN'
-  | 'SAMPLE';
+  | 'SAMPLE'
+  | string;
 
-export const STOCK_ADJUSTMENT_REASONS: Array<{ code: StockAdjustmentReasonCode; label: string }> = [
+export interface StockAdjustmentReasonOption {
+  code: string;
+  label: string;
+}
+
+export const STOCK_ADJUSTMENT_REASONS: StockAdjustmentReasonOption[] = [
   { code: 'RUSAK', label: 'Barang Rusak / Pecah / Cacat' },
   { code: 'HILANG', label: 'Selisih / Barang Hilang' },
   { code: 'KADALUARSA', label: 'Kadaluarsa / Expired' },
@@ -158,6 +167,7 @@ export interface StockAdjustmentPayload {
   location_id: number;
   adjustment_type: 'IN' | 'OUT';
   reason_code: StockAdjustmentReasonCode;
+  reason_label?: string;
   quantity: number | string;
   packaging_id?: number | null;
   operation_key: string;

@@ -37,7 +37,23 @@ function hasRows(result: any): boolean {
   return Array.isArray(result?.rows) && result.rows.length > 0;
 }
 
+let _hkAlarmColumnChecked = false;
+async function ensureHkAlarmColumn(client: PoolClient | Pool): Promise<void> {
+  if (_hkAlarmColumnChecked) return;
+  try {
+    await client.query(`
+      ALTER TABLE IF EXISTS property_housekeeping_settings
+      ADD COLUMN IF NOT EXISTS alarm_repeat_mode VARCHAR(20) NOT NULL DEFAULT '3x'
+    `);
+    _hkAlarmColumnChecked = true;
+  } catch {
+    // non-fatal
+  }
+}
+
 export function formatSettingsRecord(row: any): PropertyHousekeepingSettings {
+  const validModes = ['1x', '3x', '5x', '10x', 'loop'];
+  const rawMode = String(row.alarm_repeat_mode || '3x').trim();
   return {
     id: Number(row.id),
     property_id: Number(row.property_id),
@@ -49,6 +65,7 @@ export function formatSettingsRecord(row: any): PropertyHousekeepingSettings {
     default_room_cleaning_template_code: row.default_cleaning_template_code || 'STANDARD_ROOM_CLEANING',
     default_checkout_template_code: row.default_checkout_template_code || 'CHECKOUT_INSPECTION',
     default_checkout_inspection_template_code: row.default_checkout_template_code || 'CHECKOUT_INSPECTION',
+    alarm_repeat_mode: validModes.includes(rawMode) ? rawMode : '3x',
     created_at: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
     updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString()
   };
@@ -58,6 +75,7 @@ export async function getPropertyHousekeepingSettings(
   client: PoolClient | Pool,
   propertyId: number
 ): Promise<PropertyHousekeepingSettings> {
+  await ensureHkAlarmColumn(client);
   const res = await client.query(
     'SELECT * FROM property_housekeeping_settings WHERE property_id = $1',
     [propertyId]
@@ -145,6 +163,12 @@ export async function updatePropertyHousekeepingSettings(
     defaultCheckoutTemplate = trimmed;
   }
 
+  const validAlarmModes = ['1x', '3x', '5x', '10x', 'loop'];
+  const alarmRepeatMode =
+    settings.alarm_repeat_mode && validAlarmModes.includes(String(settings.alarm_repeat_mode).trim())
+      ? String(settings.alarm_repeat_mode).trim()
+      : (current.alarm_repeat_mode || '3x');
+
   // 3. Atomic UPSERT
   const res = await client.query(
     `INSERT INTO property_housekeeping_settings (
@@ -155,9 +179,10 @@ export async function updatePropertyHousekeepingSettings(
        housekeeping_category_bulk_check_enabled,
        default_cleaning_template_code,
        default_checkout_template_code,
+       alarm_repeat_mode,
        updated_at
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
      ON CONFLICT (property_id) DO UPDATE
      SET require_final_inspection = EXCLUDED.require_final_inspection,
          require_checkout_room_check = EXCLUDED.require_checkout_room_check,
@@ -165,9 +190,10 @@ export async function updatePropertyHousekeepingSettings(
          housekeeping_category_bulk_check_enabled = EXCLUDED.housekeeping_category_bulk_check_enabled,
          default_cleaning_template_code = EXCLUDED.default_cleaning_template_code,
          default_checkout_template_code = EXCLUDED.default_checkout_template_code,
+         alarm_repeat_mode = EXCLUDED.alarm_repeat_mode,
          updated_at = NOW()
      RETURNING *`,
-    [propertyId, requireFinalInspection, requireCheckoutRoomCheck, allowCalendarOverride, categoryBulkCheckEnabled, defaultCleaningTemplate, defaultCheckoutTemplate]
+    [propertyId, requireFinalInspection, requireCheckoutRoomCheck, allowCalendarOverride, categoryBulkCheckEnabled, defaultCleaningTemplate, defaultCheckoutTemplate, alarmRepeatMode]
   );
 
   const formatted = formatSettingsRecord(res.rows[0]);
@@ -182,10 +208,61 @@ export async function updatePropertyHousekeepingSettings(
   return formatted;
 }
 
+let _checklistRoomTypeScopeColumnChecked = false;
+async function ensureChecklistItemRoomTypeScopeColumn(client: PoolClient | Pool): Promise<void> {
+  if (_checklistRoomTypeScopeColumnChecked) return;
+  try {
+    await client.query(`
+      ALTER TABLE IF EXISTS checklist_template_items
+      ADD COLUMN IF NOT EXISTS applicable_room_type_ids JSONB DEFAULT NULL
+    `);
+    _checklistRoomTypeScopeColumnChecked = true;
+  } catch {
+    // non-fatal
+  }
+}
+
+export function normalizeApplicableRoomTypeIds(raw: unknown): number[] | null {
+  if (raw === null || raw === undefined) return null;
+  let arr: unknown[] | null = null;
+  if (Array.isArray(raw)) {
+    arr = raw;
+  } else if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = null;
+    }
+  }
+  if (!arr || arr.length === 0) return null;
+  const ids = Array.from(
+    new Set(
+      arr
+        .map((v) => Number(v))
+        .filter((n) => Number.isInteger(n) && n > 0)
+    )
+  );
+  return ids.length > 0 ? ids : null;
+}
+
+export function isChecklistItemApplicableToRoomType(
+  applicableIds: unknown,
+  roomTypeId: number | null | undefined
+): boolean {
+  const normalized = normalizeApplicableRoomTypeIds(applicableIds);
+  // null or empty array = Semua Tipe Kamar
+  if (!normalized || normalized.length === 0) return true;
+  // If task has no room / room_type_id, include by default
+  if (!roomTypeId || !Number.isInteger(Number(roomTypeId))) return true;
+  return normalized.includes(Number(roomTypeId));
+}
+
 export async function getChecklistTemplates(
   client: PoolClient | Pool,
   propertyId: number
 ): Promise<ChecklistTemplate[]> {
+  await ensureChecklistItemRoomTypeScopeColumn(client);
   const tRes = await client.query(
     `SELECT * FROM checklist_templates WHERE property_id = $1 ORDER BY sort_order ASC, id ASC`,
     [propertyId]
@@ -291,14 +368,47 @@ export async function getChecklistTemplateByCode(
 }
 
 export async function snapshotTemplateToChecklist(
-  client: PoolClient,
+  client: PoolClient | Pool,
   taskId: number,
   propertyId: number,
   templateCode: string
 ): Promise<TaskChecklistItem[]> {
-  const template = await getChecklistTemplateByCode(client, propertyId, templateCode);
+  await ensureChecklistItemRoomTypeScopeColumn(client);
+  let template = await getChecklistTemplateByCode(client as PoolClient, propertyId, templateCode);
+  const hasActiveItems = (tpl: ChecklistTemplate | null) =>
+    Boolean(tpl && tpl.is_active && !tpl.is_archived && Array.isArray(tpl.items) && tpl.items.some((it) => it.is_active && !it.is_archived));
+
+  if (!hasActiveItems(template)) {
+    const settings = await getPropertyHousekeepingSettings(client as PoolClient, propertyId);
+    const fallbackCode = settings.default_cleaning_template_code || 'STANDARD_ROOM_CLEANING';
+    if (fallbackCode !== templateCode) {
+      template = await getChecklistTemplateByCode(client as PoolClient, propertyId, fallbackCode);
+    }
+    if (!hasActiveItems(template) && fallbackCode !== 'STANDARD_ROOM_CLEANING') {
+      template = await getChecklistTemplateByCode(client as PoolClient, propertyId, 'STANDARD_ROOM_CLEANING');
+    }
+  }
+
   if (!template || !template.items || template.items.length === 0) {
     return [];
+  }
+
+  // Resolve room_type_id of the task's room (if any) so facility-specific items (e.g. Bathtub) only apply to matching room types
+  let taskRoomTypeId: number | null = null;
+  try {
+    const rtRes = await client.query(
+      `SELECT r.room_type_id
+         FROM housekeeping_tasks ht
+         LEFT JOIN rooms r ON r.id = ht.room_id
+        WHERE ht.id = $1
+        LIMIT 1`,
+      [taskId]
+    );
+    if (hasRows(rtRes) && rtRes.rows[0].room_type_id) {
+      taskRoomTypeId = Number(rtRes.rows[0].room_type_id);
+    }
+  } catch {
+    // non-fatal
   }
 
   // Find active group IDs
@@ -313,6 +423,8 @@ export async function snapshotTemplateToChecklist(
     if (!item.is_active || item.is_archived) continue;
     // If item belongs to a group that is inactive or archived, exclude it!
     if (item.group_id && !activeGroupIds.has(item.group_id)) continue;
+    // Filter by room_type_id scope when applicable_room_type_ids is configured
+    if (!isChecklistItemApplicableToRoomType(item.applicable_room_type_ids, taskRoomTypeId)) continue;
 
     const groupName = item.group_name || item.section || 'RUANGAN KAMAR';
     const groupSort = item.group_sort_order !== undefined ? item.group_sort_order : 10;
@@ -349,12 +461,14 @@ export async function syncActiveTasksWithChecklistTemplates(
   specificTaskId?: number | null
 ): Promise<void> {
   try {
+    await ensureChecklistItemRoomTypeScopeColumn(client);
     const taskFilter = specificTaskId && Number.isInteger(Number(specificTaskId)) ? Number(specificTaskId) : null;
 
-    // 1. Remove checklist items from active (unfinished) tasks if their template item or template group was deleted, deactivated, or archived
+    // 1. Remove checklist items from active (unfinished) tasks if their template item or template group was deleted, deactivated, archived, or no longer matches the room's room_type_id
     await client.query(
       `DELETE FROM housekeeping_task_checklist_items tci
         USING housekeeping_tasks ht
+        LEFT JOIN rooms r ON r.id = ht.room_id
         WHERE tci.task_id = ht.id
           AND ht.property_id = $1
           AND ht.status IN ('REQUESTED', 'PENDING', 'ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS', 'BLOCKED')
@@ -366,6 +480,13 @@ export async function syncActiveTasksWithChecklistTemplates(
                WHERE ti.id = tci.template_item_id
                  AND ti.is_active = TRUE
                  AND COALESCE(ti.is_archived, FALSE) = FALSE
+                 AND (
+                   ti.applicable_room_type_ids IS NULL
+                   OR jsonb_typeof(ti.applicable_room_type_ids) != 'array'
+                   OR jsonb_array_length(ti.applicable_room_type_ids) = 0
+                   OR r.room_type_id IS NULL
+                   OR (ti.applicable_room_type_ids @> to_jsonb(r.room_type_id))
+                 )
             ))
             OR
             (COALESCE(tci.group_id, tci.source_group_id) IS NOT NULL AND NOT EXISTS (
@@ -412,7 +533,7 @@ export async function syncActiveTasksWithChecklistTemplates(
       [propertyId, taskFilter]
     );
 
-    // 3. Insert newly added active template items into active tasks that already use that template
+    // 3. Insert newly added active template items into active tasks that already use that template (respecting applicable_room_type_ids)
     await client.query(
       `INSERT INTO housekeeping_task_checklist_items (
          task_id, template_item_id, group_id, source_group_id, group_code, group_name, group_sort_order,
@@ -436,6 +557,7 @@ export async function syncActiveTasksWithChecklistTemplates(
          NOW(),
          NOW()
        FROM housekeeping_tasks ht
+       LEFT JOIN rooms r ON r.id = ht.room_id
        JOIN housekeeping_task_checklist_items existing_tci ON existing_tci.task_id = ht.id
        JOIN checklist_template_items existing_ti ON existing_ti.id = existing_tci.template_item_id
        JOIN checklist_template_items ti ON ti.template_id = existing_ti.template_id
@@ -447,6 +569,13 @@ export async function syncActiveTasksWithChecklistTemplates(
          AND ti.is_active = TRUE
          AND COALESCE(ti.is_archived, FALSE) = FALSE
          AND (ti.group_id IS NULL OR (tg.id IS NOT NULL AND tg.is_active = TRUE AND COALESCE(tg.is_archived, FALSE) = FALSE))
+         AND (
+           ti.applicable_room_type_ids IS NULL
+           OR jsonb_typeof(ti.applicable_room_type_ids) != 'array'
+           OR jsonb_array_length(ti.applicable_room_type_ids) = 0
+           OR r.room_type_id IS NULL
+           OR (ti.applicable_room_type_ids @> to_jsonb(r.room_type_id))
+         )
          AND NOT EXISTS (
            SELECT 1 FROM housekeeping_task_checklist_items check_tci
             WHERE check_tci.task_id = ht.id AND check_tci.template_item_id = ti.id
@@ -492,52 +621,13 @@ export async function getTaskChecklistItems(
     }
 
     if (templateCodeToUse) {
-      const template = await getChecklistTemplateByCode(client, propertyId, templateCodeToUse);
-      if (template && template.is_active && !template.is_archived && template.items && template.items.length > 0) {
-        const activeGroupIds = new Set(
-          (template.groups || [])
-            .filter((g) => g.is_active && !g.is_archived)
-            .map((g) => g.id)
+      const createdItems = await snapshotTemplateToChecklist(client, taskId, propertyId, templateCodeToUse);
+      if (createdItems.length > 0) {
+        await client.query(
+          `INSERT INTO audit_logs (module, action, entity, record_id, new_value, correlation_id, property_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          ['HOUSEKEEPING', 'HK_TASK_CHECKLIST_REPAIRED', 'HOUSEKEEPING_TASK', String(taskId), JSON.stringify({ repaired_items_count: createdItems.length, template_code: templateCodeToUse }), actor?.name || 'System Auto-Repair', propertyId]
         );
-
-        const createdItems: TaskChecklistItem[] = [];
-        for (const item of template.items) {
-          if (!item.is_active || item.is_archived) continue;
-          if (item.group_id && !activeGroupIds.has(item.group_id)) continue;
-
-          const groupName = item.group_name || item.section || 'RUANGAN KAMAR';
-          const groupSort = item.group_sort_order !== undefined ? item.group_sort_order : 10;
-
-          const ins = await client.query(
-            `INSERT INTO housekeeping_task_checklist_items
-              (task_id, template_item_id, group_id, source_group_id, group_code, group_name, group_sort_order, section, label, sort_order, is_required, requires_note, requires_photo, is_completed, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, false, NOW(), NOW())
-             RETURNING *`,
-            [
-              taskId,
-              item.id,
-              item.group_id || null,
-              item.group_id || null,
-              item.group_code || null,
-              groupName,
-              groupSort,
-              item.section,
-              item.label,
-              item.sort_order,
-              item.is_required,
-              item.requires_note,
-              item.requires_photo
-            ]
-          );
-          createdItems.push(ins.rows[0]);
-        }
-        if (createdItems.length > 0) {
-          await client.query(
-            `INSERT INTO audit_logs (module, action, entity, record_id, new_value, correlation_id, property_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            ['HOUSEKEEPING', 'HK_TASK_CHECKLIST_REPAIRED', 'HOUSEKEEPING_TASK', String(taskId), JSON.stringify({ repaired_items_count: createdItems.length, template_code: templateCodeToUse }), actor?.name || 'System Auto-Repair', propertyId]
-          );
-        }
         return createdItems;
       }
     }
@@ -818,6 +908,7 @@ export async function getHousekeepingDailyOperations(
 
   const arrivalsByRoom = new Map<number, any>();
   const departuresByRoom = new Map<number, any>();
+  const stayoversByRoom = new Map<number, any>();
 
   for (const r of reservations) {
     if (!r.room_id) continue;
@@ -829,15 +920,35 @@ export async function getHousekeepingDailyOperations(
     if (coKey === dateStr) {
       departuresByRoom.set(Number(r.room_id), r);
     }
+    if (
+      String(r.status || '').toUpperCase() === 'CHECKED_IN' &&
+      !['CANCELLED', 'NO_SHOW', 'CHECKED_OUT'].includes(String(r.stay_status || '').toUpperCase())
+    ) {
+      stayoversByRoom.set(Number(r.room_id), r);
+    }
   }
 
-  // 3. Query housekeeping tasks for property (active, non-archived, legacy-isolated)
+  // 3. Query housekeeping tasks for property (active, non-archived, legacy-isolated, plus latest completed per room)
   const tasksRes = await client.query(
     `SELECT t.*
      FROM housekeeping_tasks t
      WHERE t.property_id = $1
        AND COALESCE(t.is_archived, FALSE) = FALSE
        AND (t.room_id IS NOT NULL OR (t.task_category <> 'ROOM_OPERATIONS' AND t.task_type NOT IN ('ROOM_CLEANING', 'TURN_DOWN', 'DEEP_CLEAN', 'MAKEUP', 'STAYOVER_CLEANING', 'VIP_ROOM_PREPARATION', 'FINAL_INSPECTION', 'CHECKOUT_ROOM_CHECK')))
+       AND (
+         t.status NOT IN ('DONE', 'VERIFIED', 'CANCELLED')
+         OR ((t.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')::date = $2::date
+         OR (t.completed_at IS NOT NULL AND ((t.completed_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')::date = $2::date)
+         OR t.id IN (
+           SELECT DISTINCT ON (room_id) id
+           FROM housekeeping_tasks
+           WHERE property_id = $1
+             AND COALESCE(is_archived, FALSE) = FALSE
+             AND room_id IS NOT NULL
+             AND status IN ('DONE', 'VERIFIED')
+           ORDER BY room_id, id DESC
+         )
+       )
      ORDER BY
        CASE
          WHEN t.task_type = 'CHECKOUT_ROOM_CHECK' AND t.status IN ('ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS') THEN 1
@@ -849,7 +960,7 @@ export async function getHousekeepingDailyOperations(
        END,
        t.due_at ASC NULLS LAST,
        t.created_at ASC`,
-    [propertyId]
+    [propertyId, dateStr]
   );
 
   const taskIds = tasksRes.rows.map((t: any) => t.id);
@@ -857,7 +968,6 @@ export async function getHousekeepingDailyOperations(
   let checklistItemsMap = new Map<number, TaskChecklistItem[]>();
 
   if (taskIds.length > 0) {
-    await syncActiveTasksWithChecklistTemplates(client, propertyId);
     const itemsRes = await client.query(
       `SELECT * FROM housekeeping_task_checklist_items WHERE task_id = ANY($1::int[]) ORDER BY sort_order ASC, id ASC`,
       [taskIds]
@@ -880,6 +990,36 @@ export async function getHousekeepingDailyOperations(
         if (item.is_completed) sum.required_completed++;
       }
     }
+
+    // Materialize checklist items in DB for any active room task that has 0 items so item.id is always a real positive DB ID
+    for (const t of tasksRes.rows) {
+      const tid = Number(t.id);
+      const isTerminal = t.status === 'DONE' || t.status === 'VERIFIED' || t.status === 'CANCELLED';
+      if (
+        !isTerminal &&
+        ['ROOM_CLEANING', 'STAYOVER_CLEANING', 'DEEP_CLEAN', 'VIP_ROOM_PREPARATION', 'FINAL_INSPECTION', 'CHECKOUT_ROOM_CHECK'].includes(t.task_type) &&
+        (!checklistItemsMap.has(tid) || checklistItemsMap.get(tid)!.length === 0)
+      ) {
+        try {
+          const lazyItems = await getTaskChecklistItems(client, propertyId, tid);
+          if (lazyItems.length > 0) {
+            checklistItemsMap.set(tid, lazyItems);
+            const sum = { total: 0, completed: 0, required_total: 0, required_completed: 0 };
+            for (const item of lazyItems) {
+              sum.total++;
+              if (item.is_completed) sum.completed++;
+              if (item.is_required) {
+                sum.required_total++;
+                if (item.is_completed) sum.required_completed++;
+              }
+            }
+            checklistSummaryMap.set(tid, sum);
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+    }
   }
 
   const enrichedTasks: HousekeepingTaskRecord[] = tasksRes.rows.map((t: any) => {
@@ -892,7 +1032,8 @@ export async function getHousekeepingDailyOperations(
 
     const roomId = targetRoom ? Number(targetRoom.id) : (t.room_id ? Number(t.room_id) : null);
     const nextArr = roomId ? arrivalsByRoom.get(roomId) : null;
-    const isCleanTask = ['ROOM_CLEANING', 'DEEP_CLEAN', 'STAYOVER_CLEANING', 'VIP_ROOM_PREPARATION', 'CHECKOUT_ROOM_CHECK'].includes(t.task_type);
+    const activeStay = roomId ? stayoversByRoom.get(roomId) : null;
+    const isCleanTask = ['ROOM_CLEANING', 'DEEP_CLEAN', 'STAYOVER_CLEANING', 'MAKEUP', 'VIP_ROOM_PREPARATION', 'CHECKOUT_ROOM_CHECK'].includes(t.task_type);
     const isInspTask = t.task_type === 'FINAL_INSPECTION';
 
     const cleanedBy = t.cleaned_by_name || (isCleanTask ? t.assigned_user_name_snapshot : (targetRoom?.last_cleaned_by_name || null));
@@ -907,6 +1048,12 @@ export async function getHousekeepingDailyOperations(
       room_status: targetRoom ? targetRoom.status : null,
       room_type_name: targetRoom ? targetRoom.room_type_name : null,
       complimentary_restock_meta: t.complimentary_restock_meta || targetRoom?.complimentary_restock_meta || null,
+      active_stayover: activeStay ? {
+        reservation_id: activeStay.id,
+        guest_name: activeStay.guest_name,
+        check_in: activeStay.check_in,
+        check_out: activeStay.check_out
+      } : null,
       next_arrival: nextArr ? {
         reservation_id: nextArr.id,
         guest_name: nextArr.guest_name,
@@ -967,7 +1114,7 @@ export async function getHousekeepingDailyOperations(
 
     if (s === 'VACANT_DIRTY' || s === 'OCCUPIED_DIRTY' || s === 'DIRTY') dirtyCount++;
     else if (s === 'CLEANING') cleaningCount++;
-    else if (s === 'VACANT_CLEAN') vacantCleanCount++;
+    else if (s === 'VACANT_CLEAN' || s === 'OCCUPIED_CLEAN') vacantCleanCount++;
     else if (s === 'INSPECTED') inspectedCount++;
 
     if (s === 'OUT_OF_ORDER' || s === 'OUT_OF_SERVICE' || s === 'MAINTENANCE' || s === 'REPAIR' || hasActiveFinding || activeBlock) {
@@ -1334,8 +1481,27 @@ export async function ensureDirtyRoomCleaningTask(
   const roomRes = await client.query('SELECT room_number FROM rooms WHERE id = $1 AND property_id = $2', [roomId, propertyId]);
   const roomNumber = hasRows(roomRes) ? roomRes.rows[0].room_number : null;
 
+  // Check if an in-house (stayover) guest is currently checked into this room
+  const inHouseCheck = await client.query(
+    `SELECT r.id, r.guest_name, r.check_in, r.check_out
+     FROM reservations r
+     JOIN bookings b ON b.id = r.booking_id
+     WHERE b.property_id = $1
+       AND r.room_id = $2
+       AND UPPER(COALESCE(r.status, '')) = 'CHECKED_IN'
+       AND UPPER(COALESCE(r.stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW', 'CHECKED_OUT')
+     ORDER BY r.id DESC
+     LIMIT 1`,
+    [propertyId, roomId]
+  );
+  const isStayoverRoom =
+    hasRows(inHouseCheck) && options?.sourceType !== 'CHECKOUT_TRIGGER';
+  const stayoverGuest = isStayoverRoom ? inHouseCheck.rows[0] : null;
+
   const priority: HkTaskPriority = hasIncomingArrival ? 'TURNOVER' : 'NORMAL';
-  const title = hasIncomingArrival
+  const title = isStayoverRoom
+    ? `Make Up Room Kamar ${roomNumber || ''} (Tamu Menginap)`
+    : hasIncomingArrival
     ? `Turnover Pembersihan Kamar ${roomNumber || ''} (Arrival Hari Ini)`
     : `Pembersihan Kamar ${roomNumber || ''}`;
 
@@ -1347,8 +1513,11 @@ export async function ensureDirtyRoomCleaningTask(
       task_type: 'ROOM_CLEANING',
       room_id: roomId,
       room_number: roomNumber,
-      reservation_id: options?.reservationId || null,
+      reservation_id: options?.reservationId || stayoverGuest?.id || null,
       title,
+      description: isStayoverRoom
+        ? `Tamu Menginap: ${stayoverGuest?.guest_name || 'Tamu'} — Rapikan kamar & isi ulang complimentary harian (Air Mineral, Kopi/Teh, Amenitas). Jangan pindahkan barang pribadi tamu.`
+        : null,
       priority,
       source_type: options?.sourceType || 'DIRTY_ROOM_EVENT',
       source_entity_id: options?.sourceEntityId || (options?.reservationId ? String(options.reservationId) : null)
@@ -1572,7 +1741,16 @@ export async function updateTaskChecklistItem(
     throw Object.assign(new Error('Task not found in this property'), { statusCode: 404 });
   }
 
-  const res = await client.query(
+  let effectiveItemId = itemId;
+  if (effectiveItemId <= 0) {
+    const materialized = await getTaskChecklistItems(client, propertyId, taskId, actor);
+    const idx = Math.abs(effectiveItemId) - 1;
+    if (idx >= 0 && idx < materialized.length) {
+      effectiveItemId = Number(materialized[idx].id);
+    }
+  }
+
+  let res = await client.query(
     `UPDATE housekeeping_task_checklist_items
      SET is_completed = $1,
          completed_at = CASE WHEN $1 = true THEN COALESCE(completed_at, NOW()) ELSE NULL END,
@@ -1581,8 +1759,26 @@ export async function updateTaskChecklistItem(
          photo_storage_key = COALESCE($4, photo_storage_key)
      WHERE id = $5 AND task_id = $6
      RETURNING *`,
-    [payload.is_completed, actor?.name || 'Staff', payload.note || null, payload.photo_storage_key || null, itemId, taskId]
+    [payload.is_completed, actor?.name || 'Staff', payload.note || null, payload.photo_storage_key || null, effectiveItemId, taskId]
   );
+
+  if (!hasRows(res)) {
+    const materialized = await getTaskChecklistItems(client, propertyId, taskId, actor);
+    if (materialized.length > 0) {
+      const fallbackTarget = materialized[0];
+      res = await client.query(
+        `UPDATE housekeeping_task_checklist_items
+         SET is_completed = $1,
+             completed_at = CASE WHEN $1 = true THEN COALESCE(completed_at, NOW()) ELSE NULL END,
+             completed_by_name = CASE WHEN $1 = true THEN COALESCE(completed_by_name, $2) ELSE NULL END,
+             note = COALESCE($3, note),
+             photo_storage_key = COALESCE($4, photo_storage_key)
+         WHERE id = $5 AND task_id = $6
+         RETURNING *`,
+        [payload.is_completed, actor?.name || 'Staff', payload.note || null, payload.photo_storage_key || null, fallbackTarget.id, taskId]
+      );
+    }
+  }
 
   if (!hasRows(res)) {
     throw Object.assign(new Error('Checklist item not found for this task'), { statusCode: 404 });
@@ -1626,9 +1822,22 @@ export async function bulkUpdateCategoryChecklistItems(
     throw Object.assign(new Error('Tugas yang sudah selesai atau dibatalkan tidak dapat diubah.'), { statusCode: 400, code: 'TASK_FINALIZED' });
   }
 
+  // Ensure checklist items are materialized in DB if task currently has 0 items
+  const existingCountRes = await client.query(
+    `SELECT COUNT(*)::int AS cnt FROM housekeeping_task_checklist_items WHERE task_id = $1`,
+    [taskId]
+  );
+  if (Number(existingCountRes.rows[0]?.cnt || 0) === 0) {
+    await getTaskChecklistItems(client, propertyId, taskId, actor);
+  }
+
+  const positiveItemIds = Array.isArray(payload.item_ids)
+    ? payload.item_ids.map(Number).filter((n) => !isNaN(n) && n > 0)
+    : [];
+
   let targetItemIds: number[] = [];
-  if (Array.isArray(payload.item_ids) && payload.item_ids.length > 0) {
-    targetItemIds = payload.item_ids.map(Number).filter((n) => !isNaN(n) && n > 0);
+  if (positiveItemIds.length > 0) {
+    targetItemIds = positiveItemIds;
   } else {
     const catName = payload.category || payload.group_name || payload.section;
     if (!catName) {
@@ -1926,7 +2135,9 @@ export async function completeHousekeepingTask(
       // Check if stayover / in-house guest exists
       const inHouseRes = await client.query(
         `SELECT 1 FROM reservations
-         WHERE room_id = $1 AND status = 'CHECKED_IN' AND stay_status = 'IN_HOUSE'
+         WHERE room_id = $1
+           AND UPPER(COALESCE(status, '')) = 'CHECKED_IN'
+           AND UPPER(COALESCE(stay_status, '')) NOT IN ('CANCELLED', 'NO_SHOW', 'CHECKED_OUT')
          LIMIT 1`,
         [roomId]
       );
@@ -1946,7 +2157,7 @@ export async function completeHousekeepingTask(
       await client.query(
         `UPDATE housekeeping_tasks
          SET status = 'DONE', completed_at = NOW(), completion_note = 'Automatically completed with room cleaning completion', updated_at = NOW()
-         WHERE property_id = $1 AND room_id = $2 AND task_type = 'ROOM_CLEANING'
+         WHERE property_id = $1 AND room_id = $2 AND task_type IN ('ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP')
            AND status IN ('REQUESTED', 'PENDING', 'ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS', 'BLOCKED')
            AND id <> $3`,
         [propertyId, roomId, taskId]
@@ -3225,11 +3436,14 @@ export async function addChecklistTemplateItem(
     sortOrder = Number(maxRes.rows[0]?.next_sort || 10);
   }
 
+  await ensureChecklistItemRoomTypeScopeColumn(client);
+  const applicableRoomTypeIds = normalizeApplicableRoomTypeIds(payload.applicable_room_type_ids);
+
   const res = await client.query(
     `INSERT INTO checklist_template_items (
-      template_id, group_id, section, label, description, sort_order, is_required, requires_note, requires_photo, is_active, is_archived, created_at, updated_at
+      template_id, group_id, section, label, description, sort_order, is_required, requires_note, requires_photo, is_active, is_archived, applicable_room_type_ids, created_at, updated_at
     ) VALUES (
-      $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE, NOW(), NOW()
+      $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE, $11::jsonb, NOW(), NOW()
     ) RETURNING *`,
     [
       templateId,
@@ -3241,7 +3455,8 @@ export async function addChecklistTemplateItem(
       payload.is_required !== undefined && payload.is_required !== null ? Boolean(payload.is_required) : true,
       payload.requires_note !== undefined && payload.requires_note !== null ? Boolean(payload.requires_note) : false,
       payload.requires_photo !== undefined && payload.requires_photo !== null ? Boolean(payload.requires_photo) : false,
-      payload.is_active !== undefined && payload.is_active !== null ? Boolean(payload.is_active) : true
+      payload.is_active !== undefined && payload.is_active !== null ? Boolean(payload.is_active) : true,
+      applicableRoomTypeIds ? JSON.stringify(applicableRoomTypeIds) : null
     ]
   );
 
@@ -3266,6 +3481,7 @@ export async function updateChecklistTemplateItem(
   payload: UpdateChecklistTemplateItemPayload,
   actor?: { id?: number; name?: string; role?: string }
 ): Promise<ChecklistTemplateItem> {
+  await ensureChecklistItemRoomTypeScopeColumn(client);
   const itemCheck = await client.query(
     `SELECT i.* FROM checklist_template_items i
      JOIN checklist_templates t ON t.id = i.template_id
@@ -3298,14 +3514,33 @@ export async function updateChecklistTemplateItem(
   const reqPhoto = payload.requires_photo !== undefined ? Boolean(payload.requires_photo) : current.requires_photo;
   const isActive = payload.is_active !== undefined ? Boolean(payload.is_active) : current.is_active;
   const isArchived = payload.is_archived !== undefined ? Boolean(payload.is_archived) : (current.is_archived || false);
+  const applicableRoomTypeIds =
+    payload.applicable_room_type_ids !== undefined
+      ? normalizeApplicableRoomTypeIds(payload.applicable_room_type_ids)
+      : normalizeApplicableRoomTypeIds(current.applicable_room_type_ids);
 
   const res = await client.query(
     `UPDATE checklist_template_items
      SET group_id = $1, section = $2, label = $3, description = $4, sort_order = $5, is_required = $6,
-         requires_note = $7, requires_photo = $8, is_active = $9, is_archived = $10, updated_at = NOW()
-     WHERE id = $11 AND template_id = $12
+         requires_note = $7, requires_photo = $8, is_active = $9, is_archived = $10,
+         applicable_room_type_ids = $11::jsonb, updated_at = NOW()
+     WHERE id = $12 AND template_id = $13
      RETURNING *`,
-    [groupId, section, label, description, sortOrder, isRequired, reqNote, reqPhoto, isActive, isArchived, itemId, templateId]
+    [
+      groupId,
+      section,
+      label,
+      description,
+      sortOrder,
+      isRequired,
+      reqNote,
+      reqPhoto,
+      isActive,
+      isArchived,
+      applicableRoomTypeIds ? JSON.stringify(applicableRoomTypeIds) : null,
+      itemId,
+      templateId
+    ]
   );
 
   const updated: ChecklistTemplateItem = res.rows[0];

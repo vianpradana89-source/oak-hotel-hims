@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { generateTransactionNumber } from '../transactions/transactionNumberService';
 
 export type PosPurchaseOrderStatus =
   | 'DRAFT'
@@ -131,6 +132,7 @@ export interface PosPurchaseOrderRow {
   total_amount: number;
   notes: string | null;
   created_by: number | null;
+  created_by_name?: string | null;
   submitted_by_user_id?: number | null;
   submitted_by_name_snapshot?: string | null;
   submitted_at?: string | Date | null;
@@ -144,6 +146,12 @@ export interface PosPurchaseOrderRow {
   archived_by_user_id?: number | null;
   archived_by_name_snapshot?: string | null;
   archive_reason?: string | null;
+  requisition_id?: number | null;
+  department?: string | null;
+  is_direct_purchase?: boolean;
+  handover_status?: string | null;
+  handover_by?: string | null;
+  handover_at?: string | Date | null;
   created_at: string | Date;
   updated_at: string | Date;
   item_count?: number;
@@ -697,6 +705,7 @@ async function generatePoNumber(client: PoolClient, propertyId: number, orderDat
 export interface CreatePurchaseOrderItemInput {
   id?: number | null;
   po_item_id?: number | null;
+  requisition_item_id?: number | null;
   product_id: number;
   packaging_id?: number | null;
   ordered_unit?: string | null;
@@ -771,6 +780,7 @@ function mapPurchaseOrderRow(row: any): PosPurchaseOrderRow {
     total_amount: Number(row.total_amount || 0),
     notes: row.notes ?? null,
     created_by: row.created_by ? Number(row.created_by) : null,
+    created_by_name: row.created_by_name ?? row.submitted_by_name_snapshot ?? null,
     submitted_by_user_id: row.submitted_by_user_id ? Number(row.submitted_by_user_id) : null,
     submitted_by_name_snapshot: row.submitted_by_name_snapshot ?? null,
     submitted_at: row.submitted_at ?? null,
@@ -789,6 +799,12 @@ function mapPurchaseOrderRow(row: any): PosPurchaseOrderRow {
     archived_by_user_id: row.archived_by_user_id ? Number(row.archived_by_user_id) : null,
     archived_by_name_snapshot: row.archived_by_name_snapshot ?? null,
     archive_reason: row.archive_reason ?? null,
+    requisition_id: row.requisition_id ? Number(row.requisition_id) : null,
+    department: row.department ?? null,
+    is_direct_purchase: Boolean(row.is_direct_purchase),
+    handover_status: row.handover_status ?? 'OPEN',
+    handover_by: row.handover_by ?? null,
+    handover_at: row.handover_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     item_count: row.item_count !== undefined ? Number(row.item_count) : undefined,
@@ -817,11 +833,73 @@ export async function listPurchaseOrders(
     include_archived?: boolean;
   }
 ): Promise<PosPurchaseOrderRow[]> {
+  // Auto-archive/cancel POs whose linked PURCHASE transactions were all soft-deleted,
+  // and ensure any active PO that never had a PURCHASE transaction is synced.
+  try {
+    await pool.query(
+      `UPDATE pos_purchase_orders po
+          SET status = 'CANCELLED',
+              archived_at = COALESCE(po.archived_at, NOW()),
+              archive_reason = COALESCE(po.archive_reason, 'Dihapus melalui Transaksi Pembelian'),
+              updated_at = NOW()
+        WHERE po.property_id = $1
+          AND (po.archived_at IS NULL OR po.status <> 'CANCELLED')
+          AND EXISTS (
+            SELECT 1 FROM transactions t_del
+             WHERE t_del.property_id = po.property_id
+               AND (t_del.po_id = po.id OR t_del.source_reference = po.po_number)
+               AND t_del.transaction_type = 'PURCHASE'
+               AND t_del.deleted_at IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM transactions t_act
+             WHERE t_act.property_id = po.property_id
+               AND (t_act.po_id = po.id OR t_act.source_reference = po.po_number)
+               AND t_act.transaction_type = 'PURCHASE'
+               AND t_act.deleted_at IS NULL
+          )`,
+      [propertyId]
+    );
+
+    const missingTxPoRes = await pool.query(
+      `SELECT po.id
+         FROM pos_purchase_orders po
+        WHERE po.property_id = $1
+          AND po.archived_at IS NULL
+          AND po.status <> 'CANCELLED'
+          AND NOT EXISTS (
+            SELECT 1 FROM transactions t
+             WHERE t.property_id = po.property_id
+               AND (t.po_id = po.id OR t.source_reference = po.po_number)
+               AND t.transaction_type = 'PURCHASE'
+          )
+        ORDER BY po.id ASC
+        LIMIT 25`,
+      [propertyId]
+    );
+    if ((missingTxPoRes.rowCount ?? 0) > 0 && 'connect' in pool) {
+      const syncClient = await (pool as Pool).connect();
+      try {
+        for (const r of missingTxPoRes.rows) {
+          await syncClient.query('BEGIN');
+          await syncPurchaseTransactionForPo(syncClient, propertyId, Number(r.id));
+          await syncClient.query('COMMIT');
+        }
+      } catch {
+        await syncClient.query('ROLLBACK').catch(() => {});
+      } finally {
+        syncClient.release();
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
   const params: any[] = [propertyId];
   let where = `WHERE po.property_id = $1`;
 
   if (!filters?.include_archived) {
-    where += ` AND po.archived_at IS NULL`;
+    where += ` AND po.archived_at IS NULL AND po.status <> 'CANCELLED'`;
   }
 
   if (filters?.status && filters.status.trim() !== '' && filters.status !== 'ALL') {
@@ -855,6 +933,15 @@ export async function listPurchaseOrders(
             COALESCE(s.code, ps.code, 'SUP-' || LPAD(po.supplier_id::text, 4, '0')) AS supplier_code,
             sl.name AS destination_location_name,
             sl.code AS destination_location_code,
+            COALESCE(
+              NULLIF(BTRIM(u_creator.full_name), ''),
+              CASE WHEN BTRIM(COALESCE(po.submitted_by_name_snapshot, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') THEN BTRIM(po.submitted_by_name_snapshot) ELSE NULL END,
+              CASE WHEN BTRIM(COALESCE(po.created_by::text, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') AND BTRIM(COALESCE(po.created_by::text, '')) !~ '^[0-9]+$' THEN BTRIM(po.created_by::text) ELSE NULL END,
+              NULLIF(BTRIM(u_creator.username), ''),
+              NULLIF(BTRIM(po.submitted_by_name_snapshot), ''),
+              NULLIF(BTRIM(po.created_by::text), ''),
+              'Staff'
+            ) AS created_by_name,
             (SELECT COUNT(*)::int FROM pos_purchase_order_items poi WHERE poi.po_id = po.id) AS item_count,
             COALESCE(inv.invoice_count, 0) AS invoice_count,
             COALESCE(inv.invoiced_total_amount, 0) AS invoiced_total_amount,
@@ -866,6 +953,7 @@ export async function listPurchaseOrders(
             COALESCE(grn_agg.grn_draft_count, 0) AS grn_draft_count,
             item_agg.receiving_progress_text
        FROM pos_purchase_orders po
+       LEFT JOIN users u_creator ON u_creator.id::text = COALESCE(po.submitted_by_user_id::text, BTRIM(po.created_by::text))
        LEFT JOIN suppliers s ON s.id = po.supplier_id AND s.property_id = po.property_id
        LEFT JOIN pos_suppliers ps ON ps.id = COALESCE(po.legacy_pos_supplier_id, po.supplier_id) AND ps.property_id = po.property_id
        LEFT JOIN stock_locations sl ON sl.id = po.destination_location_id AND sl.property_id = po.property_id
@@ -938,6 +1026,15 @@ export async function getPurchaseOrderById(
             COALESCE(s.code, ps.code, 'SUP-' || LPAD(po.supplier_id::text, 4, '0')) AS supplier_code,
             sl.name AS destination_location_name,
             sl.code AS destination_location_code,
+            COALESCE(
+              NULLIF(BTRIM(u_creator.full_name), ''),
+              CASE WHEN BTRIM(COALESCE(po.submitted_by_name_snapshot, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') THEN BTRIM(po.submitted_by_name_snapshot) ELSE NULL END,
+              CASE WHEN BTRIM(COALESCE(po.created_by::text, '')) NOT IN ('', 'Front Desk Staff', 'Staff', 'Staff Purchasing') AND BTRIM(COALESCE(po.created_by::text, '')) !~ '^[0-9]+$' THEN BTRIM(po.created_by::text) ELSE NULL END,
+              NULLIF(BTRIM(u_creator.username), ''),
+              NULLIF(BTRIM(po.submitted_by_name_snapshot), ''),
+              NULLIF(BTRIM(po.created_by::text), ''),
+              'Staff'
+            ) AS created_by_name,
             COALESCE(inv.invoice_count, 0) AS invoice_count,
             COALESCE(inv.invoiced_total_amount, 0) AS invoiced_total_amount,
             COALESCE(inv.paid_total_amount, 0) AS paid_total_amount,
@@ -948,6 +1045,7 @@ export async function getPurchaseOrderById(
             COALESCE(grn_agg.grn_draft_count, 0) AS grn_draft_count,
             item_agg.receiving_progress_text
        FROM pos_purchase_orders po
+       LEFT JOIN users u_creator ON u_creator.id::text = COALESCE(po.submitted_by_user_id::text, BTRIM(po.created_by::text))
        LEFT JOIN suppliers s ON s.id = po.supplier_id AND s.property_id = po.property_id
        LEFT JOIN pos_suppliers ps ON ps.id = COALESCE(po.legacy_pos_supplier_id, po.supplier_id) AND ps.property_id = po.property_id
        LEFT JOIN stock_locations sl ON sl.id = po.destination_location_id AND sl.property_id = po.property_id
@@ -1176,6 +1274,7 @@ export async function getPurchaseOrderById(
 
 interface ValidatedPoItem {
   existing_item_id: number | null;
+  requisition_item_id?: number | null;
   product_id: number;
   base_unit: string;
   ordered_unit: string;
@@ -1261,7 +1360,8 @@ async function validateAndPreparePoItems(
     }
 
     const prodRes = await client.query(
-      `SELECT id, name, base_unit, canonical_base_unit_code, track_stock, track_inventory, is_active
+      `SELECT id, name, base_unit, canonical_base_unit_code, track_stock, track_inventory, is_active,
+              COALESCE(item_destination, 'INVENTORY') AS item_destination
          FROM pos_menu_items
         WHERE id = $1 AND property_id = $2`,
       [productId, propertyId]
@@ -1279,16 +1379,18 @@ async function validateAndPreparePoItems(
         code: 'PRODUCT_INACTIVE',
       });
     }
-    if (!prod.track_stock || !prod.track_inventory) {
-      throw Object.assign(
-        new Error(
-          `Baris #${i + 1}: produk "${prod.name}" (ID: ${productId}) berstatus non-stok (track_stock=${Boolean(prod.track_stock)}, track_inventory=${Boolean(prod.track_inventory)}) sehingga belum dapat dipesan sebagai item stok pengadaan/GRN. Aktifkan "Lacak Stok Fisik" pada Master Produk terlebih dahulu.`
-        ),
-        {
-          statusCode: 400,
-          code: 'PRODUCT_NOT_STOCK_TRACKED',
-        }
+    const prodDest = String(prod.item_destination || 'INVENTORY').trim().toUpperCase();
+    if (prodDest === 'INVENTORY' && (!prod.track_stock || !prod.track_inventory)) {
+      await client.query(
+        `UPDATE pos_menu_items
+            SET track_stock = TRUE,
+                track_inventory = TRUE,
+                updated_at = NOW()
+          WHERE id = $1 AND property_id = $2`,
+        [productId, propertyId]
       );
+      prod.track_stock = true;
+      prod.track_inventory = true;
     }
 
     const baseUnit = String(prod.canonical_base_unit_code || prod.base_unit || 'PCS').toUpperCase();
@@ -1399,6 +1501,7 @@ async function validateAndPreparePoItems(
 
     validatedItems.push({
       existing_item_id: existingItemId,
+      requisition_item_id: raw.requisition_item_id != null && Number(raw.requisition_item_id) > 0 ? Number(raw.requisition_item_id) : null,
       product_id: productId,
       base_unit: baseUnit,
       ordered_unit: orderedUnit,
@@ -1416,6 +1519,214 @@ async function validateAndPreparePoItems(
   return { validatedItems, subtotal };
 }
 
+export async function syncPurchaseTransactionForPo(
+  client: PoolClient,
+  propertyId: number,
+  poId: number,
+  options?: {
+    invoiceReference?: string | null;
+    actorName?: string | null;
+  }
+): Promise<number | null> {
+  const poRes = await client.query(
+    `SELECT po.*,
+            COALESCE(s.name, ps.name, 'Supplier PO') AS supplier_name,
+            sl.code AS location_code
+       FROM pos_purchase_orders po
+       LEFT JOIN suppliers s ON s.id = po.supplier_id AND s.property_id = po.property_id
+       LEFT JOIN pos_suppliers ps ON ps.id = COALESCE(po.legacy_pos_supplier_id, po.supplier_id) AND ps.property_id = po.property_id
+       LEFT JOIN stock_locations sl ON sl.id = po.destination_location_id AND sl.property_id = po.property_id
+      WHERE po.id = $1 AND po.property_id = $2`,
+    [poId, propertyId]
+  );
+  if ((poRes.rowCount ?? 0) === 0) return null;
+  const po = poRes.rows[0];
+
+  const itemsRes = await client.query(
+    `SELECT poi.*, pmi.name AS product_name
+       FROM pos_purchase_order_items poi
+       JOIN pos_menu_items pmi ON pmi.id = poi.product_id AND pmi.property_id = poi.property_id
+      WHERE poi.po_id = $1 AND poi.property_id = $2
+      ORDER BY poi.id ASC`,
+    [poId, propertyId]
+  );
+  const items = itemsRes.rows;
+
+  const supplierName = String(po.supplier_name || 'Supplier PO').trim();
+  const firstItemName = items[0]?.product_name ? String(items[0].product_name).trim() : 'Barang Stok';
+  const moreCount = Math.max(0, items.length - 1);
+  const autoDesc = `Pembelian ${firstItemName}${moreCount > 0 ? ` +${moreCount} item lainnya` : ''} — ${supplierName}`;
+  const description = po.notes && String(po.notes).trim() ? `${autoDesc} (${String(po.notes).trim()})` : autoDesc;
+
+  const subtotal = Math.round(Number(po.subtotal_amount ?? po.total_amount ?? 0));
+  const taxAmount = Math.round(Number(po.tax_amount ?? 0));
+  const netAmount = Math.round(Number(po.total_amount ?? po.total_estimated_amount ?? subtotal + taxAmount));
+  const orderDate = normalizeDateOnly(po.order_date);
+  const deptCode = String(po.location_code || 'GENERAL').trim() || 'GENERAL';
+  const supplierId = po.canonical_supplier_id ? Number(po.canonical_supplier_id) : po.supplier_id ? Number(po.supplier_id) : null;
+  const sourceRef =
+    options?.invoiceReference && String(options.invoiceReference).trim()
+      ? String(options.invoiceReference).trim()
+      : String(po.po_number);
+  const actorName = options?.actorName || po.submitted_by_name_snapshot || 'Staff';
+
+  const poApp = String(po.approval_status || '').toUpperCase();
+  const poStatus = String(po.status || '').toUpperCase();
+  const txApprovalStatus =
+    poStatus === 'CANCELLED' || poApp === 'REJECTED' || poStatus === 'REJECTED'
+      ? 'REJECTED'
+      : poApp === 'APPROVED' || ['APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED', 'COMPLETED'].includes(poStatus)
+      ? 'APPROVED'
+      : 'PENDING_APPROVAL';
+
+  const existingTxRes = await client.query(
+    `SELECT * FROM transactions
+      WHERE property_id = $1
+        AND po_id = $2
+        AND transaction_type = 'PURCHASE'
+        AND deleted_at IS NULL
+      ORDER BY id DESC
+      LIMIT 1
+      FOR UPDATE`,
+    [propertyId, poId]
+  );
+
+  let txId: number;
+  if ((existingTxRes.rowCount ?? 0) === 0) {
+    const txNo = await generateTransactionNumber(client, propertyId, orderDate);
+    const txStatus = txApprovalStatus === 'REJECTED' ? 'CANCELLED' : 'POSTED';
+    const insTx = await client.query(
+      `INSERT INTO transactions (
+         property_id, transaction_no, transaction_date, transaction_time,
+         transaction_type, source_type, source_reference, party_name,
+         category_code, category_name, department_code, description,
+         amount, discount_amount, service_amount, tax_amount, rounding_amount, net_amount,
+         payment_status, transaction_status, supplier_id,
+         receiving_status, verification_status, purchase_workflow_status, approval_status,
+         approved_by_name_snapshot, approved_at,
+         source_revision, po_id, is_legacy_without_po, has_po_variance,
+         notes, created_by
+       ) VALUES (
+         $1, $2, $3, CURRENT_TIMESTAMP,
+         'PURCHASE', 'MANUAL_PURCHASE', $4, $5,
+         'PUR_INVENTORY', 'Pembelian Stok & Persediaan', $6, $7,
+         $8, 0, 0, $9, 0, $10,
+         'UNPAID', $11, $12,
+         $13, 'UNVERIFIED', 'PROSES', $14,
+         $15, $16,
+         1, $17, FALSE, FALSE,
+         $18, $19
+       ) RETURNING id`,
+      [
+        propertyId,
+        txNo,
+        orderDate,
+        sourceRef,
+        supplierName,
+        deptCode,
+        description,
+        subtotal,
+        taxAmount,
+        netAmount,
+        txStatus,
+        supplierId,
+        po.receiving_status || 'BELUM_DITERIMA',
+        txApprovalStatus,
+        txApprovalStatus === 'APPROVED' ? (po.approved_by_name_snapshot || actorName) : null,
+        txApprovalStatus === 'APPROVED' ? (po.approved_at || new Date()) : null,
+        poId,
+        po.notes || null,
+        actorName,
+      ]
+    );
+    txId = Number(insTx.rows[0].id);
+  } else {
+    const existingTx = existingTxRes.rows[0];
+    txId = Number(existingTx.id);
+    const isPaid = String(existingTx.payment_status || '').toUpperCase() === 'PAID';
+    const nextApp = isPaid ? 'APPROVED' : txApprovalStatus;
+    const nextTxStatus =
+      isPaid
+        ? existingTx.transaction_status
+        : nextApp === 'REJECTED'
+        ? 'CANCELLED'
+        : 'POSTED';
+    const nextSourceRef =
+      options?.invoiceReference && String(options.invoiceReference).trim()
+        ? String(options.invoiceReference).trim()
+        : existingTx.source_reference || po.po_number;
+
+    await client.query(
+      `UPDATE transactions
+          SET transaction_date = $1,
+              source_reference = $2,
+              party_name = $3,
+              supplier_id = $4,
+              department_code = $5,
+              description = $6,
+              amount = $7,
+              tax_amount = $8,
+              net_amount = $9,
+              receiving_status = $10,
+              approval_status = $11,
+              transaction_status = $12,
+              notes = $13,
+              updated_at = NOW()
+        WHERE id = $14 AND property_id = $15`,
+      [
+        orderDate,
+        nextSourceRef,
+        supplierName,
+        supplierId,
+        deptCode,
+        description,
+        subtotal,
+        taxAmount,
+        netAmount,
+        po.receiving_status || existingTx.receiving_status || 'BELUM_DITERIMA',
+        nextApp,
+        nextTxStatus,
+        po.notes ?? existingTx.notes ?? null,
+        txId,
+        propertyId,
+      ]
+    );
+
+    await client.query(`DELETE FROM transaction_lines WHERE transaction_id = $1 AND property_id = $2`, [
+      txId,
+      propertyId,
+    ]);
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const qty = Number(it.ordered_qty || 1);
+    const unitCost = Math.round(Number(it.unit_cost || 0));
+    const lineTotal = Math.round(Number(it.line_total ?? qty * unitCost));
+    await client.query(
+      `INSERT INTO transaction_lines (
+         transaction_id, property_id, po_item_id, product_id, packaging_id,
+         line_type, description_snapshot, quantity, unit, unit_price, discount_amount, line_total, sort_order
+       ) VALUES ($1, $2, $3, $4, $5, 'STOCK_PRODUCT', $6, $7, $8, $9, 0, $10, $11)`,
+      [
+        txId,
+        propertyId,
+        Number(it.id),
+        Number(it.product_id),
+        it.packaging_id != null ? Number(it.packaging_id) : null,
+        String(it.product_name || 'Item PO'),
+        qty,
+        String(it.ordered_unit || it.base_unit || 'PCS'),
+        unitCost,
+        lineTotal,
+        i + 1,
+      ]
+    );
+  }
+
+  return txId;
+}
+
 export async function createPurchaseOrder(
   pool: Pool,
   params: {
@@ -1429,6 +1740,9 @@ export async function createPurchaseOrder(
     notes?: string | null;
     initial_status?: 'DRAFT' | 'PENDING_APPROVAL' | 'ORDERED';
     submit_for_approval?: boolean;
+    requisition_id?: number | null;
+    department?: string | null;
+    is_direct_purchase?: boolean;
     items: CreatePurchaseOrderItemInput[];
     created_by?: number | null;
     actor_name_snapshot?: string | null;
@@ -1440,11 +1754,20 @@ export async function createPurchaseOrder(
   const expectedDate = params.expected_date ? normalizeDateOnly(params.expected_date) : null;
   const destinationLocationId = params.destination_location_id ? Number(params.destination_location_id) : null;
   const taxAmount = Math.max(0, Number(params.tax_amount || 0));
+  const isDirectPurchase = Boolean(params.is_direct_purchase);
+  const requisitionId = params.requisition_id && Number(params.requisition_id) > 0 ? Number(params.requisition_id) : null;
+  const departmentVal = params.department ? String(params.department).trim() : null;
 
   const submitForApproval =
     Boolean(params.submit_for_approval) || params.initial_status === 'PENDING_APPROVAL';
-  const initialStatus: PosPurchaseOrderStatus = submitForApproval ? 'PENDING_APPROVAL' : 'DRAFT';
-  const initialApprovalStatus: PosPurchaseOrderApprovalStatus = submitForApproval
+  const initialStatus: PosPurchaseOrderStatus = isDirectPurchase
+    ? 'ORDERED'
+    : submitForApproval
+    ? 'PENDING_APPROVAL'
+    : 'DRAFT';
+  const initialApprovalStatus: PosPurchaseOrderApprovalStatus = isDirectPurchase
+    ? 'APPROVED'
+    : submitForApproval
     ? 'PENDING_APPROVAL'
     : 'DRAFT';
 
@@ -1536,6 +1859,22 @@ export async function createPurchaseOrder(
     );
     const poId = Number(poInsert.rows[0].id);
 
+    if (requisitionId || departmentVal || isDirectPurchase) {
+      await client
+        .query(
+          `UPDATE pos_purchase_orders
+              SET requisition_id = COALESCE($1, requisition_id),
+                  department = COALESCE($2, department),
+                  is_direct_purchase = $3::boolean,
+                  approved_by_user_id = CASE WHEN $3::boolean = TRUE THEN $4 ELSE approved_by_user_id END,
+                  approved_by_name_snapshot = CASE WHEN $3::boolean = TRUE THEN $5 ELSE approved_by_name_snapshot END,
+                  approved_at = CASE WHEN $3::boolean = TRUE THEN NOW() ELSE approved_at END
+            WHERE id = $6`,
+          [requisitionId, departmentVal, isDirectPurchase, actorId, actorName, poId]
+        )
+        .catch(() => {});
+    }
+
     for (const item of validatedItems) {
       await client.query(
         `INSERT INTO pos_purchase_order_items (
@@ -1569,6 +1908,61 @@ export async function createPurchaseOrder(
       );
     }
 
+    if (requisitionId) {
+      for (const item of validatedItems) {
+        if (item.requisition_item_id) {
+          await client.query(
+            `UPDATE pos_item_requisition_items
+                SET linked_po_id = $1
+              WHERE id = $2 AND requisition_id = $3`,
+            [poId, item.requisition_item_id, requisitionId]
+          ).catch(() => {});
+        } else {
+          await client.query(
+            `UPDATE pos_item_requisition_items
+                SET linked_po_id = $1
+              WHERE id = (
+                SELECT id FROM pos_item_requisition_items
+                 WHERE requisition_id = $2
+                   AND product_id = $3
+                   AND linked_po_id IS NULL
+                 ORDER BY id ASC
+                 LIMIT 1
+              )`,
+            [poId, requisitionId, item.product_id]
+          ).catch(() => {});
+        }
+      }
+
+      const countRes = await client.query(
+        `SELECT COUNT(*) AS total_count,
+                COUNT(linked_po_id) AS linked_count
+           FROM pos_item_requisition_items
+          WHERE requisition_id = $1`,
+        [requisitionId]
+      );
+      const totalCount = Number(countRes.rows[0]?.total_count || 0);
+      const linkedCount = Number(countRes.rows[0]?.linked_count || 0);
+
+      const nextStatus =
+        linkedCount >= totalCount && totalCount > 0
+          ? 'ORDERED_PO'
+          : linkedCount > 0
+          ? 'PARTIAL_PO'
+          : 'APPROVED_FOR_PURCHASE';
+
+      await client
+        .query(
+          `UPDATE pos_item_requisitions
+              SET linked_po_id = $1,
+                  status = $2,
+                  updated_at = NOW()
+            WHERE id = $3 AND property_id = $4`,
+          [poId, nextStatus, requisitionId, propertyId]
+        )
+        .catch(() => {});
+    }
+
     await client.query(
       `INSERT INTO audit_logs (module, action, entity, record_id, new_value, property_id)
        VALUES ('PROCUREMENT', $1, 'pos_purchase_orders', $2, $3, $4)`,
@@ -1588,6 +1982,10 @@ export async function createPurchaseOrder(
         propertyId,
       ]
     );
+
+    await syncPurchaseTransactionForPo(client, propertyId, poId, {
+      actorName,
+    });
 
     await client.query('COMMIT');
     return getPurchaseOrderById(pool, propertyId, poId);
@@ -1611,6 +2009,7 @@ export async function updatePurchaseOrder(
     destination_location_id?: number | null;
     tax_amount?: number | string | null;
     notes?: string | null;
+    department?: string | null;
     submit_for_approval?: boolean;
     items: CreatePurchaseOrderItemInput[];
     actor_user_id?: number | null;
@@ -1949,6 +2348,8 @@ export async function updatePurchaseOrder(
     }
 
     const totalAmount = Number((subtotal + nextTaxAmount).toFixed(2));
+    const hasDeptUpdate = params.department !== undefined;
+    const nextDept = hasDeptUpdate ? (params.department ? String(params.department).trim() : null) : null;
 
     await client.query(
       `UPDATE pos_purchase_orders
@@ -1974,8 +2375,9 @@ export async function updatePurchaseOrder(
               approved_by_user_id = CASE WHEN $11::varchar = 'PENDING_APPROVAL' THEN NULL ELSE approved_by_user_id END,
               approved_by_name_snapshot = CASE WHEN $11::varchar = 'PENDING_APPROVAL' THEN NULL ELSE approved_by_name_snapshot END,
               approved_at = CASE WHEN $11::varchar = 'PENDING_APPROVAL' THEN NULL ELSE approved_at END,
+              department = CASE WHEN $16::boolean = TRUE THEN $17 ELSE department END,
               updated_at = NOW()
-        WHERE id = $16 AND property_id = $17`,
+        WHERE id = $18 AND property_id = $19`,
       [
         nextSupplierId,
         resolvedSup.legacyPosSupplierId,
@@ -1992,6 +2394,8 @@ export async function updatePurchaseOrder(
         nextRevision,
         actorId,
         actorName,
+        hasDeptUpdate,
+        nextDept,
         poId,
         propertyId,
       ]
@@ -2016,6 +2420,10 @@ export async function updatePurchaseOrder(
         propertyId,
       ]
     );
+
+    await syncPurchaseTransactionForPo(client, propertyId, poId, {
+      actorName,
+    });
 
     await client.query('COMMIT');
     return getPurchaseOrderById(pool, propertyId, poId);
@@ -2214,6 +2622,10 @@ export async function updatePurchaseOrderStatus(
         propertyId,
       ]
     );
+
+    await syncPurchaseTransactionForPo(client, propertyId, poId, {
+      actorName,
+    });
 
     await client.query('COMMIT');
     return getPurchaseOrderById(pool, propertyId, poId);

@@ -262,6 +262,51 @@ export const GuestProfileModal: React.FC<GuestProfileModalProps> = ({
                 </div>
               </div>
 
+              {/* Spend & Loyalty Breakdown Cards */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-emerald-50/40 p-3 rounded-lg border border-emerald-200/70">
+                <div className="p-2.5 bg-white rounded border border-stone-100 shadow-xs">
+                  <div className="text-[10px] font-semibold text-stone-500 uppercase">Belanja Kamar</div>
+                  <div className="text-sm font-bold text-stone-800 mt-1 font-mono">
+                    Rp {Number(guest.room_spend ?? 0).toLocaleString('id-ID')}
+                  </div>
+                  <div className="text-[10px] text-stone-400 mt-0.5">
+                    {guest.visit_count ?? 0} reservasi menginap
+                  </div>
+                </div>
+                <div className="p-2.5 bg-white rounded border border-stone-100 shadow-xs">
+                  <div className="text-[10px] font-semibold text-stone-500 uppercase">Belanja POS &amp; Minibar</div>
+                  <div className="text-sm font-bold text-emerald-700 mt-1 font-mono">
+                    Rp {Number(guest.pos_spend ?? 0).toLocaleString('id-ID')}
+                  </div>
+                  <div className="text-[10px] text-stone-400 mt-0.5">
+                    {guest.pos_minibar_items?.length ?? 0} item tercatat
+                  </div>
+                </div>
+                <div className="p-2.5 bg-white rounded border border-stone-100 shadow-xs">
+                  <div className="text-[10px] font-semibold text-stone-500 uppercase">Total Belanja (LTV)</div>
+                  <div className="text-sm font-bold text-[#1E392A] mt-1 font-mono">
+                    Rp {Number(guest.total_spend ?? 0).toLocaleString('id-ID')}
+                  </div>
+                  <div className="text-[10px] text-emerald-700 font-medium mt-0.5">
+                    Kamar + POS + Minibar
+                  </div>
+                </div>
+                <div className="p-2.5 bg-white rounded border border-stone-100 shadow-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-semibold text-stone-500 uppercase">Poin Loyalitas</span>
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                      {guest.loyalty_tier_name || 'Bronze'}
+                    </span>
+                  </div>
+                  <div className="text-sm font-bold text-amber-700 mt-1 font-mono">
+                    {Number(guest.loyalty_points ?? 0).toLocaleString('id-ID')} Poin
+                  </div>
+                  <div className="text-[10px] text-stone-400 mt-0.5">
+                    Senilai Rp {Math.round(Number(guest.loyalty_points ?? 0) * Number(guest.point_value_idr || 350)).toLocaleString('id-ID')}
+                  </div>
+                </div>
+              </div>
+
               {/* Guest Information Details Grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {/* Contact & Identity */}
@@ -451,19 +496,32 @@ export const GuestProfileModal: React.FC<GuestProfileModalProps> = ({
                                 </span>
                               </td>
                               <td className="py-2.5 px-3">
-                                <span
-                                  className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                                    stay.status === 'CHECKED_OUT'
-                                      ? 'bg-stone-100 text-stone-700'
-                                      : stay.status === 'CHECKED_IN'
-                                      ? 'bg-emerald-100 text-emerald-800'
-                                      : stay.status === 'CANCELLED'
-                                      ? 'bg-rose-100 text-rose-800'
-                                      : 'bg-blue-100 text-blue-800'
-                                  }`}
-                                >
-                                  {stay.status}
-                                </span>
+                                {(() => {
+                                  const rawStatus = stay.status || (stay as any).reservation_status || 'BOOKED';
+                                  const label =
+                                    rawStatus === 'CHECKED_OUT'
+                                      ? 'Checked Out'
+                                      : rawStatus === 'CHECKED_IN'
+                                      ? 'Checked In'
+                                      : rawStatus === 'CANCELLED'
+                                      ? 'Dibatalkan'
+                                      : rawStatus;
+                                  return (
+                                    <span
+                                      className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                                        rawStatus === 'CHECKED_OUT'
+                                          ? 'bg-stone-100 text-stone-700 border border-stone-200'
+                                          : rawStatus === 'CHECKED_IN'
+                                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                          : rawStatus === 'CANCELLED'
+                                          ? 'bg-rose-100 text-rose-800 border border-rose-200'
+                                          : 'bg-blue-100 text-blue-800 border border-blue-200'
+                                      }`}
+                                    >
+                                      {label}
+                                    </span>
+                                  );
+                                })()}
                               </td>
                               <td className="py-2.5 px-3 text-right space-x-1">
                                 <span
@@ -488,6 +546,120 @@ export const GuestProfileModal: React.FC<GuestProfileModalProps> = ({
                 ) : (
                   <div className="text-center py-6 bg-stone-50 rounded-lg border border-stone-200 text-xs text-stone-400">
                     Belum ada riwayat menginap yang tercatat untuk tamu ini pada properti ini.
+                  </div>
+                )}
+              </div>
+
+              {/* Property-Scoped POS & Minibar Purchase History */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-bold text-stone-400 uppercase tracking-wider">
+                    Riwayat Pembelanjaan POS &amp; Minibar ({guest.pos_minibar_items?.length || 0})
+                  </h4>
+                  <span className="text-[11px] text-emerald-700 font-medium">
+                    ✓ Otomatis dihitung ke Total Belanja &amp; Poin Loyalitas
+                  </span>
+                </div>
+
+                {guest.pos_minibar_items && guest.pos_minibar_items.length > 0 ? (
+                  <div className="border border-stone-200 rounded-lg overflow-hidden">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-stone-100 text-stone-600 font-semibold uppercase tracking-wider">
+                        <tr>
+                          <th className="py-2.5 px-3">No. Booking / Ref</th>
+                          <th className="py-2.5 px-3">Tanggal</th>
+                          <th className="py-2.5 px-3">Kategori</th>
+                          <th className="py-2.5 px-3">Item &amp; Qty</th>
+                          <th className="py-2.5 px-3">Kamar / Meja</th>
+                          <th className="py-2.5 px-3">Metode &amp; Status</th>
+                          <th className="py-2.5 px-3 text-right">Total</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-stone-100 text-stone-800">
+                        {guest.pos_minibar_items.map((item) => {
+                          const isMinibar = item.sale_source === 'MINIBAR';
+                          const displayName =
+                            isMinibar && !item.item_name.toLowerCase().includes('minibar')
+                              ? `[Minibar] ${item.item_name}`
+                              : item.item_name;
+                          const qtyLabel = Number.isInteger(Number(item.quantity))
+                            ? Number(item.quantity)
+                            : Number(item.quantity).toFixed(1);
+                          const isPaid = String(item.payment_status || '').toUpperCase() === 'PAID';
+
+                          return (
+                            <tr key={item.id} className="hover:bg-stone-50">
+                              <td className="py-2.5 px-3 font-mono font-medium text-stone-700">
+                                {item.booking_or_order_no}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-stone-600">
+                                {item.tx_datetime || item.tx_date || '—'}
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <span
+                                  className={`text-[10px] px-1.5 py-0.5 rounded font-semibold border ${
+                                    isMinibar
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  }`}
+                                >
+                                  {isMinibar ? 'Minibar' : 'POS Resto'}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <span className="font-semibold text-stone-800">{displayName}</span>
+                                <span className="ml-1.5 text-stone-500 font-mono">
+                                  (x{qtyLabel})
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-stone-700">
+                                {item.room_or_table || '—'}
+                              </td>
+                              <td className="py-2.5 px-3 space-x-1.5">
+                                <span className="font-semibold text-stone-700 uppercase text-[11px]">
+                                  {item.payment_method || 'Cash'}
+                                </span>
+                                {item.is_complimentary ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 font-medium">
+                                    Complimentary
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`text-[10px] px-1.5 py-0.5 rounded font-medium border ${
+                                      isPaid
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                                    }`}
+                                  >
+                                    {isPaid ? 'Selesai' : item.payment_status}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono font-semibold text-emerald-700">
+                                Rp {Number(item.line_total || 0).toLocaleString('id-ID')}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot className="bg-stone-50 border-t border-stone-200 font-semibold text-stone-800">
+                        <tr>
+                          <td colSpan={6} className="py-2.5 px-3 text-right text-stone-600">
+                            Total Pembelanjaan POS &amp; Minibar ({guest.pos_minibar_items.length} item):
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-[#1E392A]">
+                            Rp{' '}
+                            {guest.pos_minibar_items
+                              .reduce((acc, it) => acc + (it.is_complimentary ? 0 : Number(it.line_total || 0)), 0)
+                              .toLocaleString('id-ID')}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="text-center py-6 bg-stone-50 rounded-lg border border-stone-200 text-xs text-stone-400">
+                    Belum ada riwayat pembelanjaan POS Resto atau Minibar yang tercatat untuk tamu ini.
                   </div>
                 )}
               </div>

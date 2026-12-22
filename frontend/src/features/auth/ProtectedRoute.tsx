@@ -1,8 +1,11 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { useAuth } from './AuthContext';
 import { LoginPage } from './LoginPage';
 import { OnboardingWorkspace } from './OnboardingWorkspace';
-import { EmployeeMobileWorkspace } from '../employee/EmployeeMobileWorkspace';
+
+const EmployeeMobileWorkspace = lazy(() =>
+  import('../employee/EmployeeMobileWorkspace').then((m) => ({ default: m.EmployeeMobileWorkspace }))
+);
 
 interface ProtectedRouteProps {
   children: React.ReactNode;
@@ -56,10 +59,19 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
   // Strict MOBILE_ONLY boundary: mobile-only accounts MUST NOT enter desktop PMS workspace
   if (user?.access_type === 'MOBILE_ONLY' && user?.role !== 'Super Admin') {
     return (
-      <EmployeeMobileWorkspace
-        propertyId={user.property_id || 0}
-        onLogout={logout}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-neutral-900 flex flex-col items-center justify-center text-white p-4">
+            <div className="w-8 h-8 border-3 border-emerald-400 border-t-transparent rounded-full animate-spin mb-3" />
+            <p className="text-xs text-neutral-300">Memuat Portal Mobile...</p>
+          </div>
+        }
+      >
+        <EmployeeMobileWorkspace
+          propertyId={user.property_id || 0}
+          onLogout={logout}
+        />
+      </Suspense>
     );
   }
 

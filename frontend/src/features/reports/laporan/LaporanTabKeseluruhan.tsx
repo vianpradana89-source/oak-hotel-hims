@@ -134,9 +134,8 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
     setOpenPlSections((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const noData = !dailyOps && !financials && !analytics && !loading;
-  const anyError = (dailyOpsError || financialsError) && noData;
-  if (loading && noData) return <LoadingState label="Memuat ringkasan eksekutif..." />;
+  const anyError = (dailyOpsError || financialsError) && !dailyOps && !financials && !analytics;
+  if (loading && !analytics) return <LoadingState label="Memuat ringkasan eksekutif..." />;
   if (anyError) {
     return (
       <ErrorState
@@ -175,17 +174,17 @@ export const LaporanTabKeseluruhan: React.FC<LaporanTabKeseluruhanProps> = ({
   const hasAnalyticsSales = Boolean(analytics?.room_sales || analytics?.pos_item_sales);
   const roomSalesTotal = hasAnalyticsSales
     ? roomSalesFromAnalytics
-    : sb && sb.room_total > 0
+    : !loading && sb && sb.room_total > 0
     ? sb.room_total
     : roomSalesFromAnalytics;
   const posSalesTotal = hasAnalyticsSales
     ? posSalesFromAnalytics
-    : sb && sb.pos_total > 0
+    : !loading && sb && sb.pos_total > 0
     ? sb.pos_total
     : posSalesFromAnalytics;
   const minibarSalesTotal = hasAnalyticsSales
     ? minibarSalesFromAnalytics
-    : sb && (sb.minibar_total ?? 0) > 0
+    : !loading && sb && (sb.minibar_total ?? 0) > 0
     ? Number(sb.minibar_total)
     : minibarSalesFromAnalytics;
   const totalSales = roomSalesTotal + posSalesTotal + minibarSalesTotal;

@@ -85,6 +85,11 @@ export default function RoomMasterPage({ propertyId, onViewReservation, initialT
     setBanner({ kind: 'success', code: 'OK', message: 'Urutan kategori kamar disimpan.' });
   }
 
+  function handleRoomTypesReordered(nextRoomTypes: RoomType[]) {
+    setRoomTypes(nextRoomTypes);
+    setBanner({ kind: 'success', code: 'OK', message: 'Urutan tipe kamar disimpan.' });
+  }
+
   function handleOpenCalendarForPlan(planId: number) {
     setSelectedCalendarPlanId(planId);
     setTab('rate-calendar');
@@ -93,10 +98,16 @@ export default function RoomMasterPage({ propertyId, onViewReservation, initialT
   return (
     <div className="rm-page">
       <div className="rm-page-head">
-        <div>
-          <div className="rm-kicker">Master Kamar</div>
-          <h3 className="rm-title">KAMAR &amp; PRICING</h3>
-          <p className="rm-subtitle">Kelola kategori, tipe / varian, kamar fisik, rate plan, dan kalender tarif</p>
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
+            </svg>
+          </div>
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 leading-tight">Master Kamar</h1>
+            <p className="text-xs text-slate-500 mt-0.5">Kelola kategori, tipe / varian, kamar fisik, rate plan, dan kalender tarif.</p>
+          </div>
         </div>
         <div className="rm-subnav" role="tablist" aria-label="Bagian Kamar">
           <button
@@ -208,6 +219,7 @@ export default function RoomMasterPage({ propertyId, onViewReservation, initialT
           error={loadError}
           onRefresh={() => void load()}
           onChanged={handleChanged}
+          onReordered={handleRoomTypesReordered}
           bannerError={banner?.kind === 'error' ? { code: banner.code, message: banner.message } : null}
           onClearBanner={() => setBanner(null)}
         />
@@ -238,6 +250,7 @@ export default function RoomMasterPage({ propertyId, onViewReservation, initialT
           roomTypes={roomTypes}
           initialRatePlanId={selectedCalendarPlanId}
           onChanged={handleChanged}
+          onRoomTypesReordered={handleRoomTypesReordered}
           onOpenRatePlans={() => setTab('rate-plans')}
         />
       ) : !propertyId ? (

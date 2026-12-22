@@ -232,3 +232,11 @@ When debugging:
 
 Do not patch symptoms when the authoritative root cause can be fixed safely.
 
+## 17. User Guide & Documentation Maintenance (Single Source of Truth)
+
+All operational and user guide documentation lives in `docs/panduan-hims/` (`00-daftar-isi-dan-pengantar.md` through `05-master-mobile-pengaturan.md`) and is served dynamically through the in-app **Pusat Bantuan** (Help Center) and compiled into `Buku-Panduan-Operasional-OAK-LAWANG-HIMS.pdf`.
+
+- Whenever adding new UI features, modifying workflows, or updating operational labels/buttons in any module, the AI agent **MUST consistently update the corresponding documentation file in `docs/panduan-hims/`**.
+- Keep all explanations in 100% operational non-technical Indonesian terminology matching exact on-screen UI labels.
+- After updating the markdown documentation, run `npm run pdf:panduan` to ensure the official PDF guide stays synchronized with the codebase.
+

@@ -16,6 +16,7 @@
 
 import type { Pool, PoolClient } from 'pg';
 import type { Request, Response } from 'express';
+import { triggerAutoCheckoutReviewIfEnabled } from '../guests/waGatewayService';
 
 // ── Simple helper (no external dependency) ─────────────────────────────────
 
@@ -462,6 +463,15 @@ export function createReservationCheckoutHandler(deps: ReservationCheckoutDeps) 
           trigger_reservation_id: reservationId,
           timestamp: new Date().toISOString()
         }, propertyId);
+      }
+
+      // Trigger automated checkout review via WhatsApp Gateway if configured
+      if (targetStatus !== 'CHECKED_OUT') {
+        setImmediate(() => {
+          triggerAutoCheckoutReviewIfEnabled(deps.pool, propertyId, reservationId).catch((err) => {
+            console.error('[checkoutHandler] triggerAutoCheckoutReview error:', err);
+          });
+        });
       }
 
       const canonicalDto = await deps.getCanonicalReservationDto(deps.pool, reservationId);

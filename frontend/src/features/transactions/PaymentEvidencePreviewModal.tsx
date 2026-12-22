@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { Paperclip, Download, X, FileText } from 'lucide-react';
 import type {
   PaymentEvidenceItem
 } from './paymentEvidenceTypes.ts';
@@ -53,7 +54,9 @@ export const PaymentEvidencePreviewModal: React.FC<PaymentEvidencePreviewModalPr
         {/* Header */}
         <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between border-b border-slate-800">
           <div className="flex items-center space-x-3">
-            <span className="text-xl">📎</span>
+            <span className="p-2 rounded-xl bg-slate-800 text-emerald-400">
+              <Paperclip className="w-5 h-5" />
+            </span>
             <div>
               <h3 className="text-base font-bold text-white tracking-wide truncate max-w-md">
                 {evidence.original_filename}
@@ -73,17 +76,18 @@ export const PaymentEvidencePreviewModal: React.FC<PaymentEvidencePreviewModalPr
             <a
               href={downloadUrl}
               download={evidence.original_filename}
-              className="inline-flex items-center px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg shadow-sm transition"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg shadow-sm transition"
               title="Unduh file bukti"
             >
-              📥 Unduh
+              <Download className="w-3.5 h-3.5" />
+              <span>Unduh</span>
             </a>
             <button
               onClick={onClose}
               className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition"
               aria-label="Tutup"
             >
-              ✕
+              <X className="w-4 h-4" />
             </button>
           </div>
         </div>
@@ -109,8 +113,10 @@ export const PaymentEvidencePreviewModal: React.FC<PaymentEvidencePreviewModalPr
           )}
 
           {!isImg && !isPdf && (
-            <div className="text-center p-8 bg-slate-900 rounded-xl border border-slate-800">
-              <div className="text-4xl mb-3">📄</div>
+            <div className="text-center p-8 bg-slate-900 rounded-xl border border-slate-800 flex flex-col items-center">
+              <div className="p-4 rounded-2xl bg-slate-800 text-slate-400 mb-3">
+                <FileText className="w-10 h-10" />
+              </div>
               <p className="text-slate-200 font-semibold mb-2">Pratinjau langsung tidak didukung untuk tipe file ini</p>
               <a
                 href={downloadUrl}

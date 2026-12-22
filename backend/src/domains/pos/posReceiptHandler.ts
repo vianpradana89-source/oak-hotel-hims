@@ -191,7 +191,7 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
         deps,
         `SELECT poi.menu_item_id,
                 COALESCE(NULLIF(TRIM(poi.item_name_snapshot), ''), pmi.name, 'Menu Item') AS item_name_snapshot,
-                COALESCE(NULLIF(TRIM(poi.item_code_snapshot), ''), pmi.sku, '') AS item_code_snapshot,
+                COALESCE(NULLIF(TRIM(poi.item_code_snapshot), ''), pmi.item_code, '') AS item_code_snapshot,
                 poi.quantity,
                 poi.unit_price,
                 poi.notes,
@@ -394,6 +394,36 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
         }
       }
 
+      // Cari transaksi SALE aktual di tabel transactions bila sudah ada (mis. untuk BILLED_TO_ROOM)
+      let existingSaleTx: { id: string | number; transaction_no: string | null } | null = null;
+      try {
+        existingSaleTx = await queryOne<{ id: string | number; transaction_no: string | null }>(
+          deps,
+          `SELECT id, transaction_no
+           FROM transactions
+           WHERE property_id = $1
+             AND deleted_at IS NULL
+             AND transaction_type = 'SALE'
+             AND (
+               (source_type IN ('POS_ORDER', 'POS') AND source_id = $2)
+               OR (source_type = 'FOLIO_ENTRY' AND source_id IN (
+                 SELECT id::text FROM folio_entries WHERE pos_order_id = $3 AND is_voided = false
+               ))
+             )
+           ORDER BY id DESC
+           LIMIT 1`,
+          [propertyId, String(orderId), orderId],
+        );
+      } catch {
+        // Fallback aman
+      }
+
+      const shortOrderDisplayNo = `POS-${String(order.id).padStart(6, '0')}`;
+      const resolvedTxNo =
+        existingSaleTx?.transaction_no && String(existingSaleTx.transaction_no).trim() !== ''
+          ? String(existingSaleTx.transaction_no).trim()
+          : shortOrderDisplayNo;
+
       const methodStr = orderStatus === 'BILLED_TO_ROOM' ? 'TAGIH KE KAMAR' : 'BELUM BAYAR (OPEN)';
       salePaymentMethod = methodStr;
       salePaymentStatus = orderStatus;
@@ -411,8 +441,8 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
         verified_at: null,
       };
       sale = {
-        id: String(order.id),
-        transaction_no: String(order.order_number || `POS-${order.id}`),
+        id: existingSaleTx ? String(existingSaleTx.id) : String(order.id),
+        transaction_no: resolvedTxNo,
         transaction_type: 'SALE',
         source_type: 'POS_ORDER',
         source_id: String(orderId),
@@ -518,6 +548,78 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
       return;
     }
 
+    // ── 10b. Resolusi nomor kamar & nomor WhatsApp tamu dari reservasi bila terhubung ──
+    let resolvedRoomNumber: string | null = null;
+    let resolvedGuestPhone: string | null = String(order.guest_phone ?? '').trim() || null;
+    let resolvedReservationId: number | null =
+      order.reservation_id != null ? Number(order.reservation_id) : null;
+
+    if (resolvedReservationId != null || (order.guest_name && String(order.guest_name).trim() !== '')) {
+      try {
+        const resInfo = await queryOne<{
+          reservation_id: number | null;
+          room_number: string | null;
+          res_phone: string | null;
+        }>(
+          deps,
+          `SELECT r.id AS reservation_id,
+                  rm.room_number,
+                  COALESCE(
+                    NULLIF(BTRIM(r.guest_phone), ''),
+                    NULLIF(BTRIM(r.booker_phone), ''),
+                    NULLIF(BTRIM(b.booker_phone), ''),
+                    NULLIF(BTRIM(g.phone), '')
+                  ) AS res_phone
+             FROM reservations r
+             JOIN bookings b ON b.id = r.booking_id
+             LEFT JOIN rooms rm ON rm.id = r.room_id
+             LEFT JOIN guests g ON LOWER(BTRIM(g.full_name)) = LOWER(BTRIM(r.guest_name))
+            WHERE b.property_id = $1
+              AND (
+                ($2::int IS NOT NULL AND r.id = $2::int)
+                OR (
+                  $2::int IS NULL
+                  AND $3::text IS NOT NULL
+                  AND BTRIM($3::text) <> ''
+                  AND LOWER(BTRIM(r.guest_name)) = LOWER(BTRIM($3::text))
+                  AND r.status IN ('CHECKED_IN', 'BOOKED')
+                )
+              )
+            ORDER BY
+              CASE WHEN $2::int IS NOT NULL AND r.id = $2::int THEN 0
+                   WHEN r.status = 'CHECKED_IN' THEN 1
+                   ELSE 2
+              END,
+              r.id DESC
+            LIMIT 1`,
+          [propertyId, resolvedReservationId, order.guest_name ? String(order.guest_name) : null],
+        );
+        if (resInfo) {
+          if (resolvedReservationId == null && resInfo.reservation_id != null) {
+            resolvedReservationId = Number(resInfo.reservation_id);
+          }
+          if (resInfo.room_number && String(resInfo.room_number).trim() !== '') {
+            resolvedRoomNumber = String(resInfo.room_number).trim();
+          }
+          if (!resolvedGuestPhone && resInfo.res_phone && String(resInfo.res_phone).trim() !== '') {
+            resolvedGuestPhone = String(resInfo.res_phone).trim();
+          }
+        }
+      } catch {
+        // Fallback aman bila tabel reservasi belum ada di test terisolasi
+      }
+    }
+
+    const rawReceiptTableNum = String(order.table_number ?? '').trim();
+    const isGenericWalkInReceiptTable =
+      rawReceiptTableNum === '' ||
+      /^walk[\s_-]*in$/i.test(rawReceiptTableNum) ||
+      /^takeaway$/i.test(rawReceiptTableNum);
+    const effectiveReceiptTableNumber =
+      resolvedRoomNumber && isGenericWalkInReceiptTable
+        ? resolvedRoomNumber
+        : (rawReceiptTableNum || null);
+
     res.status(200).json({
       status: 'SUCCESS',
       data: {
@@ -535,10 +637,12 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
           id: Number(order.id),
           order_number: String(order.order_number ?? ''),
           property_id: Number(order.property_id),
+          reservation_id: resolvedReservationId,
+          room_number: resolvedRoomNumber,
           status: String(order.status ?? ''),
           guest_name: String(order.guest_name ?? '') || null,
-          guest_phone: String(order.guest_phone ?? '') || null,
-          table_number: String(order.table_number ?? '') || null,
+          guest_phone: resolvedGuestPhone,
+          table_number: effectiveReceiptTableNumber,
           notes: String(order.notes ?? '') || null,
           total_amount: totalCanonical,
           discount_type: String(order.discount_type ?? '') || null,

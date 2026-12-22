@@ -4,6 +4,7 @@ import PropertyDocumentHeader from './PropertyDocumentHeader';
 import logoPng from '../../assets/branding/oak-letterhead/logo.png';
 import rosePng from '../../assets/branding/oak-letterhead/rose.png';
 import watermarkPng from '../../assets/branding/oak-letterhead/watermark_center.png';
+import './guestDocumentPrint.css';
 
 /**
  * OakLetterhead

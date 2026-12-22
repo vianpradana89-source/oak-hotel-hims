@@ -434,6 +434,9 @@ export interface PosOrderEditDetails {
   order_discount_value?: number | null;
   /** expected_total: whole-rupiah integer ≥ 0 (opsional, anti-stale harga). */
   expected_total?: number;
+  /** Optional Service Charge & PBJT toggle overrides when explicitly changed in Slip Pesanan edit. */
+  service_charge_enabled?: boolean;
+  tax_enabled?: boolean;
 }
 
 /**
@@ -661,12 +664,20 @@ export function buildPosOrderEditPayload(
     payload.expected_total = details.expected_total;
   }
 
-  // ── Guard final: pastikan field immutable TIDAK ada di payload ──
-  // (fail-closed: bahkan bila caller secara tidak sengaja menyisipkan
-  //  field ini, buang untuk mencegah 400 UNSUPPORTED_FIELD di backend).
-  for (const forbidden of ['reservation_id', 'service_charge_enabled', 'tax_enabled']) {
-    delete payload[forbidden];
+  // ── Optional Service Charge & PBJT toggle overrides ──
+  if (typeof details.service_charge_enabled === 'boolean') {
+    payload.service_charge_enabled = details.service_charge_enabled;
+  } else {
+    delete payload.service_charge_enabled;
   }
+  if (typeof details.tax_enabled === 'boolean') {
+    payload.tax_enabled = details.tax_enabled;
+  } else {
+    delete payload.tax_enabled;
+  }
+
+  // ── Guard final: pastikan reservation_id TIDAK ada di payload ──
+  delete payload.reservation_id;
 
   return payload as PosOrderEditPayload;
 }

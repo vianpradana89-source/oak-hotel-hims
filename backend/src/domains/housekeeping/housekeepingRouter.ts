@@ -205,10 +205,12 @@ export function createHousekeepingRouter(pool: Pool, broadcastEvent?: Housekeepi
 
       // 6. Urgency Ordering
       if (scope === 'history') {
+        const histLimit = Math.min(500, Math.max(20, Number(req.query.limit) || 150));
         sql += `
           ORDER BY
             COALESCE(t.completed_at, t.updated_at, t.created_at) DESC,
             t.id DESC
+          LIMIT ${histLimit}
         `;
       } else {
         sql += `

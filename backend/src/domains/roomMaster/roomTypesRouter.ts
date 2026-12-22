@@ -5,6 +5,7 @@ import {
   assertRoomTypeCodeAvailable,
   assertRoomTypeBelongsToProperty,
   countActivePhysicalRooms,
+  forceCascadeDeleteRoomMasterData,
   getFutureReservedPeak,
   getFutureReservedPeaks,
   httpError,
@@ -194,6 +195,98 @@ export function createRoomTypesRouter(pool: Pool) {
     }
   });
 
+  router.patch('/reorder', async (req: any, res: any) => {
+    const client = await pool.connect();
+    try {
+      const propertyId = parsePropertyId(req.body?.property_id, 'property_id');
+      const roomTypeIds = req.body?.room_type_ids;
+      if (!Array.isArray(roomTypeIds) || roomTypeIds.length === 0) {
+        throw httpError(400, 'VALIDATION_ERROR', 'room_type_ids must be a non-empty array');
+      }
+      if (roomTypeIds.some((id: unknown) => typeof id !== 'number' || !Number.isInteger(id) || id <= 0 || id > 2147483647)) {
+        throw httpError(400, 'VALIDATION_ERROR', 'room_type_ids must contain only positive integers');
+      }
+      if (new Set(roomTypeIds).size !== roomTypeIds.length) {
+        throw httpError(400, 'VALIDATION_ERROR', 'room_type_ids must not contain duplicates');
+      }
+
+      await client.query('BEGIN');
+      await assertPropertyExists(client, propertyId);
+
+      const currentResult = await client.query(
+        `SELECT id, display_order
+         FROM room_types
+         WHERE property_id = $1
+         ORDER BY display_order, id
+         FOR UPDATE`,
+        [propertyId]
+      );
+      const currentIds = currentResult.rows.map((row) => Number(row.id));
+      const currentIdSet = new Set(currentIds);
+      if (roomTypeIds.some((id: number) => !currentIdSet.has(id))) {
+        throw httpError(
+          409,
+          'ROOM_TYPE_REORDER_SET_MISMATCH',
+          'room_type_ids must belong to the specified property'
+        );
+      }
+
+      const requestedSet = new Set<number>(roomTypeIds);
+      const remainingIds = currentIds.filter((id) => !requestedSet.has(id));
+      const finalOrderedIds = [...roomTypeIds, ...remainingIds];
+
+      const beforeOrder = new Map(
+        currentResult.rows.map((row) => [Number(row.id), Number(row.display_order)])
+      );
+      const updatedResult = await client.query(
+        `WITH requested AS (
+           SELECT room_type_id, (ordinality * 10)::int AS display_order
+           FROM unnest($2::int[]) WITH ORDINALITY AS ordered(room_type_id, ordinality)
+         )
+         UPDATE room_types rt
+         SET display_order = requested.display_order,
+             updated_at = CURRENT_TIMESTAMP
+         FROM requested
+         WHERE rt.property_id = $1
+           AND rt.id = requested.room_type_id
+           AND rt.display_order IS DISTINCT FROM requested.display_order
+         RETURNING rt.id, rt.display_order`,
+        [propertyId, finalOrderedIds]
+      );
+
+      for (const row of updatedResult.rows) {
+        await writeRoomMasterAudit(client, {
+          action: 'REORDER',
+          entity: 'ROOM_TYPE',
+          recordId: row.id,
+          newValue: {
+            property_id: propertyId,
+            before: { display_order: beforeOrder.get(Number(row.id)) },
+            after: { display_order: Number(row.display_order) }
+          },
+          propertyId
+        });
+      }
+
+      const orderedResult = await client.query(
+        `${ROOM_TYPE_LIST_SQL} WHERE rt.property_id = $1 ORDER BY rt.display_order, rt.id`,
+        [propertyId]
+      );
+      const peaks = await getFutureReservedPeaks(client);
+      const data = orderedResult.rows.map((row: any) => ({
+        ...row,
+        future_reserved_peak: peaks.get(Number(row.id)) ?? 0
+      }));
+      await client.query('COMMIT');
+      return res.json({ status: 'OK', data });
+    } catch (err: unknown) {
+      try { await client.query('ROLLBACK'); } catch (_rollbackError) { /* noop */ }
+      return sendError(res, err);
+    } finally {
+      client.release();
+    }
+  });
+
   router.patch('/:id', async (req: any, res: any) => {
     const typeId = Number(req.params.id);
     if (!Number.isInteger(typeId) || typeId <= 0) {
@@ -347,44 +440,52 @@ export function createRoomTypesRouter(pool: Pool) {
         throw httpError(404, 'NOT_FOUND', `room type ${typeId} not found`);
       }
       const current = currentResult.rows[0];
+      const forceDelete = String(req.query.force || '').toLowerCase() === 'true';
 
-      const roomRefs = await client.query(
-        'SELECT COUNT(*)::int AS c FROM rooms WHERE room_type_id = $1',
-        [typeId]
-      );
-      if (Number(roomRefs.rows[0].c) > 0) {
-        throw httpError(409, 'ROOM_TYPE_HAS_ROOMS',
-          `room type ${current.code} still has ${roomRefs.rows[0].c} physical room(s); deactivate or move them first`);
+      if (forceDelete) {
+        await forceCascadeDeleteRoomMasterData(client, {
+          propertyId,
+          roomTypeId: typeId
+        });
+      } else {
+        const roomRefs = await client.query(
+          'SELECT COUNT(*)::int AS c FROM rooms WHERE room_type_id = $1',
+          [typeId]
+        );
+        if (Number(roomRefs.rows[0].c) > 0) {
+          throw httpError(409, 'ROOM_TYPE_HAS_ROOMS',
+            `room type ${current.code} still has ${roomRefs.rows[0].c} physical room(s); deactivate or move them first`);
+        }
+
+        const ledgerRefs = await client.query(
+          'SELECT COUNT(*)::int AS c FROM availability_dates WHERE room_type_id = $1',
+          [typeId]
+        );
+        if (Number(ledgerRefs.rows[0].c) > 0) {
+          throw httpError(409, 'ROOM_TYPE_HAS_HISTORY',
+            `room type ${current.code} has ${ledgerRefs.rows[0].c} availability ledger row(s); permanent deletion is rejected`);
+        }
+
+        const lockRefs = await client.query(
+          'SELECT COUNT(*)::int AS c FROM availability_locks WHERE room_type_id = $1',
+          [typeId]
+        );
+        if (Number(lockRefs.rows[0].c) > 0) {
+          throw httpError(409, 'ROOM_TYPE_HAS_HISTORY',
+            `room type ${current.code} still has booking lock references; permanent deletion is rejected`);
+        }
+
+        const snapshotRefs = await client.query(
+          'SELECT COUNT(*)::int AS c FROM reservations WHERE booked_room_type_id_snapshot = $1',
+          [typeId]
+        );
+        if (Number(snapshotRefs.rows[0].c) > 0) {
+          throw httpError(409, 'ROOM_TYPE_HAS_HISTORY',
+            `room type ${current.code} is referenced by ${snapshotRefs.rows[0].c} reservation snapshot(s); permanent deletion is rejected`);
+        }
+
+        await client.query('DELETE FROM room_types WHERE id = $1', [typeId]);
       }
-
-      const ledgerRefs = await client.query(
-        'SELECT COUNT(*)::int AS c FROM availability_dates WHERE room_type_id = $1',
-        [typeId]
-      );
-      if (Number(ledgerRefs.rows[0].c) > 0) {
-        throw httpError(409, 'ROOM_TYPE_HAS_HISTORY',
-          `room type ${current.code} has ${ledgerRefs.rows[0].c} availability ledger row(s); permanent deletion is rejected`);
-      }
-
-      const lockRefs = await client.query(
-        'SELECT COUNT(*)::int AS c FROM availability_locks WHERE room_type_id = $1',
-        [typeId]
-      );
-      if (Number(lockRefs.rows[0].c) > 0) {
-        throw httpError(409, 'ROOM_TYPE_HAS_HISTORY',
-          `room type ${current.code} still has booking lock references; permanent deletion is rejected`);
-      }
-
-      const snapshotRefs = await client.query(
-        'SELECT COUNT(*)::int AS c FROM reservations WHERE booked_room_type_id_snapshot = $1',
-        [typeId]
-      );
-      if (Number(snapshotRefs.rows[0].c) > 0) {
-        throw httpError(409, 'ROOM_TYPE_HAS_HISTORY',
-          `room type ${current.code} is referenced by ${snapshotRefs.rows[0].c} reservation snapshot(s); permanent deletion is rejected`);
-      }
-
-      await client.query('DELETE FROM room_types WHERE id = $1', [typeId]);
 
       await writeRoomMasterAudit(client, {
         action: 'DELETE',

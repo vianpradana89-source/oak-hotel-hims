@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { Pool, PoolClient } from 'pg';
 import type {
+  BatchInlineRateUpdateDto,
   BulkRateOverrideDto,
   BulkRateOverridePreviewItem,
   BulkRateOverridePreviewResult,
@@ -14,6 +15,9 @@ import type {
   PriceQuoteResult,
   PropertyPricingSettings,
   RateCalendarDay,
+  RateInventoryMatrixDayHeader,
+  RateInventoryMatrixResponse,
+  RateInventoryMatrixRoomTypeGroup,
   RateOverride,
   RatePlan,
   ReservationNightlyRate,
@@ -1089,12 +1093,59 @@ export async function deleteRatePlan(
 // RATE CALENDAR & OVERRIDES (PHASE 1 IMMUTABLE ENGINE)
 // ============================================================================
 
+export function normalizeExcludedDates(
+  excludedDates?: string[] | null,
+  startDate?: string,
+  endDate?: string
+): string[] {
+  if (!Array.isArray(excludedDates) || excludedDates.length === 0) return [];
+  const valid = new Set<string>();
+  for (const raw of excludedDates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) continue;
+    if (startDate && trimmed < startDate) continue;
+    if (endDate && trimmed >= endDate) continue;
+    valid.add(trimmed);
+  }
+  return Array.from(valid).sort();
+}
+
+export function buildIncludedDateIntervals(
+  startDate: string,
+  endDate: string,
+  excludedDates?: string[] | null
+): Array<{ start_date: string; end_date: string }> {
+  const stayDates = getStayDatesArray(startDate, endDate);
+  const excludedSet = new Set(normalizeExcludedDates(excludedDates, startDate, endDate));
+  const includedDates = stayDates.filter((d) => !excludedSet.has(d));
+  if (includedDates.length === 0) return [];
+
+  const intervals: Array<{ start_date: string; end_date: string }> = [];
+  let segStart = includedDates[0];
+  let prevDate = includedDates[0];
+
+  for (let i = 1; i < includedDates.length; i++) {
+    const currDate = includedDates[i];
+    if (currDate === addDays(prevDate, 1)) {
+      prevDate = currDate;
+    } else {
+      intervals.push({ start_date: segStart, end_date: addDays(prevDate, 1) });
+      segStart = currDate;
+      prevDate = currDate;
+    }
+  }
+  intervals.push({ start_date: segStart, end_date: addDays(prevDate, 1) });
+  return intervals;
+}
+
 export function computeRateCalendarFingerprint(state: {
   property_id: number;
   rate_plan_ids: number[];
   start_date: string;
   end_date: string;
   days_of_week: number[] | null;
+  excluded_dates?: string[] | null;
   proposed_rate: number;
   active_overrides: Array<{
     id: number;
@@ -1112,6 +1163,11 @@ export function computeRateCalendarFingerprint(state: {
   const sortedDow = state.days_of_week && state.days_of_week.length > 0
     ? [...state.days_of_week].map(Number).sort((a, b) => a - b)
     : null;
+  const sortedExcludedDates = normalizeExcludedDates(
+    state.excluded_dates,
+    state.start_date.slice(0, 10),
+    state.end_date.slice(0, 10)
+  );
 
   const sortedOverrides = [...state.active_overrides]
     .sort((a, b) => Number(a.id) - Number(b.id))
@@ -1136,12 +1192,13 @@ export function computeRateCalendarFingerprint(state: {
       };
     });
 
-  const canonicalObj = {
+  const canonicalObj: Record<string, unknown> = {
     property_id: Number(state.property_id),
     rate_plan_ids: sortedPlanIds,
     start_date: state.start_date.slice(0, 10),
     end_date: state.end_date.slice(0, 10),
     days_of_week: sortedDow,
+    ...(sortedExcludedDates.length > 0 ? { excluded_dates: sortedExcludedDates } : {}),
     proposed_rate: Math.round(Number(state.proposed_rate)),
     active_overrides: sortedOverrides
   };
@@ -1461,6 +1518,9 @@ export async function previewBulkRateOverrides(
     end_date: typeof r.end_date === 'string' ? r.end_date.slice(0, 10) : toHotelDateString(r.end_date)
   }));
 
+  const excludedDates = normalizeExcludedDates(dto.excluded_dates, dto.start_date, dto.end_date);
+  const excludedSet = new Set(excludedDates);
+
   // 3. Generate deterministic preview fingerprint
   const previewToken = computeRateCalendarFingerprint({
     property_id: propertyId,
@@ -1468,6 +1528,7 @@ export async function previewBulkRateOverrides(
     start_date: dto.start_date,
     end_date: dto.end_date,
     days_of_week: dto.days_of_week || null,
+    excluded_dates: excludedDates.length > 0 ? excludedDates : null,
     proposed_rate: proposedRate,
     active_overrides: activeOverrides
   });
@@ -1488,6 +1549,10 @@ export async function previewBulkRateOverrides(
     const planOverrides = activeOverrides.filter((o) => Number(o.rate_plan_id) === planId);
 
     for (const stayDate of stayDates) {
+      if (excludedSet.has(stayDate)) {
+        continue;
+      }
+
       const dow = getIsoDayOfWeek(stayDate);
       const dayName = getIndonesianDayName(dow);
 
@@ -1542,10 +1607,15 @@ export async function previewBulkRateOverrides(
     }
   }
 
+  if (breakdown.length === 0) {
+    throw new Error('Tidak ada tanggal yang berlaku (semua tanggal dalam rentang telah dikecualikan atau tidak cocok dengan filter hari).');
+  }
+
   return {
     property_id: propertyId,
     affected_dates_count: affectedDatesCount,
     replacements_count: replacementsCount,
+    excluded_dates_count: excludedDates.length,
     preview_token: previewToken,
     breakdown
   };
@@ -1599,6 +1669,12 @@ export async function applyBulkRateOverrides(
     throw new Error('preview_token wajib disertakan untuk menerapkan perubahan kalender tarif.');
   }
 
+  const excludedDates = normalizeExcludedDates(dto.excluded_dates, dto.start_date, dto.end_date);
+  const intervals = buildIncludedDateIntervals(dto.start_date, dto.end_date, excludedDates);
+  if (intervals.length === 0) {
+    throw new Error('Semua tanggal dalam rentang telah dikecualikan. Sisakan setidaknya 1 tanggal aktif.');
+  }
+
   const client = await pool.connect();
 
   try {
@@ -1640,6 +1716,7 @@ export async function applyBulkRateOverrides(
       start_date: dto.start_date,
       end_date: dto.end_date,
       days_of_week: dto.days_of_week || null,
+      excluded_dates: excludedDates.length > 0 ? excludedDates : null,
       proposed_rate: proposedRate,
       active_overrides: lockedRes.rows
     });
@@ -1654,18 +1731,20 @@ export async function applyBulkRateOverrides(
       throw err;
     }
 
-    // 6. Apply immutable override for each selected plan
+    // 6. Apply immutable override for each selected plan across each non-excluded interval
     for (const planId of dto.rate_plan_ids) {
-      await applyRateOverrideImmutable(client, {
-        property_id: propertyId,
-        rate_plan_id: planId,
-        start_date: dto.start_date,
-        end_date: dto.end_date,
-        override_rate: proposedRate,
-        days_of_week: dto.days_of_week,
-        reason: dto.reason,
-        actor
-      });
+      for (const seg of intervals) {
+        await applyRateOverrideImmutable(client, {
+          property_id: propertyId,
+          rate_plan_id: planId,
+          start_date: seg.start_date,
+          end_date: seg.end_date,
+          override_rate: proposedRate,
+          days_of_week: dto.days_of_week,
+          reason: dto.reason,
+          actor
+        });
+      }
     }
 
     // 7. Write Audit Log
@@ -1680,6 +1759,7 @@ export async function applyBulkRateOverrides(
         end_date: dto.end_date,
         override_rate: proposedRate,
         days_of_week: dto.days_of_week,
+        excluded_dates: excludedDates.length > 0 ? excludedDates : null,
         reason: dto.reason
       },
       actor
@@ -1691,6 +1771,281 @@ export async function applyBulkRateOverrides(
       success: true,
       message: 'Perubahan tarif kalender berhasil diterapkan secara aman.',
       preview_token: currentToken
+    };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function getPropertyRateInventoryMatrix(
+  client: PoolClient | Pool,
+  propertyId: number,
+  startDate: string,
+  endDate: string
+): Promise<RateInventoryMatrixResponse> {
+  if (!startDate || !endDate || startDate >= endDate) {
+    throw new Error('Rentang tanggal tidak valid.');
+  }
+
+  const dateStrings = getStayDatesArray(startDate, endDate);
+  if (dateStrings.length > 62) {
+    throw new Error('Rentang tanggal matriks maksimal 62 hari.');
+  }
+
+  const dates: RateInventoryMatrixDayHeader[] = dateStrings.map((d) => {
+    const dow = getIsoDayOfWeek(d);
+    return {
+      date: d,
+      day_of_week: dow,
+      day_name: getIndonesianDayName(dow)
+    };
+  });
+
+  // 1. Load active Room Types ordered by display_order, id
+  const rtRes = await client.query(
+    `SELECT rt.id, rt.code, rt.name, COALESCE(rt.display_order, 0) AS display_order,
+            rt.room_category_id, rc.name AS room_category_name,
+            COALESCE(rm.active_sellable_rooms, 0)::int AS total_active_rooms
+     FROM room_types rt
+     LEFT JOIN room_categories rc ON rc.id = rt.room_category_id
+     LEFT JOIN (
+       SELECT room_type_id,
+              COUNT(*) FILTER (
+                WHERE COALESCE(is_active, TRUE) = TRUE
+                  AND UPPER(COALESCE(status, '')) NOT IN ('OUT_OF_ORDER', 'OUT_OF_SERVICE', 'MAINTENANCE')
+              )::int AS active_sellable_rooms
+       FROM rooms
+       WHERE property_id = $1
+       GROUP BY room_type_id
+     ) rm ON rm.room_type_id = rt.id
+     WHERE rt.property_id = $1 AND COALESCE(rt.is_active, TRUE) = TRUE
+     ORDER BY COALESCE(rt.display_order, 0) ASC, rt.id ASC`,
+    [propertyId]
+  );
+
+  const roomTypesRows = rtRes.rows;
+  const roomTypeIds = roomTypesRows.map((r: any) => Number(r.id));
+
+  // 2. Load availability_dates for [startDate, endDate)
+  const availMap = new Map<string, number>();
+  if (roomTypeIds.length > 0) {
+    const availRes = await client.query(
+      `SELECT ad.room_type_id,
+              to_char((ad.date AT TIME ZONE 'Asia/Jakarta')::date, 'YYYY-MM-DD') AS stay_date,
+              GREATEST(0, ad.total_rooms - ad.reserved_qty)::int AS sellable
+       FROM availability_dates ad
+       WHERE ad.room_type_id = ANY($1::int[])
+         AND (ad.date AT TIME ZONE 'Asia/Jakarta')::date >= $2::date
+         AND (ad.date AT TIME ZONE 'Asia/Jakarta')::date < $3::date`,
+      [roomTypeIds, startDate, endDate]
+    );
+    for (const row of availRes.rows) {
+      availMap.set(`${Number(row.room_type_id)}|${row.stay_date}`, Number(row.sellable));
+    }
+  }
+
+  // 3. Load active Rate Plans for property
+  const allPlans = await listRatePlans(client, propertyId, { is_active: true, include_archived: false });
+  const planIds = allPlans.map((p) => Number(p.id));
+
+  // 4. Load active Rate Overrides for all active plans in [startDate, endDate)
+  const overridesByPlan = new Map<number, RateOverride[]>();
+  if (planIds.length > 0) {
+    const ovRes = await client.query(
+      `SELECT * FROM rate_overrides
+       WHERE property_id = $1
+         AND rate_plan_id = ANY($2::bigint[])
+         AND is_active = TRUE
+         AND is_archived = FALSE
+         AND start_date < $3
+         AND end_date > $4
+       ORDER BY start_date ASC, id ASC`,
+      [propertyId, planIds, endDate, startDate]
+    );
+    for (const r of ovRes.rows) {
+      const pid = Number(r.rate_plan_id);
+      const list = overridesByPlan.get(pid) || [];
+      list.push({
+        ...r,
+        id: Number(r.id),
+        property_id: Number(r.property_id),
+        rate_plan_id: pid,
+        override_rate: Number(r.override_rate),
+        start_date: typeof r.start_date === 'string' ? r.start_date.slice(0, 10) : toHotelDateString(r.start_date),
+        end_date: typeof r.end_date === 'string' ? r.end_date.slice(0, 10) : toHotelDateString(r.end_date)
+      });
+      overridesByPlan.set(pid, list);
+    }
+  }
+
+  // 5. Assemble Room Type Groups
+  const roomTypes: RateInventoryMatrixRoomTypeGroup[] = roomTypesRows.map((rt: any) => {
+    const rtId = Number(rt.id);
+    const totalActive = Number(rt.total_active_rooms || 0);
+    const availabilityByDate: Record<string, number> = {};
+    for (const d of dateStrings) {
+      const key = `${rtId}|${d}`;
+      availabilityByDate[d] = availMap.has(key) ? availMap.get(key)! : totalActive;
+    }
+
+    const rtPlans = allPlans
+      .filter((p) => Number(p.room_type_id) === rtId)
+      .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.id - b.id);
+
+    const ratePlansWithDays = rtPlans.map((plan) => {
+      const planOverrides = overridesByPlan.get(Number(plan.id)) || [];
+      const daysMap: Record<string, RateCalendarDay> = {};
+
+      for (const dateObj of dates) {
+        const dateStr = dateObj.date;
+        const dow = dateObj.day_of_week;
+        const matchingOverride = planOverrides.find((o) => {
+          if (!o.is_active || o.is_archived) return false;
+          if (dateStr < o.start_date || dateStr >= o.end_date) return false;
+          if (o.days_of_week && o.days_of_week.length > 0 && !o.days_of_week.includes(dow)) return false;
+          return true;
+        });
+
+        daysMap[dateStr] = {
+          date: dateStr,
+          day_of_week: dow,
+          day_name: dateObj.day_name,
+          base_rate: Number(plan.base_rate),
+          override_id: matchingOverride ? matchingOverride.id : null,
+          override_rate: matchingOverride ? matchingOverride.override_rate : null,
+          effective_rate: matchingOverride ? matchingOverride.override_rate : Number(plan.base_rate),
+          is_overridden: Boolean(matchingOverride),
+          reason: matchingOverride ? matchingOverride.reason : null
+        };
+      }
+
+      return {
+        rate_plan: plan,
+        days: daysMap
+      };
+    });
+
+    return {
+      room_type_id: rtId,
+      code: String(rt.code),
+      name: String(rt.name),
+      display_order: Number(rt.display_order || 0),
+      room_category_id: rt.room_category_id == null ? null : Number(rt.room_category_id),
+      room_category_name: rt.room_category_name ?? null,
+      total_active_rooms: totalActive,
+      availability_by_date: availabilityByDate,
+      rate_plans: ratePlansWithDays
+    };
+  });
+
+  return {
+    property_id: propertyId,
+    start_date: startDate,
+    end_date: endDate,
+    dates,
+    room_types: roomTypes
+  };
+}
+
+export async function applyBatchInlineRateUpdates(
+  pool: Pool,
+  propertyId: number,
+  dto: BatchInlineRateUpdateDto,
+  actor?: string
+): Promise<{ success: boolean; updated_count: number; message: string }> {
+  if (!dto.changes || !Array.isArray(dto.changes) || dto.changes.length === 0) {
+    throw new Error('Tidak ada perubahan tarif untuk disimpan.');
+  }
+
+  const distinctPlanIds = Array.from(new Set(dto.changes.map((c) => Number(c.rate_plan_id)))).filter(
+    (id) => Number.isFinite(id) && id > 0
+  );
+  if (distinctPlanIds.length === 0) {
+    throw new Error('Rate plan tidak valid.');
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Validate ownership & get base rates
+    const plansRes = await client.query(
+      `SELECT id, base_rate FROM rate_plans WHERE id = ANY($1::bigint[]) AND property_id = $2 AND is_archived = FALSE`,
+      [distinctPlanIds, propertyId]
+    );
+    if (plansRes.rows.length !== distinctPlanIds.length) {
+      throw new Error('Satu atau lebih Rate Plan tidak valid atau bukan milik properti ini.');
+    }
+    const baseRateByPlan = new Map<number, number>();
+    for (const r of plansRes.rows) {
+      baseRateByPlan.set(Number(r.id), Math.round(Number(r.base_rate)));
+    }
+
+    await acquireRateCalendarTransactionLocks(client, propertyId, distinctPlanIds);
+
+    let updatedCount = 0;
+    for (const change of dto.changes) {
+      const planId = Number(change.rate_plan_id);
+      const dateStr = String(change.date || '').trim().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+        throw new Error(`Format tanggal tidak valid: ${change.date}`);
+      }
+      const nextDate = addDays(dateStr, 1);
+      const baseRate = baseRateByPlan.get(planId)!;
+
+      if (change.override_rate === null || Math.round(Number(change.override_rate)) === baseRate) {
+        // Reset this single date back to base_rate if any active override covers it
+        const dow = getIsoDayOfWeek(dateStr);
+        const existingRes = await client.query(
+          `SELECT id, days_of_week FROM rate_overrides
+           WHERE property_id = $1 AND rate_plan_id = $2
+             AND is_active = TRUE AND is_archived = FALSE
+             AND start_date <= $3 AND end_date > $3`,
+          [propertyId, planId, dateStr]
+        );
+        for (const ov of existingRes.rows) {
+          if (ov.days_of_week && ov.days_of_week.length > 0 && !ov.days_of_week.includes(dow)) {
+            continue;
+          }
+          await deleteRateOverride(client, propertyId, Number(ov.id), actor, dateStr);
+        }
+        updatedCount++;
+      } else {
+        const rateNum = Math.round(Number(change.override_rate));
+        if (!Number.isFinite(rateNum) || rateNum <= 0) {
+          throw new Error(`Tarif harus lebih besar dari 0 pada tanggal ${dateStr}.`);
+        }
+        await applyRateOverrideImmutable(client, {
+          property_id: propertyId,
+          rate_plan_id: planId,
+          start_date: dateStr,
+          end_date: nextDate,
+          override_rate: rateNum,
+          days_of_week: null,
+          reason: change.reason || 'Inline Matrix Update',
+          actor
+        });
+        updatedCount++;
+      }
+    }
+
+    await logAudit(client, {
+      property_id: propertyId,
+      action: 'RATE_MATRIX_INLINE_BATCH_SAVED',
+      entity_type: 'rate_overrides',
+      entity_id: 'MATRIX_BATCH',
+      after: { count: updatedCount, changes: dto.changes },
+      actor
+    });
+
+    await client.query('COMMIT');
+    return {
+      success: true,
+      updated_count: updatedCount,
+      message: `${updatedCount} perubahan tarif berhasil disimpan.`
     };
   } catch (err) {
     await client.query('ROLLBACK');
@@ -1859,6 +2214,336 @@ export async function deleteRateOverride(
       message: targetDate
         ? `Tarif override untuk ${targetDate} berhasil direset ke tarif standar.`
         : 'Override tarif berhasil dihapus.'
+    };
+  } catch (err) {
+    if (isPool) await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    if (isPool) (client as PoolClient).release();
+  }
+}
+
+/**
+ * Resets all active rate overrides for a given room type back to standard BAR.
+ * Can optionally be scoped to a specific date window [startDate, endDate) or reset all active overrides.
+ */
+export async function resetRateOverridesForRoomType(
+  poolOrClient: PoolClient | Pool,
+  propertyId: number,
+  roomTypeId: number,
+  actor?: string,
+  startDate?: string,
+  endDate?: string
+): Promise<{ success: boolean; reset_count: number; message: string }> {
+  const isPool = typeof (poolOrClient as any).connect === 'function';
+  const client = isPool ? await (poolOrClient as Pool).connect() : (poolOrClient as PoolClient);
+
+  try {
+    if (isPool) await client.query('BEGIN');
+
+    // 1. Fetch all rate plans belonging to this room type
+    const plansRes = await client.query(
+      `SELECT id, name FROM rate_plans
+       WHERE property_id = $1 AND room_type_id = $2 AND is_archived = FALSE`,
+      [propertyId, roomTypeId]
+    );
+
+    if (plansRes.rows.length === 0) {
+      if (isPool) await client.query('COMMIT');
+      return {
+        success: true,
+        reset_count: 0,
+        message: 'Tidak ada paket tarif aktif untuk tipe kamar ini.'
+      };
+    }
+
+    const planIds = plansRes.rows.map((r) => Number(r.id));
+
+    // 2. Acquire transaction-scoped advisory locks
+    await acquireRateCalendarTransactionLocks(client, propertyId, planIds);
+
+    // 3. Find active overrides for these plans
+    let query = `
+      SELECT id, rate_plan_id, start_date, end_date, override_rate, days_of_week, reason
+      FROM rate_overrides
+      WHERE property_id = $1
+        AND rate_plan_id = ANY($2::bigint[])
+        AND is_active = TRUE
+        AND is_archived = FALSE
+    `;
+    const params: any[] = [propertyId, planIds];
+
+    if (startDate && endDate) {
+      query += ` AND end_date > $3 AND start_date < $4`;
+      params.push(startDate, endDate);
+    } else if (startDate) {
+      query += ` AND end_date > $3`;
+      params.push(startDate);
+    }
+
+    const overridesRes = await client.query(query, params);
+    const overrides = overridesRes.rows;
+
+    let resetCount = 0;
+
+    for (const ov of overrides) {
+      const ovStart = typeof ov.start_date === 'string' ? ov.start_date.slice(0, 10) : toHotelDateString(ov.start_date);
+      const ovEnd = typeof ov.end_date === 'string' ? ov.end_date.slice(0, 10) : toHotelDateString(ov.end_date);
+
+      // If no date range specified or override falls completely inside [startDate, endDate)
+      if (!startDate || !endDate || (ovStart >= startDate && ovEnd <= endDate)) {
+        await client.query(
+          `UPDATE rate_overrides
+           SET is_archived = TRUE, is_active = FALSE, updated_by = $1, updated_at = NOW()
+           WHERE id = $2 AND property_id = $3`,
+          [actor || 'SYSTEM', ov.id, propertyId]
+        );
+        resetCount++;
+      } else {
+        // Partial overlap: archive current and keep outside slices
+        await client.query(
+          `UPDATE rate_overrides
+           SET is_archived = TRUE, is_active = FALSE, updated_by = $1, updated_at = NOW()
+           WHERE id = $2 AND property_id = $3`,
+          [actor || 'SYSTEM', ov.id, propertyId]
+        );
+        resetCount++;
+
+        // Left slice
+        if (ovStart < startDate) {
+          await client.query(
+            `INSERT INTO rate_overrides (
+              property_id, rate_plan_id, start_date, end_date, override_rate,
+              days_of_week, reason, is_active, is_archived, created_by, updated_by
+            ) VALUES (
+              $1, $2, $3, $4, $5,
+              $6, $7, TRUE, FALSE, $8, $8
+            )`,
+            [
+              propertyId,
+              ov.rate_plan_id,
+              ovStart,
+              startDate,
+              ov.override_rate,
+              ov.days_of_week,
+              ov.reason ? `[Slice #${ov.id}] ${ov.reason}` : `[Slice #${ov.id}]`,
+              actor || 'SYSTEM'
+            ]
+          );
+        }
+
+        // Right slice
+        if (ovEnd > endDate) {
+          await client.query(
+            `INSERT INTO rate_overrides (
+              property_id, rate_plan_id, start_date, end_date, override_rate,
+              days_of_week, reason, is_active, is_archived, created_by, updated_by
+            ) VALUES (
+              $1, $2, $3, $4, $5,
+              $6, $7, TRUE, FALSE, $8, $8
+            )`,
+            [
+              propertyId,
+              ov.rate_plan_id,
+              endDate,
+              ovEnd,
+              ov.override_rate,
+              ov.days_of_week,
+              ov.reason ? `[Slice #${ov.id}] ${ov.reason}` : `[Slice #${ov.id}]`,
+              actor || 'SYSTEM'
+            ]
+          );
+        }
+      }
+    }
+
+    await logAudit(client, {
+      property_id: propertyId,
+      action: 'RATE_OVERRIDE_ROOM_TYPE_RESET',
+      entity_type: 'rate_overrides',
+      entity_id: `ROOM_TYPE_${roomTypeId}`,
+      after: {
+        room_type_id: roomTypeId,
+        start_date: startDate || null,
+        end_date: endDate || null,
+        reset_count: resetCount
+      },
+      actor
+    });
+
+    if (isPool) await client.query('COMMIT');
+
+    return {
+      success: true,
+      reset_count: resetCount,
+      message: `${resetCount} override tarif pada tipe kamar berhasil direset ke tarif standar (BAR).`
+    };
+  } catch (err) {
+    if (isPool) await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    if (isPool) (client as PoolClient).release();
+  }
+}
+
+/**
+ * Resets all active rate overrides for a specific rate plan back to standard BAR.
+ * Can optionally be scoped to a specific date window [startDate, endDate) or reset all active overrides.
+ */
+export async function resetRateOverridesForRatePlan(
+  poolOrClient: PoolClient | Pool,
+  propertyId: number,
+  ratePlanId: number,
+  actor?: string,
+  startDate?: string,
+  endDate?: string
+): Promise<{ success: boolean; reset_count: number; message: string; rate_plan_name?: string; base_rate?: number }> {
+  const isPool = typeof (poolOrClient as any).connect === 'function';
+  const client = isPool ? await (poolOrClient as Pool).connect() : (poolOrClient as PoolClient);
+
+  try {
+    if (isPool) await client.query('BEGIN');
+
+    // 1. Verify rate plan exists and belongs to this property
+    const planRes = await client.query(
+      `SELECT id, name, base_rate FROM rate_plans
+       WHERE property_id = $1 AND id = $2 AND is_archived = FALSE`,
+      [propertyId, ratePlanId]
+    );
+
+    if (planRes.rows.length === 0) {
+      if (isPool) await client.query('COMMIT');
+      return {
+        success: true,
+        reset_count: 0,
+        message: 'Paket tarif tidak ditemukan atau sudah diarsipkan.'
+      };
+    }
+
+    const planName = planRes.rows[0].name;
+    const baseRate = Number(planRes.rows[0].base_rate);
+
+    // 2. Acquire transaction-scoped advisory locks
+    await acquireRateCalendarTransactionLocks(client, propertyId, [ratePlanId]);
+
+    // 3. Find active overrides for this plan
+    let query = `
+      SELECT id, rate_plan_id, start_date, end_date, override_rate, days_of_week, reason
+      FROM rate_overrides
+      WHERE property_id = $1
+        AND rate_plan_id = $2
+        AND is_active = TRUE
+        AND is_archived = FALSE
+    `;
+    const params: any[] = [propertyId, ratePlanId];
+
+    if (startDate && endDate) {
+      query += ` AND end_date > $3 AND start_date < $4`;
+      params.push(startDate, endDate);
+    } else if (startDate) {
+      query += ` AND end_date > $3`;
+      params.push(startDate);
+    }
+
+    const overridesRes = await client.query(query, params);
+    const overrides = overridesRes.rows;
+
+    let resetCount = 0;
+
+    for (const ov of overrides) {
+      const ovStart = typeof ov.start_date === 'string' ? ov.start_date.slice(0, 10) : toHotelDateString(ov.start_date);
+      const ovEnd = typeof ov.end_date === 'string' ? ov.end_date.slice(0, 10) : toHotelDateString(ov.end_date);
+
+      // If no date range specified or override falls completely inside [startDate, endDate)
+      if (!startDate || !endDate || (ovStart >= startDate && ovEnd <= endDate)) {
+        await client.query(
+          `UPDATE rate_overrides
+           SET is_archived = TRUE, is_active = FALSE, updated_by = $1, updated_at = NOW()
+           WHERE id = $2 AND property_id = $3`,
+          [actor || 'SYSTEM', ov.id, propertyId]
+        );
+        resetCount++;
+      } else {
+        // Partial overlap: archive current and keep outside slices
+        await client.query(
+          `UPDATE rate_overrides
+           SET is_archived = TRUE, is_active = FALSE, updated_by = $1, updated_at = NOW()
+           WHERE id = $2 AND property_id = $3`,
+          [actor || 'SYSTEM', ov.id, propertyId]
+        );
+        resetCount++;
+
+        // Left slice
+        if (ovStart < startDate) {
+          await client.query(
+            `INSERT INTO rate_overrides (
+              property_id, rate_plan_id, start_date, end_date, override_rate,
+              days_of_week, reason, is_active, is_archived, created_by, updated_by
+            ) VALUES (
+              $1, $2, $3, $4, $5,
+              $6, $7, TRUE, FALSE, $8, $8
+            )`,
+            [
+              propertyId,
+              ov.rate_plan_id,
+              ovStart,
+              startDate,
+              ov.override_rate,
+              ov.days_of_week,
+              ov.reason ? `[Slice #${ov.id}] ${ov.reason}` : `[Slice #${ov.id}]`,
+              actor || 'SYSTEM'
+            ]
+          );
+        }
+
+        // Right slice
+        if (ovEnd > endDate) {
+          await client.query(
+            `INSERT INTO rate_overrides (
+              property_id, rate_plan_id, start_date, end_date, override_rate,
+              days_of_week, reason, is_active, is_archived, created_by, updated_by
+            ) VALUES (
+              $1, $2, $3, $4, $5,
+              $6, $7, TRUE, FALSE, $8, $8
+            )`,
+            [
+              propertyId,
+              ov.rate_plan_id,
+              endDate,
+              ovEnd,
+              ov.override_rate,
+              ov.days_of_week,
+              ov.reason ? `[Slice #${ov.id}] ${ov.reason}` : `[Slice #${ov.id}]`,
+              actor || 'SYSTEM'
+            ]
+          );
+        }
+      }
+    }
+
+    await logAudit(client, {
+      property_id: propertyId,
+      action: 'RATE_OVERRIDE_RATE_PLAN_RESET',
+      entity_type: 'rate_overrides',
+      entity_id: `RATE_PLAN_${ratePlanId}`,
+      after: {
+        rate_plan_id: ratePlanId,
+        rate_plan_name: planName,
+        start_date: startDate || null,
+        end_date: endDate || null,
+        reset_count: resetCount
+      },
+      actor
+    });
+
+    if (isPool) await client.query('COMMIT');
+
+    return {
+      success: true,
+      reset_count: resetCount,
+      rate_plan_name: planName,
+      base_rate: baseRate,
+      message: `${resetCount} override tarif pada paket "${planName}" berhasil direset ke tarif standar (BAR).`
     };
   } catch (err) {
     if (isPool) await client.query('ROLLBACK');

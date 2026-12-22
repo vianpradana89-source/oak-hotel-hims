@@ -17,7 +17,8 @@ function httpError(message: string, statusCode: number, code: string): never {
 export function isAssignedCrewChecklistMutationPath(path: string, method: string): boolean {
   const verb = (method || '').toUpperCase();
   if (verb !== 'PATCH' && verb !== 'POST') return false;
-  return CHECKLIST_MUTATION_PATH.test((path || '').split('?')[0]);
+  const norm = ((path || '').split('?')[0] || '').replace(/\/+/g, '/').toLowerCase();
+  return CHECKLIST_MUTATION_PATH.test(norm);
 }
 
 export interface HousekeepingChecklistAuthz {

@@ -85,6 +85,7 @@ export interface PosPurchaseOrder {
   total_amount?: number | string;
   total_estimated_amount?: string | number;
   created_by: string | number | null;
+  created_by_name?: string | null;
   submitted_by_user_id?: number | null;
   submitted_by_name_snapshot?: string | null;
   submitted_at?: string | null;
@@ -109,6 +110,12 @@ export interface PosPurchaseOrder {
   grn_posted_count?: number;
   grn_draft_count?: number;
   receiving_progress_text?: string;
+  requisition_id?: number | null;
+  department?: string | null;
+  is_direct_purchase?: boolean;
+  handover_status?: string | null;
+  handover_by?: string | null;
+  handover_at?: string | null;
   created_at: string;
   updated_at: string;
   items?: PosPurchaseOrderItem[];
@@ -187,6 +194,109 @@ export interface RawMaterialCandidate {
   category_name?: string | null;
   average_cost?: string | number;
   last_cost?: string | number;
+  item_destination?: 'INVENTORY' | 'ASSET' | 'EXPENSE';
+  current_stock_qty?: number;
+}
+
+export interface PosItemRequisitionItem {
+  id: number;
+  requisition_id: number;
+  product_id: number;
+  product_name: string;
+  product_code: string | null;
+  requested_qty: number;
+  issued_qty: number;
+  unit_code: string;
+  estimated_unit_cost: number;
+  item_destination: 'INVENTORY' | 'ASSET' | 'EXPENSE';
+  current_stock_qty: number;
+  notes: string | null;
+  linked_po_id?: number | null;
+  linked_po_number?: string | null;
+  linked_po_status?: string | null;
+  linked_po_approval_status?: string | null;
+  linked_po_receiving_status?: string | null;
+  linked_supplier_name?: string | null;
+}
+
+export interface PosItemRequisition {
+  id: number;
+  property_id: number;
+  req_number: string;
+  department: string;
+  request_type: 'STOCK_OUT' | 'TRANSFER' | 'PURCHASE' | 'DIRECT_PURCHASE';
+  status:
+    | 'DRAFT'
+    | 'PENDING_APPROVAL'
+    | 'READY_TO_PICKUP'
+    | 'APPROVED_FOR_PURCHASE'
+    | 'PARTIAL_PO'
+    | 'ORDERED_PO'
+    | 'PARTIAL_RECEIVED'
+    | 'RECEIVED_READY_HANDOVER'
+    | 'COMPLETED'
+    | 'REJECTED'
+    | 'CANCELLED';
+  requested_by: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  completed_by: string | null;
+  completed_at: string | null;
+  source_location_id: number | null;
+  source_location_name: string | null;
+  source_location_code: string | null;
+  target_location_id: number | null;
+  target_location_name: string | null;
+  target_location_code: string | null;
+  linked_po_id: number | null;
+  linked_po_number: string | null;
+  linked_po_status: string | null;
+  linked_po_approval_status: string | null;
+  linked_po_receiving_status: string | null;
+  linked_po_handover_status: string | null;
+  linked_po_total_amount: number | null;
+  linked_pos?: Array<{
+    id: number;
+    po_number: string;
+    status: string;
+    approval_status?: string | null;
+    receiving_status?: string | null;
+    handover_status?: string | null;
+    total_amount?: number;
+    supplier_name?: string | null;
+  }>;
+  total_items_count?: number;
+  ordered_items_count?: number;
+  remaining_items_count?: number;
+  notes: string | null;
+  rejection_reason: string | null;
+  created_at: string;
+  updated_at: string;
+  estimated_total: number;
+  items: PosItemRequisitionItem[];
+}
+
+export interface PosHotelAsset {
+  id: number;
+  property_id: number;
+  asset_code: string;
+  product_id: number | null;
+  asset_name: string;
+  category_name: string | null;
+  department: string;
+  placement_location: string | null;
+  quantity: number;
+  unit_code: string;
+  unit_cost: number;
+  total_value: number;
+  condition_status: string;
+  source_po_id: number | null;
+  source_grn_id: number | null;
+  po_number?: string | null;
+  grn_number?: string | null;
+  received_date: string;
+  notes: string | null;
+  created_at: string;
 }
 
 export class PosPoApiError extends Error {
@@ -347,11 +457,15 @@ export async function createPurchaseOrder(payload: {
   tax_amount?: number;
   notes?: string | null;
   submit_for_approval?: boolean;
-  initial_status?: 'DRAFT' | 'PENDING_APPROVAL';
+  initial_status?: 'DRAFT' | 'PENDING_APPROVAL' | 'ORDERED';
+  requisition_id?: number | null;
+  department?: string | null;
+  is_direct_purchase?: boolean;
   created_by?: string | number | null;
   actor_name_snapshot?: string | null;
   items: Array<{
     id?: number | null;
+    requisition_item_id?: number | null;
     product_id: number;
     packaging_id?: number | null;
     ordered_unit?: string | null;
@@ -379,6 +493,7 @@ export async function updatePurchaseOrder(
     destination_location_id?: number | null;
     tax_amount?: number;
     notes?: string | null;
+    department?: string | null;
     submit_for_approval?: boolean;
     updated_by?: string | number | null;
     actor_name_snapshot?: string | null;
@@ -729,11 +844,13 @@ export async function fetchApprovedPurchaseOrdersForReceiving(
   return (res.orders || []).filter((po) => {
     const appSt = String(po.approval_status || po.status || '').toUpperCase();
     const st = String(po.status || '').toUpperCase();
+    const recSt = String((po as any).receiving_status || '').toUpperCase();
     const isApproved =
       appSt === 'APPROVED' ||
-      ['APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED', 'COMPLETED'].includes(st);
-    const notCancelled = !['CANCELLED', 'REJECTED', 'DRAFT', 'PENDING_APPROVAL'].includes(st);
-    return isApproved && notCancelled;
+      ['APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED'].includes(st);
+    const notCancelled = !['CANCELLED', 'REJECTED', 'DRAFT', 'PENDING_APPROVAL', 'COMPLETED'].includes(st);
+    const notFullyReceived = !['RECEIVED', 'DITERIMA', 'DITERIMA_LENGKAP', 'COMPLETED'].includes(recSt);
+    return isApproved && notCancelled && notFullyReceived;
   });
 }
 
@@ -741,18 +858,31 @@ export async function fetchApprovedPurchasesForReceiving(
   propertyId: number
 ): Promise<ApprovedPurchaseOption[]> {
   const res = await authenticatedFetch(
-    `/api/transactions?property_id=${propertyId}&transaction_type=PURCHASE&limit=100`
+    `/api/transactions?property_id=${propertyId}&transaction_type=PURCHASE&operational_sheet=PROSES&limit=100`
   );
   const json = await res.json().catch(() => null);
   const rows: any[] = json?.data?.transactions || json?.transactions || [];
-  return rows.filter(
-    (r) =>
+  return rows.filter((r) => {
+    const recStatus = String(r.receiving_status || '').toUpperCase();
+    const poRecStatus = String(r.po_receiving_status || '').toUpperCase();
+    const poStatus = String(r.po_status || '').toUpperCase();
+    const wfStatus = String(r.purchase_workflow_status || '').toUpperCase();
+    const sheet = String(r.operational_sheet || '').toUpperCase();
+    return (
       r.transaction_type === 'PURCHASE' &&
       r.transaction_status === 'POSTED' &&
       r.approval_status === 'APPROVED' &&
-      r.receiving_status !== 'RECEIVED' &&
-      r.receiving_status !== 'DITERIMA'
-  );
+      !r.has_posted_grn &&
+      r.has_receivable_stock_lines !== false &&
+      !['RECEIVED', 'DITERIMA', 'DITERIMA_LENGKAP', 'COMPLETED'].includes(recStatus) &&
+      !['RECEIVED', 'DITERIMA', 'DITERIMA_LENGKAP', 'COMPLETED'].includes(poRecStatus) &&
+      poStatus !== 'COMPLETED' &&
+      wfStatus !== 'SELESAI' &&
+      sheet !== 'SELESAI' &&
+      sheet !== 'BATAL' &&
+      sheet !== 'HAPUS'
+    );
+  });
 }
 
 export async function fetchProductPackagingsForGrn(
@@ -767,3 +897,109 @@ export async function fetchProductPackagingsForGrn(
   if (Array.isArray(json?.packagings)) return json.packagings;
   return Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unified Item Requisition (Permintaan Barang) & Hotel Asset Register API
+// ─────────────────────────────────────────────────────────────────────────────
+
+export async function fetchRequisitions(propertyId: number): Promise<PosItemRequisition[]> {
+  const res = await authenticatedFetch(`/api/pos/requisitions?property_id=${propertyId}`);
+  return handleResponse<PosItemRequisition[]>(res, 'Gagal memuat daftar permintaan barang');
+}
+
+export async function createRequisition(payload: {
+  property_id: number;
+  department: string;
+  request_type: 'STOCK_OUT' | 'TRANSFER' | 'PURCHASE' | 'DIRECT_PURCHASE';
+  is_draft?: boolean;
+  requested_by?: string | null;
+  source_location_id?: number | null;
+  target_location_id?: number | null;
+  notes?: string | null;
+  items: Array<{
+    product_id: number;
+    requested_qty: number | string;
+    unit_code?: string;
+    estimated_unit_cost?: number | string;
+    notes?: string | null;
+  }>;
+}): Promise<PosItemRequisition> {
+  const res = await authenticatedFetch('/api/pos/requisitions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleResponse<PosItemRequisition>(res, 'Gagal membuat permintaan barang');
+}
+
+export async function updateRequisition(
+  requisitionId: number,
+  payload: {
+    property_id: number;
+    department: string;
+    request_type: 'STOCK_OUT' | 'TRANSFER' | 'PURCHASE' | 'DIRECT_PURCHASE';
+    source_location_id?: number | null;
+    target_location_id?: number | null;
+    notes?: string | null;
+    items: Array<{
+      product_id: number;
+      requested_qty: number | string;
+      unit_code?: string;
+      estimated_unit_cost?: number | string;
+      notes?: string | null;
+    }>;
+  }
+): Promise<PosItemRequisition> {
+  const res = await authenticatedFetch(`/api/pos/requisitions/${requisitionId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleResponse<PosItemRequisition>(res, 'Gagal memperbarui permintaan barang');
+}
+
+export async function executeRequisitionAction(
+  requisitionId: number,
+  payload: {
+    property_id: number;
+    action:
+      | 'SUBMIT'
+      | 'APPROVE_STOCK_OUT'
+      | 'APPROVE_PURCHASE'
+      | 'COMPLETE_PICKUP'
+      | 'COMPLETE_HANDOVER'
+      | 'REJECT'
+      | 'CANCEL';
+    actor_name?: string | null;
+    rejection_reason?: string | null;
+  }
+): Promise<PosItemRequisition> {
+  const res = await authenticatedFetch(`/api/pos/requisitions/${requisitionId}/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleResponse<PosItemRequisition>(res, 'Gagal memproses aksi permintaan barang');
+}
+
+export async function completePoHandover(
+  poId: number,
+  propertyId: number,
+  actorName?: string | null
+): Promise<{ po_id: number; handover_status: string }> {
+  const res = await authenticatedFetch(`/api/pos/purchase-orders/${poId}/handover`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ property_id: propertyId, actor_name: actorName || null }),
+  });
+  return handleResponse<{ po_id: number; handover_status: string }>(
+    res,
+    'Gagal menyelesaikan serah terima PO'
+  );
+}
+
+export async function fetchHotelAssets(propertyId: number): Promise<PosHotelAsset[]> {
+  const res = await authenticatedFetch(`/api/pos/assets?property_id=${propertyId}`);
+  return handleResponse<PosHotelAsset[]>(res, 'Gagal memuat daftar inventaris aset');
+}
+

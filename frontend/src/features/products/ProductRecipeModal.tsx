@@ -12,6 +12,7 @@ import {
   getCachedRawMaterialCandidates,
   saveRecipeIngredient,
   deleteRecipeIngredient,
+  toggleProductRecipeStatus,
 } from './posProductRecipeApi';
 import { fetchProductFoodCostAnalysis } from '../posInventory/posFoodCostApi';
 import type { ProductFoodCostAnalysis } from '../posInventory/posFoodCostApi';
@@ -38,6 +39,8 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
     getCachedRawMaterialCandidates(propertyId || 1)
   );
   const [foodCost, setFoodCost] = useState<ProductFoodCostAnalysis | null>(null);
+  const [isRecipeActive, setIsRecipeActive] = useState<boolean>(true);
+  const [togglingRecipe, setTogglingRecipe] = useState<boolean>(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -70,6 +73,13 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
     try {
       const recipeRes = await fetchProductRecipe(product.id, resolvedPropId);
       setIngredients(recipeRes.ingredients || []);
+      if (typeof recipeRes.is_recipe_active === 'boolean') {
+        setIsRecipeActive(recipeRes.is_recipe_active);
+      } else if (typeof (product as any)?.is_recipe_active === 'boolean') {
+        setIsRecipeActive((product as any).is_recipe_active);
+      } else {
+        setIsRecipeActive(true);
+      }
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal memuat formula resep');
     } finally {
@@ -195,6 +205,34 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
     setNotesInput(ing.notes || '');
     setErrorMsg(null);
     setSuccessMsg(null);
+  };
+
+  const handleToggleRecipeStatus = async () => {
+    if (!product || togglingRecipe) return;
+    const nextStatus = !isRecipeActive;
+    setTogglingRecipe(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    const resolvedPropId =
+      (propertyId && propertyId > 0 ? propertyId : null) ||
+      (Number((product as any)?.property_id) > 0 ? Number((product as any).property_id) : null) ||
+      1;
+    try {
+      const res = await toggleProductRecipeStatus(product.id, nextStatus, resolvedPropId);
+      setIsRecipeActive(res.is_recipe_active);
+      setSuccessMsg(
+        res.is_recipe_active
+          ? 'Formula resep berhasil diaktifkan. Penjualan POS akan memotong stok bahan baku resep.'
+          : 'Formula resep berhasil dinonaktifkan. Penjualan POS tidak akan memotong stok bahan baku resep.'
+      );
+      if (product) {
+        (product as any).is_recipe_active = res.is_recipe_active;
+      }
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Gagal mengubah status aktif formula resep');
+    } finally {
+      setTogglingRecipe(false);
+    }
   };
 
   const handleAddIngredient = async (e: React.FormEvent) => {
@@ -630,21 +668,94 @@ export const ProductRecipeModal: React.FC<ProductRecipeModalProps> = ({
 
           {/* Daftar Komposisi Resep */}
           <div className="bg-white rounded-xl border border-stone-200 overflow-hidden shadow-xs">
-            <div className="px-4 py-3 bg-stone-100/70 border-b border-stone-200 flex items-center justify-between">
-              <div className="flex items-center gap-2">
+            <div className="px-4 py-3 bg-stone-100/70 border-b border-stone-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center flex-wrap gap-2">
                 <span className="font-bold text-xs uppercase tracking-wider text-gray-700">
                   Daftar Bahan Baku Formula ({ingredients.length})
                 </span>
+                {isRecipeActive ? (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                    Resep Aktif (Potong Stok Bahan)
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300">
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                    Resep Nonaktif (Bypass Pemotongan)
+                  </span>
+                )}
               </div>
-              <button
-                type="button"
-                onClick={loadData}
-                disabled={loading}
-                className="text-xs text-emerald-800 hover:text-emerald-950 font-medium cursor-pointer"
-              >
-                🔄 Refresh
-              </button>
+              <div className="flex items-center gap-3">
+                {canEdit && (
+                  <div
+                    onClick={() => {
+                      if (!togglingRecipe && !loading) {
+                        void handleToggleRecipeStatus();
+                      }
+                    }}
+                    title={
+                      isRecipeActive
+                        ? 'Klik untuk menonaktifkan formula resep (tidak memotong bahan saat terjual di POS)'
+                        : 'Klik untuk mengaktifkan kembali formula resep (memotong bahan saat terjual di POS)'
+                    }
+                    className="flex items-center gap-2 pr-3 border-r border-stone-300 cursor-pointer select-none group"
+                  >
+                    <span className="text-[11px] font-medium text-stone-600 group-hover:text-stone-900 cursor-pointer">
+                      Gunakan Resep:
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isRecipeActive}
+                      disabled={togglingRecipe || loading}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleToggleRecipeStatus();
+                      }}
+                      className={`relative inline-flex h-5 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
+                        isRecipeActive ? 'bg-emerald-600' : 'bg-stone-300'
+                      } ${togglingRecipe ? 'opacity-50 cursor-not-allowed' : ''}`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
+                          isRecipeActive ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                    <span
+                      className={`text-[11px] font-bold min-w-8 cursor-pointer ${
+                        isRecipeActive ? 'text-emerald-700' : 'text-stone-500'
+                      }`}
+                    >
+                      {togglingRecipe ? '...' : isRecipeActive ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={loadData}
+                  disabled={loading}
+                  className="text-xs text-emerald-800 hover:text-emerald-950 font-medium cursor-pointer"
+                >
+                  🔄 Refresh
+                </button>
+              </div>
             </div>
+
+            {/* Banner peringatan jika resep dimatikan (OFF) */}
+            {!isRecipeActive && ingredients.length > 0 && (
+              <div className="px-4 py-2.5 bg-amber-50/90 border-b border-amber-200 flex items-start gap-2.5 text-xs text-amber-900">
+                <span className="text-amber-600 text-sm mt-0.5">⚠️</span>
+                <div className="leading-relaxed">
+                  <p className="font-semibold text-amber-900">
+                    Formula Resep Sedang Dinonaktifkan (Mode OFF)
+                  </p>
+                  <p className="text-[11px] text-amber-800 mt-0.5">
+                    Saat produk ini terjual di kasir POS, sistem <strong>tidak akan memotong</strong> bahan baku di bawah ini. Semua daftar racikan formula tetap tersimpan utuh dan dapat Anda aktifkan kembali kapan saja dengan menekan tombol toggle di atas.
+                  </p>
+                </div>
+              </div>
+            )}
 
             {loading ? (
               <div className="py-12 text-center text-xs text-gray-500 flex flex-col items-center justify-center gap-2">

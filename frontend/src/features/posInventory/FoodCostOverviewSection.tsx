@@ -4,6 +4,7 @@
  */
 
 import { useState, useEffect, useCallback, useMemo } from 'react';
+import { BarChart3, Target, Calculator, RefreshCw } from 'lucide-react';
 import {
   fetchFoodCostOverview,
   fetchMenuEngineeringReport,
@@ -15,12 +16,13 @@ import type {
   MenuEngineeringQuadrant,
 } from './posFoodCostApi';
 import ProductFoodCostModal from './ProductFoodCostModal';
+import HppCalculatorSection from './HppCalculatorSection';
 
 interface Props {
   propertyId: number;
 }
 
-type SubTab = 'FOOD_COST' | 'MENU_ENGINEERING';
+type SubTab = 'FOOD_COST' | 'MENU_ENGINEERING' | 'HPP_CALCULATOR';
 
 function formatIDR(val: number | string): string {
   const num = typeof val === 'string' ? parseFloat(val) || 0 : val || 0;
@@ -107,25 +109,23 @@ export default function FoodCostOverviewSection({ propertyId }: Props) {
   return (
     <div className="space-y-6">
       {/* Context Header Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-gray-200/80 shadow-xs">
-        <div>
-          <div className="flex items-center gap-2 mb-1">
-            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-wider bg-emerald-50 text-emerald-800 border border-emerald-200/60 uppercase">
-              Manajemen Persediaan
-            </span>
-            <span className="text-xs text-gray-400">•</span>
-            <span className="text-xs text-gray-500">Property #{propertyId || 1}</span>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-gray-200/80 shadow-xs">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+            <BarChart3 className="w-5 h-5" />
           </div>
-          <h1 className="text-2xl font-black text-gray-900 tracking-tight">Analisis Food Cost</h1>
-          <p className="text-xs sm:text-sm text-gray-500 mt-1">
-            Evaluasi Harga Pokok Penjualan (HPP) berbasis resep/BOM dan biaya rata-rata bahan baku (Moving Average Cost), beserta matriks Menu Engineering F&amp;B.
-          </p>
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 leading-tight">Analisis Food Cost</h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Evaluasi Harga Pokok Penjualan (HPP) berbasis resep/BOM dan biaya rata-rata bahan baku, beserta matriks Menu Engineering F&amp;B.
+            </p>
+          </div>
         </div>
       </div>
 
       {/* Sub-tab Navigation */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-stone-100/80 p-1.5 rounded-2xl border border-stone-200">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => setActiveSubTab('FOOD_COST')}
@@ -135,7 +135,7 @@ export default function FoodCostOverviewSection({ propertyId }: Props) {
                 : 'text-stone-600 hover:text-stone-900 hover:bg-white/60'
             }`}
           >
-            <span>📊</span>
+            <BarChart3 className="w-4 h-4" />
             <span>Analisis Food Cost &amp; Margin HPP</span>
           </button>
 
@@ -148,8 +148,21 @@ export default function FoodCostOverviewSection({ propertyId }: Props) {
                 : 'text-stone-600 hover:text-stone-900 hover:bg-white/60'
             }`}
           >
-            <span>🎯</span>
+            <Target className="w-4 h-4" />
             <span>Matriks Menu Engineering F&amp;B</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('HPP_CALCULATOR')}
+            className={`flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer ${
+              activeSubTab === 'HPP_CALCULATOR'
+                ? 'bg-[#1b4332] text-white shadow-xs'
+                : 'text-stone-600 hover:text-stone-900 hover:bg-white/60'
+            }`}
+          >
+            <Calculator className="w-4 h-4" />
+            <span>Kalkulator HPP Otomatis &amp; Harga Pasar AI</span>
           </button>
         </div>
 
@@ -157,22 +170,22 @@ export default function FoodCostOverviewSection({ propertyId }: Props) {
           type="button"
           onClick={() => {
             if (activeSubTab === 'FOOD_COST') void loadFoodCostOverview();
-            else void loadMenuEngineering();
+            else if (activeSubTab === 'MENU_ENGINEERING') void loadMenuEngineering();
           }}
           disabled={fcLoading || meLoading}
           className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-600 bg-white hover:bg-stone-50 border border-stone-200 rounded-xl transition-colors cursor-pointer"
         >
-          <svg
-            className={`w-3.5 h-3.5 ${fcLoading || meLoading ? 'animate-spin' : ''}`}
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-          </svg>
+          <RefreshCw className={`w-3.5 h-3.5 ${fcLoading || meLoading ? 'animate-spin' : ''}`} />
           <span>Refresh</span>
         </button>
       </div>
+
+      {activeSubTab === 'HPP_CALCULATOR' && (
+        <HppCalculatorSection
+          propertyId={propertyId}
+          onSavedToCatalog={() => void loadFoodCostOverview()}
+        />
+      )}
 
       {/* ──────────────────────────────────────────────────────────────────────── */}
       {/* VIEW 1: FOOD COST & MARGIN HPP                                           */}

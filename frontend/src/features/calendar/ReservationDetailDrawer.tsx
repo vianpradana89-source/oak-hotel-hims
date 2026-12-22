@@ -5,6 +5,7 @@ import { EditReservationModal } from './EditReservationModal';
 import { RoomMoveModal } from './RoomMoveModal';
 import { AddStayChargeModal } from './AddStayChargeModal';
 import { AddRoomToBookingModal } from './AddRoomToBookingModal';
+import { NoShowConfirmationModal } from './NoShowConfirmationModal';
 import { MaintenanceIssuesModal } from '../housekeeping/MaintenanceIssuesModal';
 import { MinibarCheckoutConfirmationCard } from '../housekeeping/MinibarCheckoutConfirmationCard';
 import IdentityExtractionModal, { type ExtractedIdentityData } from '../booking/IdentityExtractionModal';
@@ -390,9 +391,11 @@ export default function ReservationDetailDrawer({
     ratePlanId?: number | null;
   }>({});
   const [showCancelledSiblings, setShowCancelledSiblings] = useState<boolean>(false);
+  const [isNoShowModalOpen, setIsNoShowModalOpen] = useState<boolean>(false);
   const [activeRoomFindings, setActiveRoomFindings] = useState<any[]>([]);
   const [isResolveModalOpen, setIsResolveModalOpen] = useState<boolean>(false);
   const [paymentDraft, setPaymentDraft] = useState<string>('');
+  const [paymentScope, setPaymentScope] = useState<'ROOM' | 'GROUP'>('ROOM');
   const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'TRANSFER' | 'QRIS' | 'DEBIT_CARD' | 'CREDIT_CARD'>('CASH');
   const [paymentEvidenceFile, setPaymentEvidenceFile] = useState<File | null>(null);
   const paymentEvidenceInputRef = useRef<HTMLInputElement | null>(null);
@@ -1218,6 +1221,9 @@ export default function ReservationDetailDrawer({
   const isBooked = data.status === 'BOOKED';
   const isCheckedOut = data.status === 'CHECKED_OUT';
   const isCancelled = data.status === 'CANCELLED';
+  const isNoShow =
+    String(data.stay_status || '').toUpperCase() === 'NO_SHOW' ||
+    String(data.status || '').toUpperCase() === 'NO_SHOW';
 
   // GROUP-GUARANTEE-CLOSE-WARNING: group is terminal ONLY when BOTH:
   //   - the currently opened reservation is terminal (CHECKED_OUT or CANCELLED)
@@ -1295,6 +1301,30 @@ export default function ReservationDetailDrawer({
     isCancelled,
     activePropertyId: activePropId,
   });
+
+  const activeGroupSiblings = groupSiblings.filter(
+    (s: any) => String(s.status || '').toUpperCase() !== 'CANCELLED'
+  );
+  const isMultiRoomGroup = activeGroupSiblings.length > 1;
+  const groupTotalBill = isMultiRoomGroup
+    ? activeGroupSiblings.reduce((sum: number, s: any) => {
+        if (Number(s.id) === Number(data.id)) return sum + totalPrice;
+        return sum + Math.max(0, Math.round(Number(s.total_price || 0)));
+      }, 0)
+    : totalPrice;
+  const groupTotalPaid = isMultiRoomGroup
+    ? activeGroupSiblings.reduce((sum: number, s: any) => {
+        if (Number(s.id) === Number(data.id)) return sum + amountPaid + appliedDeposit;
+        return sum + Math.max(0, Math.round(Number(s.amount_paid || 0) + Number(s.applied_deposit || 0)));
+      }, 0)
+    : amountPaid + appliedDeposit;
+  const groupTotalRemaining = isMultiRoomGroup
+    ? activeGroupSiblings.reduce((sum: number, s: any) => {
+        if (Number(s.id) === Number(data.id)) return sum + remainingBalance;
+        return sum + Math.max(0, Math.round(Number(s.remaining_balance ?? Math.max(0, Number(s.total_price || 0) - Number(s.amount_paid || 0) - Number(s.applied_deposit || 0)))));
+      }, 0)
+    : remainingBalance;
+  const canShowPaymentOrGroupForm = canShowPaymentForm || (!isCancelled && !isOtaCollect && isMultiRoomGroup && groupTotalRemaining > 0);
 
   // GROUP-GUARANTEE-CLOSE-WARNING: warn on close only when group is terminal AND guarantee is unresolved.
   // A soft warning — never blocks checkout, never mutates data.
@@ -1397,17 +1427,24 @@ export default function ReservationDetailDrawer({
       setPaymentError('Masukkan nominal pembayaran yang valid');
       return;
     }
+    const effectiveScope = isMultiRoomGroup && !isOtaCollect ? paymentScope : 'ROOM';
     // Fail-closed: OTA_COLLECT collectible unavailable — never proceed without authoritative data.
-    if (isOtaCollect && paymentCollectionBalance === null) {
+    if (effectiveScope === 'ROOM' && isOtaCollect && paymentCollectionBalance === null) {
       setPaymentError(
         'Sisa tagihan hotel belum tersedia. Muat ulang data folio sebelum mencatat pembayaran.'
       );
       return;
     }
     // Client-side cap for OTA_COLLECT: reject before any network call.
-    if (isOtaCollect && paymentCollectionBalance !== null && amountNum > paymentCollectionBalance) {
+    if (effectiveScope === 'ROOM' && isOtaCollect && paymentCollectionBalance !== null && amountNum > paymentCollectionBalance) {
       setPaymentError(
         `Nominal pembayaran melebihi sisa tagihan hotel Rp ${paymentCollectionBalance.toLocaleString('id-ID')}`
+      );
+      return;
+    }
+    if (effectiveScope === 'GROUP' && amountNum > groupTotalRemaining) {
+      setPaymentError(
+        `Nominal pembayaran melebihi total sisa tagihan seluruh grup Rp ${groupTotalRemaining.toLocaleString('id-ID')}`
       );
       return;
     }
@@ -1426,7 +1463,10 @@ export default function ReservationDetailDrawer({
       formData.append('property_id', String(activePropId));
       formData.append('file', paymentEvidenceFile);
 
-      const res = await authFetch(`/api/reservations/${data.id}/payments`, {
+      const endpoint = effectiveScope === 'GROUP'
+        ? `/api/reservations/${data.id}/group-payments`
+        : `/api/reservations/${data.id}/payments`;
+      const res = await authFetch(endpoint, {
         method: 'POST',
         body: formData
       });
@@ -1556,8 +1596,9 @@ export default function ReservationDetailDrawer({
     let intervalId: ReturnType<typeof setInterval> | null = null;
     if (isBookedState) {
       intervalId = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
         void loadFullReservation(targetId, { silent: true });
-      }, 4000);
+      }, 12000);
     }
 
     return () => {
@@ -1642,22 +1683,34 @@ export default function ReservationDetailDrawer({
                   ? 'bg-emerald-600 text-white'
                   : isCheckedOut
                   ? 'bg-stone-500 text-white'
+                  : isNoShow
+                  ? 'bg-amber-600 text-white'
                   : 'bg-rose-600 text-white'
               }`}
             >
-              {data.status}
+              {isNoShow ? 'NO-SHOW' : data.status}
             </span>
-            <span
-              className={`text-xs px-2.5 py-1 rounded-full font-semibold ${
-                remainingBalance === 0
-                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'
-                  : amountPaid > 0
-                  ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
-                  : 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
-              }`}
-            >
-              {remainingBalance === 0 ? 'Lunas' : amountPaid > 0 ? 'Sebagian' : 'Belum Bayar'}
-            </span>
+            {(() => {
+              const effectiveDue = isOtaCollect ? (paymentCollectionBalance ?? 0) : remainingBalance;
+              const isSettled = effectiveDue <= 0;
+              const hasSomePayment = amountPaid > 0 || appliedDeposit > 0;
+              const badgeLabel = isSettled
+                ? (isOtaCollect ? 'Lunas (OTA)' : 'Lunas')
+                : (hasSomePayment ? 'Sebagian' : 'Belum Bayar');
+              return (
+                <span
+                  className={`text-xs px-2.5 py-1 rounded-full font-semibold ${
+                    isSettled
+                      ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'
+                      : hasSomePayment
+                      ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
+                      : 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
+                  }`}
+                >
+                  {badgeLabel}
+                </span>
+              );
+            })()}
             <button
               onClick={requestClose}
               className="text-emerald-300 hover:text-white p-1.5 rounded-lg hover:bg-emerald-800/40 cursor-pointer ml-1"
@@ -1754,6 +1807,36 @@ export default function ReservationDetailDrawer({
           {loading && (
             <div className="p-2.5 bg-emerald-50 text-emerald-800 text-xs rounded-lg border border-emerald-200 text-center animate-pulse">
               Memuat pembaruan data reservasi...
+            </div>
+          )}
+
+          {isNoShow && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-extrabold text-amber-950 uppercase tracking-wide flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-amber-600" />
+                  <span>Status Reservasi: Tamu No-Show (Tidak Hadir)</span>
+                </span>
+                {Number(data.no_show_penalty_amount || 0) > 0 ? (
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-900 border border-emerald-300">
+                    Penalti Pemasukan: Rp {Number(data.no_show_penalty_amount).toLocaleString('id-ID')}
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-200 text-stone-700">
+                    Tanpa Penalti (Rp 0)
+                  </span>
+                )}
+              </div>
+              {data.no_show_reason && (
+                <p className="text-amber-900 font-medium">
+                  Catatan: {data.no_show_reason}
+                </p>
+              )}
+              {data.no_show_by && (
+                <p className="text-[11px] text-amber-700">
+                  Ditandai oleh: <strong>{data.no_show_by}</strong>
+                </p>
+              )}
             </div>
           )}
 
@@ -2020,13 +2103,17 @@ export default function ReservationDetailDrawer({
               </div>
             )}
 
-            {!isCancelled && String(data.stay_type || 'OVERNIGHT').toUpperCase() !== 'DAY_USE' && (
+            {!isCancelled && (
               <BreakfastPackageSelector
                 propertyId={Number(activePropId) || 1}
                 value={breakfastItemsDraft}
                 meta={breakfastMetaDraft}
-                isIncludedBreakfastPlan={isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)}
+                isIncludedBreakfastPlan={
+                  String(data.stay_type || 'OVERNIGHT').toUpperCase() !== 'DAY_USE' &&
+                  isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)
+                }
                 includedPaxCount={
+                  String(data.stay_type || 'OVERNIGHT').toUpperCase() !== 'DAY_USE' &&
                   isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)
                     ? /TRIPLE/i.test(String(data.room_type_name || data.room_type || ''))
                       ? 3
@@ -2314,13 +2401,17 @@ export default function ReservationDetailDrawer({
           })()}
 
           {/* ── Card 1: Tamu Menginap (full width, posisi paling atas) ── */}
-          {!isCancelled && String(data.stay_type || 'OVERNIGHT').toUpperCase() !== 'DAY_USE' && (
+          {!isCancelled && (
             <BreakfastPackageSelector
               propertyId={Number(activePropId) || 1}
               value={breakfastItemsDraft}
               meta={breakfastMetaDraft}
-              isIncludedBreakfastPlan={isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)}
+              isIncludedBreakfastPlan={
+                String(data.stay_type || 'OVERNIGHT').toUpperCase() !== 'DAY_USE' &&
+                isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)
+              }
               includedPaxCount={
+                String(data.stay_type || 'OVERNIGHT').toUpperCase() !== 'DAY_USE' &&
                 isBreakfastRatePlan(data.rate_plan || data.rate_snapshot, ratePlanLabel)
                   ? /TRIPLE/i.test(String(data.room_type_name || data.room_type || ''))
                     ? 3
@@ -2892,6 +2983,10 @@ export default function ReservationDetailDrawer({
                           taskId={Number(data.checkout_inspection.task_id)}
                           reservationId={Number(data.id)}
                           roomNumber={data.room_number}
+                          guestName={data.guest_name}
+                          actorName={user?.full_name || user?.username || 'Front Office'}
+                          propertyBranding={propertyBranding ?? null}
+                          propertyInfo={propertyInfo ?? null}
                           initialItems={data.checkout_inspection.minibar_items_json}
                           billingStatus={data.checkout_inspection.minibar_billing_status}
                           billingMeta={data.checkout_inspection.minibar_billing_meta}
@@ -3038,8 +3133,12 @@ export default function ReservationDetailDrawer({
                     </button>
                   )}
                 </div>
-              <span className={`text-xs font-bold ${remainingBalance > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
-                {remainingBalance > 0 ? `Sisa: Rp ${remainingBalance.toLocaleString('id-ID')}` : 'Lunas (PAID)'}
+              <span className={`text-xs font-bold ${
+                (isOtaCollect ? (paymentCollectionBalance ?? 0) : remainingBalance) > 0 ? 'text-amber-700' : 'text-emerald-700'
+              }`}>
+                {(isOtaCollect ? (paymentCollectionBalance ?? 0) : remainingBalance) > 0
+                  ? `Sisa: Rp ${(isOtaCollect ? (paymentCollectionBalance ?? 0) : remainingBalance).toLocaleString('id-ID')}`
+                  : isOtaCollect ? 'Lunas (OTA Collect)' : 'Lunas (PAID)'}
               </span>
             </div>
 
@@ -3062,12 +3161,50 @@ export default function ReservationDetailDrawer({
                 )}
               </div>
               <div className="p-3 bg-stone-50 rounded-lg">
-                <span className="text-stone-500 text-xs block mb-1">Sisa Tagihan</span>
-                <strong className={`font-bold font-mono text-sm ${remainingBalance > 0 ? 'text-amber-800' : 'text-emerald-800'}`}>
-                  Rp {remainingBalance.toLocaleString('id-ID')}
+                <span className="text-stone-500 text-xs block mb-1">
+                  {isOtaCollect ? 'Sisa Tagihan Hotel' : 'Sisa Tagihan'}
+                </span>
+                <strong className={`font-bold font-mono text-sm ${
+                  (isOtaCollect ? (paymentCollectionBalance ?? 0) : remainingBalance) > 0 ? 'text-amber-800' : 'text-emerald-800'
+                }`}>
+                  Rp {(isOtaCollect ? (paymentCollectionBalance ?? 0) : remainingBalance).toLocaleString('id-ID')}
                 </strong>
+                {isOtaCollect && (
+                  <span className="text-[10px] text-stone-500 block mt-0.5">
+                    Kamar ditagih ke OTA
+                  </span>
+                )}
               </div>
             </div>
+
+            {isMultiRoomGroup && (
+              <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-xl space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-emerald-950 uppercase tracking-wide text-[11px]">
+                    Ringkasan Tagihan Seluruh Grup ({activeGroupSiblings.length} Kamar Aktif)
+                  </span>
+                  <span className={`font-bold text-[11px] px-2 py-0.5 rounded-full ${groupTotalRemaining > 0 ? 'bg-amber-100 text-amber-800' : 'bg-emerald-200 text-emerald-900'}`}>
+                    {groupTotalRemaining > 0 ? `Sisa Grup: Rp ${groupTotalRemaining.toLocaleString('id-ID')}` : 'Grup Lunas'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 pt-1 border-t border-emerald-200/70">
+                  <div>
+                    <span className="text-stone-500 block text-[10px]">Total Tagihan Grup</span>
+                    <strong className="font-mono text-stone-900 font-bold">Rp {groupTotalBill.toLocaleString('id-ID')}</strong>
+                  </div>
+                  <div>
+                    <span className="text-stone-500 block text-[10px]">Total Dibayar Grup</span>
+                    <strong className="font-mono text-emerald-800 font-bold">Rp {groupTotalPaid.toLocaleString('id-ID')}</strong>
+                  </div>
+                  <div>
+                    <span className="text-stone-500 block text-[10px]">Sisa Tagihan Grup</span>
+                    <strong className={`font-mono font-bold ${groupTotalRemaining > 0 ? 'text-amber-800' : 'text-emerald-800'}`}>
+                      Rp {groupTotalRemaining.toLocaleString('id-ID')}
+                    </strong>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Folio Entries Table */}
             {(() => {
@@ -3267,11 +3404,52 @@ export default function ReservationDetailDrawer({
            )}
 
           {/* Section 7: Tambah Pembayaran Baru (Single Canonical Payment Logging Form) */}
-          {canShowPaymentForm && (
+          {canShowPaymentOrGroupForm && (
             <form id="payment-form" onSubmit={handleAddPayment} className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs space-y-3">
-              <span className="text-xs font-bold uppercase tracking-wider text-stone-500">
-                + Catat Pembayaran Baru
-              </span>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-bold uppercase tracking-wider text-stone-500">
+                  + Catat Pembayaran Baru
+                </span>
+                {isMultiRoomGroup && !isOtaCollect && groupTotalRemaining > 0 && (
+                  <div className="flex items-center gap-1 bg-stone-100 p-0.5 rounded-lg border border-stone-200 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentScope('ROOM');
+                        setPaymentError(null);
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-bold transition cursor-pointer ${
+                        paymentScope === 'ROOM'
+                          ? 'bg-emerald-800 text-white shadow-2xs'
+                          : 'text-stone-600 hover:text-stone-900'
+                      }`}
+                    >
+                      Kamar Ini (Rp {(paymentCollectionBalance ?? remainingBalance).toLocaleString('id-ID')})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentScope('GROUP');
+                        setPaymentDraft(String(groupTotalRemaining));
+                        setPaymentError(null);
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-bold transition cursor-pointer ${
+                        paymentScope === 'GROUP'
+                          ? 'bg-emerald-800 text-white shadow-2xs'
+                          : 'text-stone-600 hover:text-stone-900'
+                      }`}
+                    >
+                      Seluruh Grup ({activeGroupSiblings.length} Kamar • Rp {groupTotalRemaining.toLocaleString('id-ID')})
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {isMultiRoomGroup && !isOtaCollect && paymentScope === 'GROUP' && (
+                <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900">
+                  <strong>Mode Pembayaran Seluruh Grup:</strong> Nominal pembayaran akan otomatis dialokasikan untuk melunasi sisa tagihan kamar-kamar aktif dalam grup ini sekaligus dengan 1 bukti transaksi.
+                </div>
+              )}
 
               {paymentError && (
                 <div className="p-2.5 bg-rose-50 text-rose-800 text-xs rounded-lg border border-rose-200">
@@ -3296,20 +3474,30 @@ export default function ReservationDetailDrawer({
                 </div>
 
                 <div>
-                  <div className="flex items-center justify-between mb-1">
+                  <div className="flex items-center justify-between mb-1 gap-1 flex-wrap">
                     <label className="block text-xs font-semibold text-stone-700">Nominal (Rp)</label>
-                    <button
-                      type="button"
-                      onClick={() => setPaymentDraft(String(paymentCollectionBalance))}
-                      className="text-xs font-semibold text-emerald-800 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded border border-emerald-200 cursor-pointer transition-colors"
-                    >
-                      {isOtaCollect ? 'Isi Sisa Tagihan Hotel' : 'Isi Sisa Tagihan'} (Rp {paymentCollectionBalance!.toLocaleString('id-ID')})
-                    </button>
+                    {isMultiRoomGroup && !isOtaCollect && paymentScope === 'GROUP' ? (
+                      <button
+                        type="button"
+                        onClick={() => setPaymentDraft(String(groupTotalRemaining))}
+                        className="text-xs font-semibold text-emerald-800 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded border border-emerald-200 cursor-pointer transition-colors"
+                      >
+                        Isi Sisa Tagihan Grup (Rp {groupTotalRemaining.toLocaleString('id-ID')})
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setPaymentDraft(String(paymentCollectionBalance ?? remainingBalance))}
+                        className="text-xs font-semibold text-emerald-800 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded border border-emerald-200 cursor-pointer transition-colors"
+                      >
+                        {isOtaCollect ? 'Isi Sisa Tagihan Hotel' : 'Isi Sisa Tagihan'} (Rp {(paymentCollectionBalance ?? remainingBalance).toLocaleString('id-ID')})
+                      </button>
+                    )}
                   </div>
                   <input
                     type="number"
                     step="1000"
-                    placeholder={`Contoh: ${paymentCollectionBalance!.toLocaleString('id-ID')}`}
+                    placeholder={`Contoh: ${(isMultiRoomGroup && !isOtaCollect && paymentScope === 'GROUP' ? groupTotalRemaining : (paymentCollectionBalance ?? remainingBalance)).toLocaleString('id-ID')}`}
                     value={paymentDraft}
                     onChange={e => setPaymentDraft(e.target.value)}
                     className="w-full p-2 bg-stone-50 border border-stone-300 rounded-lg outline-none font-mono font-bold text-xs"
@@ -3335,7 +3523,11 @@ export default function ReservationDetailDrawer({
                 disabled={paymentSubmitting}
                 className="w-full py-2.5 bg-emerald-800 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg font-bold text-xs shadow-xs transition-colors cursor-pointer"
               >
-                {paymentSubmitting ? 'Menyimpan...' : 'Catat Pembayaran'}
+                {paymentSubmitting
+                  ? 'Menyimpan...'
+                  : isMultiRoomGroup && !isOtaCollect && paymentScope === 'GROUP'
+                    ? `Catat Pembayaran Seluruh Grup (${activeGroupSiblings.length} Kamar)`
+                    : 'Catat Pembayaran'}
               </button>
             </form>
           )}
@@ -3537,9 +3729,13 @@ export default function ReservationDetailDrawer({
               </div>
             )}
             {isCancelled && (
-              <div className="text-xs text-rose-600 font-medium flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-rose-500"></span>
-                <span>Reservasi telah dibatalkan (Cancelled)</span>
+              <div className={`text-xs font-medium flex items-center gap-1.5 ${isNoShow ? 'text-amber-700' : 'text-rose-600'}`}>
+                <span className={`w-2 h-2 rounded-full ${isNoShow ? 'bg-amber-500' : 'bg-rose-500'}`}></span>
+                <span>
+                  {isNoShow
+                    ? 'Reservasi berakhir No-Show (Tamu Tidak Hadir)'
+                    : 'Reservasi telah dibatalkan (Cancelled)'}
+                </span>
               </div>
             )}
           </div>
@@ -3585,6 +3781,15 @@ export default function ReservationDetailDrawer({
                 >
                   <span>{isCheckinReady ? '✓' : '🔒'}</span>
                   <span>Check-in Tamu</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsNoShowModalOpen(true)}
+                  className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 font-semibold text-xs rounded-xl border border-amber-300 transition-colors cursor-pointer whitespace-nowrap"
+                  title="Tandai tamu tidak datang (No-Show) & atur penalti pemasukan"
+                >
+                  No-Show
                 </button>
 
                 <button
@@ -4349,6 +4554,30 @@ export default function ReservationDetailDrawer({
         guestPhone={data.guest_phone}
         hooks={waHooks}
       />
+
+      {/* NO-SHOW CONFIRMATION MODAL */}
+      {isNoShowModalOpen && activePropId && (
+        <NoShowConfirmationModal
+          isOpen={isNoShowModalOpen}
+          onClose={() => setIsNoShowModalOpen(false)}
+          propertyId={activePropId}
+          reservationId={Number(data.id)}
+          bid={String(bid)}
+          guestName={String(data.guest_name || 'Tamu Hotel')}
+          roomNumber={data.room_number}
+          roomTypeName={data.room_type_name || data.room_type}
+          checkIn={data.check_in}
+          checkOut={data.check_out}
+          totalPrice={totalPrice}
+          amountPaid={amountPaid}
+          availableDepositBalance={appliedDeposit}
+          onSuccess={() => {
+            void loadFullReservation(Number(data.id));
+            void loadFolio(Number(data.id));
+            onRefresh();
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -44,13 +44,31 @@ export async function evaluateRoomReadiness(
   const rawStatus = String(room.status || 'VACANT_CLEAN');
   const normalized = normalizePhysicalRoomStatus(rawStatus);
 
-  // If reservationId is provided, retrieve its check_in date to accurately identify relevant outgoing reservation
+  // If reservationId is provided, retrieve its check_in date & status to accurately identify relevant outgoing reservation
   let incomingCheckIn: string | null = null;
+  let incomingStatus: string | null = null;
   if (reservationId) {
-    const incRes = await client.query('SELECT check_in FROM reservations WHERE id = $1', [reservationId]);
-    if (incRes.rowCount && incRes.rowCount > 0 && incRes.rows[0].check_in) {
-      incomingCheckIn = hotelDateKey(incRes.rows[0].check_in);
+    const incRes = await client.query('SELECT check_in, status FROM reservations WHERE id = $1', [reservationId]);
+    if (incRes.rowCount && incRes.rowCount > 0) {
+      if (incRes.rows[0].check_in) {
+        incomingCheckIn = hotelDateKey(incRes.rows[0].check_in);
+      }
+      if (incRes.rows[0].status) {
+        incomingStatus = String(incRes.rows[0].status).trim().toUpperCase();
+      }
     }
+  }
+
+  // If the target reservation itself is already CHECKED_IN or CHECKED_OUT, the room is already occupied by this stay
+  if (incomingStatus === 'CHECKED_IN' || incomingStatus === 'CHECKED_OUT') {
+    return {
+      is_ready: true,
+      turnover_state: 'READY',
+      reason_code: null,
+      reason_message: null,
+      room_status: rawStatus,
+      outgoing_reservation: null
+    };
   }
 
   // Check if an active outgoing reservation is currently CHECKED_IN

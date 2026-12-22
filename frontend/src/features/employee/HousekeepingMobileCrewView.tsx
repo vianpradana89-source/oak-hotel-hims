@@ -16,7 +16,8 @@ import {
   ClipboardCheck,
   FileText,
   Droplets,
-  CupSoda
+  CupSoda,
+  Ban
 } from 'lucide-react';
 import type {
   HousekeepingTaskRecord,
@@ -797,7 +798,11 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
 
   // Categorize tasks into explicit streams with defensive per-room canonical deduplication
   const cleaningTasks = useMemo(() => {
-    const raw = activeTasks.filter(t => t.room_id && t.task_type === 'ROOM_CLEANING');
+    const raw = activeTasks.filter(
+      (t) =>
+        t.room_id &&
+        ['ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP'].includes(t.task_type as string)
+    );
     const byRoom = new Map<number, HousekeepingTaskRecord>();
     for (const t of raw) {
       const rid = Number(t.room_id);
@@ -829,7 +834,7 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
   const manualTasks = useMemo(() => {
     return activeTasks.filter(
       (t: HousekeepingTaskRecord) =>
-        t.task_type !== 'ROOM_CLEANING' &&
+        !['ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP'].includes(t.task_type as string) &&
         t.task_type !== 'CHECKOUT_ROOM_CHECK' &&
         (t.task_type as string) !== 'FINAL_INSPECTION' &&
         (t.source_type === 'MANUAL' || ((t.task_category as string) !== 'ROOM_OPERATIONS' && (t.task_category as string) !== 'CHECKOUT_INSPECTION'))
@@ -853,13 +858,17 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
   const currentStreamHistoryTasks = useMemo(() => {
     let list: HousekeepingTaskRecord[] = [];
     if (activeStream === 'CLEANING') {
-      list = historyTasks.filter((t: HousekeepingTaskRecord) => t.room_id && t.task_type === 'ROOM_CLEANING');
+      list = historyTasks.filter(
+        (t: HousekeepingTaskRecord) =>
+          t.room_id &&
+          ['ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP'].includes(t.task_type as string)
+      );
     } else if (activeStream === 'CHECKOUT') {
       list = historyTasks.filter((t: HousekeepingTaskRecord) => t.task_type === 'CHECKOUT_ROOM_CHECK');
     } else if (activeStream === 'TASK') {
       list = historyTasks.filter(
         (t: HousekeepingTaskRecord) =>
-          t.task_type !== 'ROOM_CLEANING' &&
+          !['ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP'].includes(t.task_type as string) &&
           t.task_type !== 'CHECKOUT_ROOM_CHECK' &&
           (t.task_type as string) !== 'FINAL_INSPECTION' &&
           (t.source_type === 'MANUAL' || ((t.task_category as string) !== 'ROOM_OPERATIONS' && (t.task_category as string) !== 'CHECKOUT_INSPECTION'))
@@ -962,8 +971,18 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
 
   const renderTaskCard = (task: HousekeepingTaskRecord) => {
     const isCheckoutCheck = task.task_type === 'CHECKOUT_ROOM_CHECK';
-    const isCleaningTask = task.task_type === 'ROOM_CLEANING' || activeStream === 'CLEANING';
+    const isCleaningTask =
+      ['ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP'].includes(task.task_type as string) ||
+      activeStream === 'CLEANING';
     const isManualTask = !isCheckoutCheck && !isCleaningTask;
+    const isStayoverMakeup = Boolean(
+      isCleaningTask &&
+        (task.active_stayover ||
+          task.task_type === 'STAYOVER_CLEANING' ||
+          task.task_type === 'MAKEUP' ||
+          task.source_type === 'FO_MAKEUP_ROOM_REQUEST' ||
+          (task.title || '').toUpperCase().includes('MAKE UP ROOM'))
+    );
     const isSubmitting = submittingId === task.id;
 
     return (
@@ -972,6 +991,8 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
         className={`bg-white border rounded-2xl p-3.5 shadow-2xs transition-all ${
           isCheckoutCheck
             ? 'border-amber-400/80 ring-1 ring-amber-300/40 bg-amber-50/20'
+            : isStayoverMakeup
+            ? 'border-sky-300 ring-1 ring-sky-200/60 bg-sky-50/15'
             : isManualTask
             ? 'border-indigo-200 ring-1 ring-indigo-100/60'
             : task.status === 'IN_PROGRESS'
@@ -985,6 +1006,8 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
             <div className={`w-10 h-10 rounded-xl flex flex-col items-center justify-center font-bold shrink-0 shadow-2xs ${
               isCheckoutCheck
                 ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                : isStayoverMakeup
+                ? 'bg-sky-100 text-sky-900 border border-sky-300'
                 : isManualTask
                 ? 'bg-indigo-50 text-indigo-900 border border-indigo-200'
                 : 'bg-stone-100 text-neutral-800 border border-neutral-200'
@@ -992,13 +1015,15 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
               <span className="text-xs font-black leading-tight tracking-tight">{task.room_number || 'TASK'}</span>
               <span className="text-[8px] font-semibold text-neutral-500 uppercase">{task.room_floor ? `Lt ${task.room_floor}` : (isManualTask ? 'MGT' : 'R')}</span>
             </div>
-            <div className="truncate">
-              <div className="flex items-center gap-1.5">
-                <h4 className="text-xs font-bold text-neutral-900 truncate">
-                  {task.title || task.room_type_name || 'Tugas Housekeeping'}
-                </h4>
-              </div>
-              <p className="text-[10px] text-neutral-500 truncate font-mono">{task.task_number}</p>
+            <div className="min-w-0 flex-1">
+              <h4 className="text-xs font-bold text-neutral-900 leading-snug break-words">
+                {isStayoverMakeup
+                  ? `Make Up Room Kamar ${task.room_number || ''}`
+                  : task.title || task.room_type_name || 'Tugas Housekeeping'}
+              </h4>
+              <p className="text-[10px] text-neutral-500 font-mono break-all mt-0.5">
+                {task.task_number}
+              </p>
             </div>
           </div>
 
@@ -1007,6 +1032,14 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
               <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-amber-100 text-amber-900 border border-amber-300 flex items-center gap-1 shadow-2xs">
                 <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
                 CHECKOUT FO
+              </span>
+            ) : isStayoverMakeup ? (
+              <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-sky-100 text-sky-900 border border-sky-300 shadow-2xs">
+                MAKE UP ROOM (MENGINAP)
+              </span>
+            ) : isCleaningTask ? (
+              <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-amber-100 text-amber-900 border border-amber-300 shadow-2xs">
+                TURNOVER (KAMAR KOSONG)
               </span>
             ) : task.priority === 'TURNOVER' ? (
               <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-[#1b4332]/10 text-[#1b4332] border border-[#1b4332]/20">
@@ -1056,21 +1089,53 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
           </div>
         )}
 
-        {/* Task Description if present */}
-        {task.description && (
-          <p className="text-[11px] text-neutral-600 mb-2 line-clamp-2 bg-neutral-50 p-1.5 rounded-lg">
+        {/* Task Description if present (skip duplicate default Make Up Room text) */}
+        {task.description && !isStayoverMakeup && (
+          <p className="text-[11px] text-neutral-600 mb-2 bg-neutral-50 p-2 rounded-lg leading-relaxed break-words">
             {task.description}
           </p>
         )}
 
-        {/* Operational Context (Arrival / FO Request) */}
+        {/* Operational Context (Stayover / Arrival / FO Request) */}
         {isCheckoutCheck ? (
-          <div className="mb-2.5 px-2.5 py-1.5 rounded-lg bg-amber-50/80 border border-amber-200 text-[11px] text-amber-900 flex items-center justify-between">
+          <div className="mb-2.5 px-2.5 py-2 rounded-lg bg-amber-50/80 border border-amber-200 text-[11px] text-amber-900 flex items-center justify-between gap-2 flex-wrap">
             <span className="font-semibold flex items-center gap-1">
-              <ShieldAlert className="w-3.5 h-3.5 text-amber-700" />
-              Diminta Front Office
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+              <span>
+                Diminta FO:{' '}
+                <strong className="font-extrabold">
+                  {task.requested_by_name_snapshot || 'Front Office'}
+                </strong>
+              </span>
             </span>
             <span className="text-[10px] font-mono text-amber-800 font-bold">Pemeriksaan Cepat</span>
+          </div>
+        ) : isStayoverMakeup ? (
+          <div className="mb-2.5 px-3 py-2.5 rounded-xl bg-sky-50/90 border border-sky-200 text-[11px] text-sky-950 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="font-extrabold text-sky-900">
+                Tamu Menginap: {task.active_stayover?.guest_name || 'Tamu In-House'}
+              </span>
+              {task.active_stayover?.check_out && (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white text-sky-800 border border-sky-200 shrink-0">
+                  CO: {String(task.active_stayover.check_out).slice(0, 10)}
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-sky-800 leading-relaxed">
+              Rapikan kamar &amp; isi ulang complimentary harian (Air Mineral, Kopi/Teh, Amenitas).{' '}
+              <strong className="font-bold">Jangan pindahkan barang pribadi tamu.</strong>
+            </div>
+            {task.description && task.description.includes('Catatan:') && (
+              <div className="pt-1 border-t border-sky-200/70 text-[11px] font-semibold text-sky-950">
+                📝 {task.description.slice(task.description.indexOf('Catatan:'))}
+              </div>
+            )}
+            {task.requested_by_name_snapshot && (
+              <div className="text-[10px] text-sky-700">
+                Diminta oleh FO: <strong className="font-bold">{task.requested_by_name_snapshot}</strong>
+              </div>
+            )}
           </div>
         ) : task.next_arrival ? (
           <div className="mb-2.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 flex items-center gap-1.5">
@@ -1078,6 +1143,10 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
             <span className="truncate">
               Arrival: <strong className="font-semibold">{task.next_arrival.guest_name || 'Tamu Baru'}</strong> (Est 14:00)
             </span>
+          </div>
+        ) : isCleaningTask ? (
+          <div className="mb-2.5 px-2.5 py-1.5 rounded-lg bg-stone-50 border border-stone-200 text-[10px] text-stone-600 font-medium">
+            Kamar Kosong (Sudah Checkout) — Bersihkan menyeluruh &amp; siapkan standar tamu baru.
           </div>
         ) : null}
 
@@ -1116,7 +1185,7 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
                 className="w-full py-2.5 px-3 rounded-xl font-bold text-xs bg-[#1b4332] text-white hover:bg-[#143326] shadow-xs flex items-center justify-center gap-1.5 active:scale-98 transition cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-current text-[#d4af37]" />
-                <span>MULAI BERSIHKAN</span>
+                <span>{isStayoverMakeup ? 'MULAI MAKE UP ROOM' : 'MULAI BERSIHKAN'}</span>
               </button>
             ) : task.status === 'IN_PROGRESS' ? (
               <button
@@ -2273,10 +2342,48 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
 
                 {/* 2. Isi Kulkas Minibar Berbayar */}
                 <div className="bg-white rounded-xl border border-amber-200 overflow-hidden">
-                  <div className="px-2.5 py-1.5 bg-amber-100/70 border-b border-amber-200 font-bold text-[10px] text-amber-950 flex justify-between">
+                  <div className="px-2.5 py-1.5 bg-amber-100/70 border-b border-amber-200 font-bold text-[10px] text-amber-950 flex items-center justify-between gap-2 flex-wrap">
                     <span>2. Isi Kulkas Minibar Berbayar di Kamar Ini</span>
-                    <span>Isi Kamar</span>
+                    <div className="flex items-center gap-1.5">
+                      {mobileMinibarCatalog.length > 0 && (
+                        mobileStockedMinibarItems.some((it) => it.quantity > 0) ? (
+                          <button
+                            type="button"
+                            onClick={() => setMobileStockedMinibarItems([])}
+                            className="px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold shadow-2xs transition cursor-pointer"
+                          >
+                            Kosongkan (Tanpa Kulkas)
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMobileStockedMinibarItems(
+                                mobileMinibarCatalog.map((d: any) => ({
+                                  menu_item_id: Number(d.menu_item_id),
+                                  name: String(d.item_name || d.name || ''),
+                                  sku: String(d.sku || ''),
+                                  quantity: Number(d.standard_qty ?? 1),
+                                  unit_price: Number(d.unit_price || 0),
+                                  subtotal: Number(d.standard_qty ?? 1) * Number(d.unit_price || 0),
+                                  base_unit_code: String(d.base_unit_code || 'PCS'),
+                                }))
+                              )
+                            }
+                            className="px-2 py-0.5 rounded-md bg-amber-700 hover:bg-amber-800 text-white text-[10px] font-bold shadow-2xs transition cursor-pointer"
+                          >
+                            Isi Standar
+                          </button>
+                        )
+                      )}
+                      <span>Isi Kamar</span>
+                    </div>
                   </div>
+                  {mobileMinibarCatalog.length > 0 && !mobileStockedMinibarItems.some((it) => it.quantity > 0) && (
+                    <div className="px-2.5 py-1.5 bg-stone-100 border-b border-stone-200 text-[10px] font-semibold text-stone-700 flex items-center justify-between">
+                      <span>Minibar dikosongkan (Kamar tanpa kulkas / 0 produk minibar).</span>
+                    </div>
+                  )}
                   {mobileMinibarCatalog.length === 0 ? (
                     <div className="p-2 text-center text-neutral-500 text-[11px]">
                       Belum ada standar Minibar Berbayar untuk kamar ini.
@@ -2395,8 +2502,9 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
                               {f.severity}
                             </span>
                             {f.block_room_ready && (
-                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
-                                🚫 Menghambat Kesiapan
+                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-rose-100 text-rose-800 border border-rose-200 inline-flex items-center gap-1">
+                                <Ban className="w-2.5 h-2.5 text-rose-700" />
+                                <span>Menghambat Kesiapan</span>
                               </span>
                             )}
                           </div>
@@ -2498,7 +2606,7 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
                         <div className="flex items-center justify-between">
                           <span className="truncate">{f.label}</span>
                           {f.block_room_ready ? (
-                            <span className="text-[9px] text-rose-800 font-bold ml-1">🚫</span>
+                            <Ban className="w-3 h-3 text-rose-700 ml-1 shrink-0" />
                           ) : null}
                         </div>
                       </button>
@@ -2510,7 +2618,7 @@ export const HousekeepingMobileCrewView: React.FC<HousekeepingMobileCrewViewProp
               {/* Blocking Notice */}
               {selectedFindingTypeMeta?.block_room_ready && (
                 <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-[11px] flex items-center gap-2 font-medium">
-                  <span>🚫</span>
+                  <Ban className="w-4 h-4 text-rose-700 shrink-0" />
                   <span>Kendala ini akan <strong>menghambat kesiapan kamar</strong> sampai diperbaiki & diverifikasi supervisor.</span>
                 </div>
               )}

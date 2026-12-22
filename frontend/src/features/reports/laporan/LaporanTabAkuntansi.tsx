@@ -1,5 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CheckCircle2, Copy, ExternalLink, Image as ImageIcon, Pencil, Trash2 } from 'lucide-react';
+import {
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  Image as ImageIcon,
+  Layers,
+  List,
+  Pencil,
+  SlidersHorizontal,
+  Trash2,
+} from 'lucide-react';
 import { authenticatedFetch } from '../../../lib/authenticatedFetch';
 import { PaymentProofModal } from '../../transactions/PaymentProofModal';
 import { clearPaymentVoucherCache } from '../../transactions/PaymentVoucherWorkspace';
@@ -9,6 +22,9 @@ import {
   EmptyState,
   ErrorState,
   LoadingState,
+  TablePaginationFooter,
+  paginateRows,
+  type ReportPageSize,
   formatIdr,
   formatNumber,
 } from './laporanUi';
@@ -36,6 +52,7 @@ import {
   AddAssetModal,
   AddBankModal,
   AddPayableOrReceivableModal,
+  AssetActionModal,
   AssetPhotoQuickModal,
   CoaAccountModal,
   ConfirmDeleteModal,
@@ -390,9 +407,15 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
   const [piutangSearch, setPiutangSearch] = useState('');
   const [piutangCategoryTab, setPiutangCategoryTab] = useState<'GUEST' | 'OTA'>('GUEST');
   const [piutangOtaPlatformFilter, setPiutangOtaPlatformFilter] = useState<string>('ALL');
+  const [piutangPage, setPiutangPage] = useState<number>(1);
+  const [piutangPageSize, setPiutangPageSize] = useState<ReportPageSize>(20);
   const [coaSearch, setCoaSearch] = useState('');
   const [ppnSourceFilter, setPpnSourceFilter] = useState<'ALL' | 'KAMAR' | 'POS' | 'PEMBELIAN'>('ALL');
+  const [ppnPage, setPpnPage] = useState<number>(1);
+  const [ppnPageSize, setPpnPageSize] = useState<ReportPageSize>(20);
   const [serviceSourceFilter, setServiceSourceFilter] = useState<'ALL' | 'KAMAR' | 'POS'>('ALL');
+  const [servicePage, setServicePage] = useState<number>(1);
+  const [servicePageSize, setServicePageSize] = useState<ReportPageSize>(20);
 
   // Modals
   const [coaModalItem, setCoaModalItem] = useState<CoaAccountItem | null | undefined>(undefined);
@@ -401,11 +424,18 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
   const [showAddAssetModal, setShowAddAssetModal] = useState(false);
   const [editingAssetItem, setEditingAssetItem] = useState<FixedAssetItem | null>(null);
   const [quickPhotoAsset, setQuickPhotoAsset] = useState<FixedAssetItem | null>(null);
+  const [quickPhotoGroupIds, setQuickPhotoGroupIds] = useState<number[] | undefined>(undefined);
+  const [actionAssetItem, setActionAssetItem] = useState<FixedAssetItem | null>(null);
   const [showAddPayableModal, setShowAddPayableModal] = useState(false);
   const [showAddReceivableModal, setShowAddReceivableModal] = useState(false);
 
   // Asset filter, sort, search & pagination state
   const [assetSearch, setAssetSearch] = useState('');
+  const [assetStatusFilter, setAssetStatusFilter] = useState<
+    'ACTIVE' | 'MAINTENANCE' | 'WRITTEN_OFF' | 'SOLD' | 'LOST' | 'ALL'
+  >('ACTIVE');
+  const [assetViewMode, setAssetViewMode] = useState<'GROUPED' | 'FLAT'>('GROUPED');
+  const [expandedAssetGroupKeys, setExpandedAssetGroupKeys] = useState<Set<string>>(new Set());
   const [assetCategoryFilter, setAssetCategoryFilter] = useState('ALL');
   const [assetLocationFilter, setAssetLocationFilter] = useState('ALL');
   const [assetBrandFilter, setAssetBrandFilter] = useState('ALL');
@@ -473,6 +503,8 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     title: string;
     description: string;
     endpoint: string;
+    method?: 'DELETE' | 'POST';
+    body?: Record<string, any>;
     deletedId?: string;
   } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -489,6 +521,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     >
   >({});
   const [optimisticDeletedIds, setOptimisticDeletedIds] = useState<Set<string>>(() => new Set());
+  const [optimisticAssetPhotoMap, setOptimisticAssetPhotoMap] = useState<Record<number, string | null>>({});
 
   useEffect(() => {
     setOptimisticSettledMap({});
@@ -784,10 +817,38 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [subledger]);
 
+  const normalizeAssetStatus = (raw?: string): 'ACTIVE' | 'MAINTENANCE' | 'WRITTEN_OFF' | 'SOLD' | 'LOST' => {
+    const s = String(raw || 'ACTIVE').trim().toUpperCase();
+    if (s === 'MAINTENANCE' || s === 'DALAM PERBAIKAN' || s === 'DALAM_PERBAIKAN' || s === 'SERVIS') {
+      return 'MAINTENANCE';
+    }
+    if (s === 'WRITTEN_OFF' || s === 'RUSAK' || s === 'AFKIR') return 'WRITTEN_OFF';
+    if (s === 'SOLD' || s === 'DIJUAL' || s === 'TERJUAL') return 'SOLD';
+    if (s === 'LOST' || s === 'HILANG') return 'LOST';
+    return 'ACTIVE';
+  };
+
+  const assetStatusCounts = useMemo(() => {
+    const counts = { ACTIVE: 0, MAINTENANCE: 0, WRITTEN_OFF: 0, SOLD: 0, LOST: 0, ALL: 0 };
+    for (const a of subledger?.fixed_assets.items || []) {
+      const st = normalizeAssetStatus(a.status);
+      counts[st] = (counts[st] || 0) + 1;
+      counts.ALL += 1;
+    }
+    return counts;
+  }, [subledger]);
+
   const filteredAndSortedAssets = useMemo(() => {
-    const items = subledger?.fixed_assets.items || [];
+    const rawItems = subledger?.fixed_assets.items || [];
+    const items = rawItems.map((a) =>
+      Object.prototype.hasOwnProperty.call(optimisticAssetPhotoMap, a.id)
+        ? { ...a, photo_data_url: optimisticAssetPhotoMap[a.id] }
+        : a
+    );
     const q = assetSearch.trim().toLowerCase();
     const filtered = items.filter((a) => {
+      const st = normalizeAssetStatus(a.status);
+      if (assetStatusFilter !== 'ALL' && st !== assetStatusFilter) return false;
       if (assetCategoryFilter !== 'ALL' && a.category !== assetCategoryFilter) return false;
       if (
         assetLocationFilter !== 'ALL' &&
@@ -805,7 +866,8 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
         (a.serial_number || '').toLowerCase().includes(q) ||
         (a.storage_location || '').toLowerCase().includes(q) ||
         (a.category || '').toLowerCase().includes(q) ||
-        (a.notes || '').toLowerCase().includes(q)
+        (a.notes || '').toLowerCase().includes(q) ||
+        (a.disposal_reason || '').toLowerCase().includes(q)
       );
     });
 
@@ -833,22 +895,97 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     return sorted;
   }, [
     subledger,
+    optimisticAssetPhotoMap,
     assetSearch,
+    assetStatusFilter,
     assetCategoryFilter,
     assetLocationFilter,
     assetBrandFilter,
     assetSortBy,
   ]);
 
+  const groupedAssets = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        groupKey: string;
+        representative: FixedAssetItem;
+        units: FixedAssetItem[];
+        totalPurchasePrice: number;
+        totalCurrentValue: number;
+        codeSummary: string;
+        status: 'ACTIVE' | 'MAINTENANCE' | 'WRITTEN_OFF' | 'SOLD' | 'LOST';
+      }
+    >();
+
+    for (const a of filteredAndSortedAssets) {
+      const st = normalizeAssetStatus(a.status);
+      const key = [
+        (a.asset_name || '').trim().toUpperCase(),
+        (a.category || '').trim().toUpperCase(),
+        (a.brand || '-').trim().toUpperCase(),
+        (a.storage_location || '-').trim().toUpperCase(),
+        st,
+      ].join('||');
+
+      let grp = map.get(key);
+      if (!grp) {
+        grp = {
+          groupKey: key,
+          representative: a,
+          units: [],
+          totalPurchasePrice: 0,
+          totalCurrentValue: 0,
+          codeSummary: '',
+          status: st,
+        };
+        map.set(key, grp);
+      } else if (!grp.representative.photo_data_url && a.photo_data_url) {
+        grp.representative = a;
+      }
+      grp.units.push(a);
+      grp.totalPurchasePrice += Number(a.purchase_price) || 0;
+      grp.totalCurrentValue += Number(a.current_value) || 0;
+    }
+
+    const list = Array.from(map.values());
+    for (const g of list) {
+      g.units.sort((x, y) => {
+        const cx = x.asset_code || `AST-${String(x.id).padStart(4, '0')}`;
+        const cy = y.asset_code || `AST-${String(y.id).padStart(4, '0')}`;
+        return cx.localeCompare(cy, undefined, { numeric: true });
+      });
+      const firstWithPhoto = g.units.find((u) => Boolean(u.photo_data_url));
+      g.representative = firstWithPhoto || g.units[0] || g.representative;
+      const firstCode =
+        g.units[0]?.asset_code || `AST-${String(g.units[0]?.id || 0).padStart(4, '0')}`;
+      const lastCode =
+        g.units[g.units.length - 1]?.asset_code ||
+        `AST-${String(g.units[g.units.length - 1]?.id || 0).padStart(4, '0')}`;
+      g.codeSummary = g.units.length > 1 ? `${firstCode} s/d ${lastCode}` : firstCode;
+    }
+    return list;
+  }, [filteredAndSortedAssets]);
+
+  const toggleAssetGroupExpand = (groupKey: string) => {
+    setExpandedAssetGroupKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  };
+
   const hasActiveAssetFilter = useMemo(
     () =>
       Boolean(
         assetSearch.trim() !== '' ||
+          assetStatusFilter !== 'ACTIVE' ||
           assetCategoryFilter !== 'ALL' ||
           assetLocationFilter !== 'ALL' ||
           assetBrandFilter !== 'ALL'
       ),
-    [assetSearch, assetCategoryFilter, assetLocationFilter, assetBrandFilter]
+    [assetSearch, assetStatusFilter, assetCategoryFilter, assetLocationFilter, assetBrandFilter]
   );
 
   const filteredAssetsTotalPurchasePrice = useMemo(
@@ -863,18 +1000,25 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     [filteredAndSortedAssets]
   );
 
+  const effectiveAssetRowTotal =
+    assetViewMode === 'GROUPED' ? groupedAssets.length : filteredAndSortedAssets.length;
   const assetNumericSize =
-    assetPageSize === 'semua' ? filteredAndSortedAssets.length || 1 : Number(assetPageSize);
+    assetPageSize === 'semua' ? effectiveAssetRowTotal || 1 : Number(assetPageSize);
   const assetTotalPages =
     assetPageSize === 'semua'
       ? 1
-      : Math.max(1, Math.ceil(filteredAndSortedAssets.length / assetNumericSize));
+      : Math.max(1, Math.ceil(effectiveAssetRowTotal / assetNumericSize));
   const assetSafePage = Math.min(Math.max(1, assetPage), assetTotalPages);
   const assetStartIdx = assetPageSize === 'semua' ? 0 : (assetSafePage - 1) * assetNumericSize;
   const paginatedAssets = useMemo(() => {
     if (assetPageSize === 'semua') return filteredAndSortedAssets;
     return filteredAndSortedAssets.slice(assetStartIdx, assetStartIdx + assetNumericSize);
   }, [filteredAndSortedAssets, assetPageSize, assetStartIdx, assetNumericSize]);
+
+  const paginatedAssetGroups = useMemo(() => {
+    if (assetPageSize === 'semua') return groupedAssets;
+    return groupedAssets.slice(assetStartIdx, assetStartIdx + assetNumericSize);
+  }, [groupedAssets, assetPageSize, assetStartIdx, assetNumericSize]);
 
   const isAnalyticsDependent = ['transaksi', 'neraca', 'laba_rugi', 'arus_kas', 'jurnal', 'data_ppn', 'data_service_charge'].includes(subView);
 
@@ -921,7 +1065,16 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
     if (!confirmDeleteState) return;
     setDeleteBusy(true);
     try {
-      const res = await authenticatedFetch(confirmDeleteState.endpoint, { method: 'DELETE' });
+      const method = confirmDeleteState.method || 'DELETE';
+      const res = await authenticatedFetch(confirmDeleteState.endpoint, {
+        method,
+        ...(confirmDeleteState.body
+          ? {
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(confirmDeleteState.body),
+            }
+          : {}),
+      });
       const json = await res.json();
       if (!res.ok || json.status === 'ERROR') {
         alert(json.message || 'Gagal menghapus data');
@@ -2069,7 +2222,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredReceivables.map((item, rowIdx) => (
+                    paginateRows(filteredReceivables, piutangPage, piutangPageSize).paginatedRows.map((item, rowIdx) => (
                       <tr key={`${piutangCategoryTab}-${item.id}-${rowIdx}`} className="hover:bg-emerald-50/30 transition">
                         {piutangCategoryTab === 'GUEST' ? (
                           <>
@@ -2311,6 +2464,13 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                 </tfoot>
               </table>
             </div>
+            <TablePaginationFooter
+              totalFiltered={filteredReceivables.length}
+              page={paginateRows(filteredReceivables, piutangPage, piutangPageSize).safePage}
+              pageSize={piutangPageSize}
+              onPageChange={setPiutangPage}
+              onPageSizeChange={setPiutangPageSize}
+            />
           </div>
         </div>
       )}
@@ -2400,7 +2560,92 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
           )}
 
           {/* Toolbar Filter, Sort, Search & Baris Aset */}
-          <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-2.5">
+          <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3">
+            {/* Baris 1: Tab Status Siklus Hidup Aset & Sakelar Mode Tampilan (Ringkas vs Rincian) */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pb-2.5 border-b border-slate-100">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { key: 'ACTIVE' as const, label: 'Aktif', count: assetStatusCounts.ACTIVE },
+                  {
+                    key: 'MAINTENANCE' as const,
+                    label: 'Dalam Servis',
+                    count: assetStatusCounts.MAINTENANCE,
+                  },
+                  {
+                    key: 'WRITTEN_OFF' as const,
+                    label: 'Rusak / Afkir',
+                    count: assetStatusCounts.WRITTEN_OFF,
+                  },
+                  { key: 'SOLD' as const, label: 'Terjual', count: assetStatusCounts.SOLD },
+                  { key: 'LOST' as const, label: 'Hilang', count: assetStatusCounts.LOST },
+                  { key: 'ALL' as const, label: 'Semua Status', count: assetStatusCounts.ALL },
+                ].map((tab) => {
+                  const isActive = assetStatusFilter === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => {
+                        setAssetStatusFilter(tab.key);
+                        setAssetPage(1);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                        isActive
+                          ? 'bg-[#123524] text-[#E6C786] shadow-2xs'
+                          : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-extrabold leading-none ${
+                          isActive
+                            ? 'bg-emerald-900/90 text-[#E6C786]'
+                            : 'bg-white text-slate-600 border border-slate-200'
+                        }`}
+                      >
+                        {tab.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="inline-flex items-center rounded-xl bg-slate-100 p-1 border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAssetViewMode('GROUPED');
+                    setAssetPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    assetViewMode === 'GROUPED'
+                      ? 'bg-[#123524] text-[#E6C786] shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                  title="Kelompokkan aset dengan nama, merek, dan lokasi yang sama ke dalam 1 baris ringkas"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>Mode Ringkas ({groupedAssets.length} Grup)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAssetViewMode('FLAT');
+                    setAssetPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    assetViewMode === 'FLAT'
+                      ? 'bg-[#123524] text-[#E6C786] shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                  title="Tampilkan setiap kode unik aset satu per satu"
+                >
+                  <List className="w-3.5 h-3.5" />
+                  <span>Mode Rincian ({filteredAndSortedAssets.length} Unit)</span>
+                </button>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center">
               <div className="relative lg:col-span-3">
                 <IconSearch className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -2535,7 +2780,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                     :
                   </span>
                   <span className="px-2.5 py-0.5 rounded-full bg-[#123524] text-[#E6C786] font-extrabold">
-                    {filteredAndSortedAssets.length} Barang Ditemukan
+                    {filteredAndSortedAssets.length} Unit ({groupedAssets.length} Grup)
                   </span>
                   <span>
                     Total Harga Beli:{' '}
@@ -2554,6 +2799,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                   type="button"
                   onClick={() => {
                     setAssetSearch('');
+                    setAssetStatusFilter('ACTIVE');
                     setAssetCategoryFilter('ALL');
                     setAssetLocationFilter('ALL');
                     setAssetBrandFilter('ALL');
@@ -2578,7 +2824,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
               </div>
             ) : filteredAndSortedAssets.length === 0 ? (
               <div className="py-12 text-center text-xs text-slate-400">
-                Tidak ada aset yang cocok dengan filter atau pencarian saat ini.
+                Tidak ada aset yang cocok dengan filter atau status saat ini.
               </div>
             ) : (
               <>
@@ -2589,105 +2835,457 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                         <th className="py-3 px-3.5 font-semibold bg-[#123524]">Kode Aset</th>
                         <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Foto/Gambar</th>
                         <th className="py-3 px-3.5 font-semibold bg-[#123524]">Nama Barang</th>
+                        <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Jumlah (Qty)</th>
                         <th className="py-3 px-3.5 font-semibold bg-[#123524]">Merek</th>
                         <th className="py-3 px-3.5 font-semibold bg-[#123524]">No. Seri</th>
                         <th className="py-3 px-3.5 font-semibold bg-[#123524]">Lokasi Penyimpanan</th>
                         <th className="py-3 px-3.5 font-semibold text-right bg-[#123524]">Harga Beli</th>
                         <th className="py-3 px-3.5 font-semibold text-right bg-[#123524]">Nilai Saat Ini</th>
-                        <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Depresiasi</th>
+                        <th className="py-3 px-3 font-semibold text-center bg-[#123524]">Status</th>
                         <th className="py-3 px-3.5 font-semibold bg-[#123524]">Catatan</th>
                         <th className="py-3 px-3.5 font-semibold text-center bg-[#123524]">Aksi</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {paginatedAssets.map((asset) => (
-                        <tr key={asset.id} className="hover:bg-emerald-50/30 transition">
-                          <td className="py-3 px-3.5 font-mono text-[11px] font-bold text-[#123524]">
-                            <div>{asset.asset_code || `AST-${String(asset.id).padStart(4, '0')}`}</div>
-                            <div className="font-sans text-[10px] font-normal text-slate-400">
-                              {formatMediumDateId(asset.purchase_date)}
-                            </div>
-                            <div className="mt-1">
-                              <span className="inline-block px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-sans font-semibold text-[10px]">
-                                {asset.category}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-3 text-center">
-                            <button
-                              type="button"
-                              onClick={() => setQuickPhotoAsset(asset)}
-                              title={
-                                asset.photo_data_url
-                                  ? 'Klik untuk lihat / ganti foto aset'
-                                  : 'Klik untuk upload foto atau buka kamera'
+                      {assetViewMode === 'GROUPED'
+                        ? paginatedAssetGroups.map((group) => {
+                            const rep = group.representative;
+                            const qty = group.units.length;
+                            const isExpanded = expandedAssetGroupKeys.has(group.groupKey);
+                            const renderStatusBadge = (st: string, item?: FixedAssetItem) => {
+                              const norm = normalizeAssetStatus(st);
+                              if (norm === 'MAINTENANCE') {
+                                return (
+                                  <span className="inline-block px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-bold text-[10px]">
+                                    Dalam Servis
+                                  </span>
+                                );
                               }
-                              className="w-11 h-11 rounded-xl border border-dashed border-slate-300 hover:border-emerald-700 bg-slate-50/70 inline-flex items-center justify-center overflow-hidden transition cursor-pointer group mx-auto"
-                            >
-                              {asset.photo_data_url ? (
-                                <img
-                                  src={asset.photo_data_url}
-                                  alt={asset.asset_name}
-                                  className="w-full h-full object-cover"
-                                />
-                              ) : (
-                                <ImageIcon className="w-5 h-5 text-slate-400 group-hover:text-emerald-800 transition" />
-                              )}
-                            </button>
-                          </td>
-                          <td className="py-3 px-3.5 font-bold text-slate-900">{asset.asset_name}</td>
-                          <td className="py-3 px-3.5 font-medium text-slate-700">
-                            {asset.brand || '-'}
-                          </td>
-                          <td className="py-3 px-3.5 font-mono text-[11px] text-slate-700">
-                            {asset.serial_number || '-'}
-                          </td>
-                          <td className="py-3 px-3.5 font-medium text-slate-700">
-                            {asset.storage_location || '-'}
-                          </td>
-                          <td className="py-3 px-3.5 text-right font-semibold text-slate-700">
-                            {formatIdr(asset.purchase_price)}
-                          </td>
-                          <td className="py-3 px-3.5 text-right font-extrabold text-emerald-800">
-                            {formatIdr(asset.current_value)}
-                          </td>
-                          <td className="py-3 px-3 text-center text-slate-600">
-                            {asset.depreciation_rate}% / thn
-                          </td>
-                          <td className="py-3 px-3.5 text-slate-500">{asset.notes || '-'}</td>
-                          <td className="py-3 px-3.5 text-center">
-                            <div className="flex items-center justify-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setEditingAssetItem(asset)}
-                                title="Edit Aset"
-                                className="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 inline-flex items-center justify-center transition cursor-pointer"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmDeleteState({
-                                    title: 'Hapus Aset Tetap',
-                                    description: `Apakah Anda yakin ingin menghapus aset tetap "${asset.asset_name}" (${asset.category})?`,
-                                    endpoint: `/api/reports/accounting/assets/${asset.id}`,
-                                  })
-                                }
-                                title="Hapus Aset"
-                                className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                              if (norm === 'WRITTEN_OFF') {
+                                return (
+                                  <span className="inline-block px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 font-bold text-[10px]">
+                                    Rusak / Afkir
+                                  </span>
+                                );
+                              }
+                              if (norm === 'SOLD') {
+                                return (
+                                  <div className="space-y-0.5">
+                                    <span className="inline-block px-2 py-0.5 rounded-full bg-sky-100 text-sky-900 border border-sky-300 font-bold text-[10px]">
+                                      Terjual
+                                    </span>
+                                    {item?.disposal_price ? (
+                                      <div className="text-[10px] font-bold text-sky-800">
+                                        {formatIdr(item.disposal_price)}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                );
+                              }
+                              if (norm === 'LOST') {
+                                return (
+                                  <span className="inline-block px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 border border-slate-300 font-bold text-[10px]">
+                                    Hilang
+                                  </span>
+                                );
+                              }
+                              return (
+                                <span className="inline-block px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10px]">
+                                  Aktif
+                                </span>
+                              );
+                            };
+
+                            return (
+                              <React.Fragment key={group.groupKey}>
+                                <tr
+                                  className={`transition ${
+                                    isExpanded ? 'bg-emerald-50/40' : 'hover:bg-emerald-50/30'
+                                  }`}
+                                >
+                                  <td className="py-3 px-3.5 font-mono text-[11px] font-bold text-[#123524]">
+                                    <div>{group.codeSummary}</div>
+                                    <div className="font-sans text-[10px] font-normal text-slate-400">
+                                      {formatMediumDateId(rep.purchase_date)}
+                                    </div>
+                                    <div className="mt-1">
+                                      <span className="inline-block px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-sans font-semibold text-[10px]">
+                                        {rep.category}
+                                      </span>
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-3 text-center">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setQuickPhotoGroupIds(group.units.map((u) => u.id));
+                                        setQuickPhotoAsset(rep);
+                                      }}
+                                      title={
+                                        rep.photo_data_url
+                                          ? 'Klik untuk lihat / ganti foto grup aset ini'
+                                          : 'Klik untuk upload foto atau buka kamera'
+                                      }
+                                      className="w-11 h-11 rounded-xl border border-dashed border-slate-300 hover:border-emerald-700 bg-slate-50/70 inline-flex items-center justify-center overflow-hidden transition cursor-pointer group mx-auto"
+                                    >
+                                      {rep.photo_data_url ? (
+                                        <img
+                                          src={rep.photo_data_url}
+                                          alt={rep.asset_name}
+                                          className="w-full h-full object-cover"
+                                        />
+                                      ) : (
+                                        <ImageIcon className="w-5 h-5 text-slate-400 group-hover:text-emerald-800 transition" />
+                                      )}
+                                    </button>
+                                  </td>
+                                  <td className="py-3 px-3.5 font-bold text-slate-900">
+                                    <div>{rep.asset_name}</div>
+                                    {qty > 1 && (
+                                      <div className="text-[10px] font-normal text-slate-500 mt-0.5">
+                                        Harga satuan: {formatIdr(rep.purchase_price)}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-3 text-center">
+                                    {qty > 1 ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleAssetGroupExpand(group.groupKey)}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#123524] hover:bg-emerald-900 text-[#E6C786] font-extrabold text-[11px] shadow-2xs transition cursor-pointer"
+                                        title="Klik untuk melihat rincian tiap kode aset"
+                                      >
+                                        <span>{qty} Unit</span>
+                                        {isExpanded ? (
+                                          <ChevronDown className="w-3.5 h-3.5" />
+                                        ) : (
+                                          <ChevronRight className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    ) : (
+                                      <span className="inline-block px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[11px]">
+                                        1 Unit
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-3.5 font-medium text-slate-700">
+                                    {rep.brand || '-'}
+                                  </td>
+                                  <td className="py-3 px-3.5 font-mono text-[11px] text-slate-700">
+                                    {qty > 1 ? (
+                                      <span className="text-[10px] font-sans text-slate-400 italic">
+                                        Lihat rincian ({qty})
+                                      </span>
+                                    ) : (
+                                      rep.serial_number || '-'
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-3.5 font-medium text-slate-700">
+                                    {rep.storage_location || '-'}
+                                  </td>
+                                  <td className="py-3 px-3.5 text-right font-semibold text-slate-700">
+                                    {formatIdr(group.totalPurchasePrice)}
+                                  </td>
+                                  <td className="py-3 px-3.5 text-right font-extrabold text-emerald-800">
+                                    {formatIdr(group.totalCurrentValue)}
+                                  </td>
+                                  <td className="py-3 px-3 text-center">
+                                    {renderStatusBadge(group.status, qty === 1 ? rep : undefined)}
+                                  </td>
+                                  <td className="py-3 px-3.5 text-slate-500">
+                                    {rep.disposal_reason || rep.notes || '-'}
+                                  </td>
+                                  <td className="py-3 px-3.5 text-center">
+                                    {qty > 1 ? (
+                                      <div className="flex items-center justify-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleAssetGroupExpand(group.groupKey)}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[#123524] font-bold text-[11px] transition cursor-pointer"
+                                        >
+                                          <span>{isExpanded ? 'Tutup' : 'Rincian'}</span>
+                                          {isExpanded ? (
+                                            <ChevronDown className="w-3.5 h-3.5" />
+                                          ) : (
+                                            <ChevronRight className="w-3.5 h-3.5" />
+                                          )}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setConfirmDeleteState({
+                                              title: `Hapus Grup Aset (${qty} Unit)`,
+                                              description: `Apakah Anda yakin ingin menghapus seluruh grup aset "${rep.asset_name}" sebanyak ${qty} unit (${group.codeSummary}) sekaligus?`,
+                                              endpoint: '/api/reports/accounting/assets/bulk-delete',
+                                              method: 'POST',
+                                              body: {
+                                                property_id: propertyId,
+                                                ids: group.units.map((u) => u.id),
+                                              },
+                                            })
+                                          }
+                                          title={`Hapus Seluruh Grup (${qty} Unit)`}
+                                          className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="flex items-center justify-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => setActionAssetItem(rep)}
+                                          title="Tindakan Status Aset (Servis / Rusak / Jual)"
+                                          className="px-2 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-bold text-[10px] inline-flex items-center gap-1 transition cursor-pointer"
+                                        >
+                                          <SlidersHorizontal className="w-3 h-3" />
+                                          <span>Status</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingAssetItem(rep)}
+                                          title="Edit Aset"
+                                          className="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 inline-flex items-center justify-center transition cursor-pointer"
+                                        >
+                                          <Pencil className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setConfirmDeleteState({
+                                              title: 'Hapus Aset Tetap',
+                                              description: `Apakah Anda yakin ingin menghapus aset tetap "${rep.asset_name}" (${rep.asset_code})?`,
+                                              endpoint: `/api/reports/accounting/assets/${rep.id}`,
+                                            })
+                                          }
+                                          title="Hapus Aset"
+                                          className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                </tr>
+                                {qty > 1 &&
+                                  isExpanded &&
+                                  group.units.map((unit, uIdx) => (
+                                    <tr
+                                      key={unit.id}
+                                      className="bg-slate-50/90 hover:bg-emerald-50/40 border-l-4 border-l-[#123524] transition"
+                                    >
+                                      <td className="py-2.5 pl-6 pr-3.5 font-mono text-[11px] font-bold text-[#123524]">
+                                        <span className="text-slate-400 font-sans mr-1.5">
+                                          #{uIdx + 1}
+                                        </span>
+                                        {unit.asset_code ||
+                                          `AST-${String(unit.id).padStart(4, '0')}`}
+                                      </td>
+                                      <td className="py-2 px-3 text-center text-[10px] text-slate-300 select-none">
+                                        —
+                                      </td>
+                                      <td className="py-2.5 px-3.5 font-semibold text-slate-700">
+                                        {unit.asset_name}
+                                      </td>
+                                      <td className="py-2.5 px-3 text-center text-[10px] font-semibold text-slate-500">
+                                        1 Unit
+                                      </td>
+                                      <td className="py-2.5 px-3.5 text-slate-600">
+                                        {unit.brand || '-'}
+                                      </td>
+                                      <td className="py-2.5 px-3.5 font-mono text-[11px] text-slate-700">
+                                        {unit.serial_number || '-'}
+                                      </td>
+                                      <td className="py-2.5 px-3.5 text-slate-600">
+                                        {unit.storage_location || '-'}
+                                      </td>
+                                      <td className="py-2.5 px-3.5 text-right text-slate-700">
+                                        {formatIdr(unit.purchase_price)}
+                                      </td>
+                                      <td className="py-2.5 px-3.5 text-right font-bold text-emerald-800">
+                                        {formatIdr(unit.current_value)}
+                                      </td>
+                                      <td className="py-2.5 px-3 text-center">
+                                        {renderStatusBadge(unit.status, unit)}
+                                      </td>
+                                      <td className="py-2.5 px-3.5 text-slate-500">
+                                        {unit.disposal_reason || unit.notes || '-'}
+                                      </td>
+                                      <td className="py-2.5 px-3.5 text-center">
+                                        <div className="flex items-center justify-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => setActionAssetItem(unit)}
+                                            title="Tindakan Status Unit Ini (Servis / Rusak / Jual)"
+                                            className="px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-bold text-[10px] inline-flex items-center gap-1 transition cursor-pointer"
+                                          >
+                                            <SlidersHorizontal className="w-3 h-3" />
+                                            <span>Status</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setEditingAssetItem(unit)}
+                                            title="Edit Unit Ini"
+                                            className="w-7 h-7 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 inline-flex items-center justify-center transition cursor-pointer"
+                                          >
+                                            <Pencil className="w-3 h-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setConfirmDeleteState({
+                                                title: 'Hapus Unit Aset',
+                                                description: `Apakah Anda yakin ingin menghapus unit "${unit.asset_name}" dengan kode ${unit.asset_code}?`,
+                                                endpoint: `/api/reports/accounting/assets/${unit.id}`,
+                                              })
+                                            }
+                                            title="Hapus Unit Ini"
+                                            className="w-7 h-7 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  ))}
+                              </React.Fragment>
+                            );
+                          })
+                        : paginatedAssets.map((asset) => {
+                            const norm = normalizeAssetStatus(asset.status);
+                            return (
+                              <tr key={asset.id} className="hover:bg-emerald-50/30 transition">
+                                <td className="py-3 px-3.5 font-mono text-[11px] font-bold text-[#123524]">
+                                  <div>
+                                    {asset.asset_code || `AST-${String(asset.id).padStart(4, '0')}`}
+                                  </div>
+                                  <div className="font-sans text-[10px] font-normal text-slate-400">
+                                    {formatMediumDateId(asset.purchase_date)}
+                                  </div>
+                                  <div className="mt-1">
+                                    <span className="inline-block px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-sans font-semibold text-[10px]">
+                                      {asset.category}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setQuickPhotoGroupIds([asset.id]);
+                                      setQuickPhotoAsset(asset);
+                                    }}
+                                    title={
+                                      asset.photo_data_url
+                                        ? 'Klik untuk lihat / ganti foto aset'
+                                        : 'Klik untuk upload foto atau buka kamera'
+                                    }
+                                    className="w-11 h-11 rounded-xl border border-dashed border-slate-300 hover:border-emerald-700 bg-slate-50/70 inline-flex items-center justify-center overflow-hidden transition cursor-pointer group mx-auto"
+                                  >
+                                    {asset.photo_data_url ? (
+                                      <img
+                                        src={asset.photo_data_url}
+                                        alt={asset.asset_name}
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ) : (
+                                      <ImageIcon className="w-5 h-5 text-slate-400 group-hover:text-emerald-800 transition" />
+                                    )}
+                                  </button>
+                                </td>
+                                <td className="py-3 px-3.5 font-bold text-slate-900">
+                                  {asset.asset_name}
+                                </td>
+                                <td className="py-3 px-3 text-center">
+                                  <span className="inline-block px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[11px]">
+                                    1 Unit
+                                  </span>
+                                </td>
+                                <td className="py-3 px-3.5 font-medium text-slate-700">
+                                  {asset.brand || '-'}
+                                </td>
+                                <td className="py-3 px-3.5 font-mono text-[11px] text-slate-700">
+                                  {asset.serial_number || '-'}
+                                </td>
+                                <td className="py-3 px-3.5 font-medium text-slate-700">
+                                  {asset.storage_location || '-'}
+                                </td>
+                                <td className="py-3 px-3.5 text-right font-semibold text-slate-700">
+                                  {formatIdr(asset.purchase_price)}
+                                </td>
+                                <td className="py-3 px-3.5 text-right font-extrabold text-emerald-800">
+                                  {formatIdr(asset.current_value)}
+                                </td>
+                                <td className="py-3 px-3 text-center">
+                                  {norm === 'MAINTENANCE' ? (
+                                    <span className="inline-block px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-bold text-[10px]">
+                                      Dalam Servis
+                                    </span>
+                                  ) : norm === 'WRITTEN_OFF' ? (
+                                    <span className="inline-block px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 font-bold text-[10px]">
+                                      Rusak / Afkir
+                                    </span>
+                                  ) : norm === 'SOLD' ? (
+                                    <span className="inline-block px-2 py-0.5 rounded-full bg-sky-100 text-sky-900 border border-sky-300 font-bold text-[10px]">
+                                      Terjual
+                                    </span>
+                                  ) : norm === 'LOST' ? (
+                                    <span className="inline-block px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 border border-slate-300 font-bold text-[10px]">
+                                      Hilang
+                                    </span>
+                                  ) : (
+                                    <span className="inline-block px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10px]">
+                                      Aktif
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3.5 text-slate-500">
+                                  {asset.disposal_reason || asset.notes || '-'}
+                                </td>
+                                <td className="py-3 px-3.5 text-center">
+                                  <div className="flex items-center justify-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setActionAssetItem(asset)}
+                                      title="Tindakan Status Aset (Servis / Rusak / Jual)"
+                                      className="px-2 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-bold text-[10px] inline-flex items-center gap-1 transition cursor-pointer"
+                                    >
+                                      <SlidersHorizontal className="w-3 h-3" />
+                                      <span>Status</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingAssetItem(asset)}
+                                      title="Edit Aset"
+                                      className="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 inline-flex items-center justify-center transition cursor-pointer"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setConfirmDeleteState({
+                                          title: 'Hapus Aset Tetap',
+                                          description: `Apakah Anda yakin ingin menghapus aset tetap "${asset.asset_name}" (${asset.category})?`,
+                                          endpoint: `/api/reports/accounting/assets/${asset.id}`,
+                                        })
+                                      }
+                                      title="Hapus Aset"
+                                      className="w-8 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 inline-flex items-center justify-center transition cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
                     </tbody>
                     <tfoot className="sticky bottom-0 z-10 bg-[#f3f6f4] shadow-[0_-1px_0_0_#e2e8f0]">
                       <tr className="font-extrabold text-slate-900 border-t border-slate-200">
-                        <td colSpan={6} className="py-3 px-3.5 whitespace-nowrap bg-[#f3f6f4]">
-                          Total {hasActiveAssetFilter ? 'Sesuai Pencarian' : 'Keseluruhan'} ({filteredAndSortedAssets.length} barang)
+                        <td colSpan={7} className="py-3 px-3.5 whitespace-nowrap bg-[#f3f6f4]">
+                          Total {hasActiveAssetFilter ? 'Sesuai Filter' : 'Aset Aktif'} (
+                          {filteredAndSortedAssets.length} unit dalam {groupedAssets.length} grup)
                         </td>
                         <td className="py-3 px-3.5 text-right text-slate-800 whitespace-nowrap bg-[#f3f6f4]">
                           {formatIdr(filteredAssetsTotalPurchasePrice)}
@@ -2700,12 +3298,20 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                     </tfoot>
                   </table>
                 </div>
-                {filteredAndSortedAssets.length > 0 && (
+                {effectiveAssetRowTotal > 0 && (
                   <div className="px-4 py-2.5 bg-slate-50/70 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
                     <span>
                       {assetStartIdx + 1}&ndash;
-                      {Math.min(assetStartIdx + paginatedAssets.length, filteredAndSortedAssets.length)} dari{' '}
-                      {filteredAndSortedAssets.length} aset
+                      {Math.min(
+                        assetStartIdx +
+                          (assetViewMode === 'GROUPED'
+                            ? paginatedAssetGroups.length
+                            : paginatedAssets.length),
+                        effectiveAssetRowTotal
+                      )}{' '}
+                      dari {effectiveAssetRowTotal}{' '}
+                      {assetViewMode === 'GROUPED' ? 'grup barang' : 'unit aset'} (Total{' '}
+                      {filteredAndSortedAssets.length} unit)
                     </span>
                     {assetPageSize !== 'semua' && assetTotalPages > 1 && (
                       <div className="flex items-center gap-1.5">
@@ -3064,7 +3670,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredPpnRows.map((row) => (
+                    paginateRows(filteredPpnRows, ppnPage, ppnPageSize).paginatedRows.map((row) => (
                       <tr key={row.id} className="hover:bg-emerald-50/30 transition">
                         <td className="py-3 px-4 text-slate-600">{formatMediumDateId(row.tx_date)}</td>
                         <td className="py-3 px-4 font-bold text-slate-800">{row.ref_no}</td>
@@ -3087,6 +3693,13 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                 </tbody>
               </table>
             </div>
+            <TablePaginationFooter
+              totalFiltered={filteredPpnRows.length}
+              page={paginateRows(filteredPpnRows, ppnPage, ppnPageSize).safePage}
+              pageSize={ppnPageSize}
+              onPageChange={setPpnPage}
+              onPageSizeChange={setPpnPageSize}
+            />
           </div>
         </div>
       )}
@@ -3182,7 +3795,7 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredServiceChargeRows.map((row) => (
+                    paginateRows(filteredServiceChargeRows, servicePage, servicePageSize).paginatedRows.map((row) => (
                       <tr key={row.id} className="hover:bg-emerald-50/30 transition">
                         <td className="py-3 px-4 text-slate-600">{formatMediumDateId(row.tx_date)}</td>
                         <td className="py-3 px-4 font-bold text-slate-800">{row.ref_no}</td>
@@ -3205,6 +3818,13 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
                 </tbody>
               </table>
             </div>
+            <TablePaginationFooter
+              totalFiltered={filteredServiceChargeRows.length}
+              page={paginateRows(filteredServiceChargeRows, servicePage, servicePageSize).safePage}
+              pageSize={servicePageSize}
+              onPageChange={setServicePage}
+              onPageSizeChange={setServicePageSize}
+            />
           </div>
         </div>
       )}
@@ -3253,7 +3873,31 @@ export const LaporanTabAkuntansi: React.FC<LaporanTabAkuntansiProps> = ({
         <AssetPhotoQuickModal
           propertyId={propertyId}
           asset={quickPhotoAsset}
-          onClose={() => setQuickPhotoAsset(null)}
+          groupAssetIds={quickPhotoGroupIds}
+          onClose={() => {
+            setQuickPhotoAsset(null);
+            setQuickPhotoGroupIds(undefined);
+          }}
+          onSaved={(updatedPhotoDataUrl, targetIds) => {
+            if (Array.isArray(targetIds) && targetIds.length > 0) {
+              setOptimisticAssetPhotoMap((prev) => {
+                const next = { ...prev };
+                targetIds.forEach((tid, idx) => {
+                  next[tid] = idx === 0 ? (updatedPhotoDataUrl ?? null) : null;
+                });
+                return next;
+              });
+            }
+            onRetry();
+          }}
+        />
+      )}
+      {actionAssetItem && (
+        <AssetActionModal
+          propertyId={propertyId}
+          asset={actionAssetItem}
+          defaultDate={endDate}
+          onClose={() => setActionAssetItem(null)}
           onSaved={onRetry}
         />
       )}

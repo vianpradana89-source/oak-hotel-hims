@@ -3,7 +3,12 @@
 const assert = require('assert');
 const { Pool } = require('pg');
 const { app, pool } = require('../dist/index');
-const { generateToken } = require('../dist/domains/auth/authService');
+const {
+  assertSafeTestDatabase,
+  captureBaselineGuestFloor,
+  resolveSuperAdminActor,
+  cleanupOwnedGuestRows
+} = require('./legacy_integration_fixture_support');
 
 const testPool = new Pool({
   host: process.env.PGHOST || process.env.DB_HOST || '127.0.0.1',
@@ -27,6 +32,7 @@ const fixture = {
   bookingIds: [],
   reservationIds: [],
   createdCorrelationIds: [],
+  baselineMaxGuestId: 0,
 };
 
 async function createFixture() {
@@ -90,6 +96,11 @@ async function createFixture() {
     // IMPORTANT: Deliberately do NOT pre-seed availability_dates for 2027+
     // This allows testing dynamic creation for missing future dates.
 
+    const superAdmin = await resolveSuperAdminActor(client, {
+      propertyId: fixture.propertyId,
+    });
+    authToken = superAdmin.token;
+
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
@@ -97,17 +108,6 @@ async function createFixture() {
   } finally {
     client.release();
   }
-
-  authToken = generateToken({
-    id: 1,
-    email: 'admin@oakhotel.test',
-    username: 'admin',
-    full_name: 'Test Administrator',
-    role: 'SUPERADMIN',
-    role_id: 1,
-    property_id: fixture.propertyId,
-    scope: 'FULL',
-  });
 }
 
 async function request(method, path, body, corr) {
@@ -154,35 +154,129 @@ async function cleanup() {
   try {
     await client.query('BEGIN');
 
+    const rgTrackedRes = await client.query(
+      `SELECT DISTINCT rg.guest_id, r.guest_name
+       FROM reservation_guests rg
+       JOIN reservations r ON r.id = rg.reservation_id
+       LEFT JOIN bookings b ON b.id = r.booking_id
+       WHERE rg.guest_id IS NOT NULL
+         AND (
+           r.id = ANY($1::int[])
+           OR r.correlation_id = ANY($2::text[])
+           OR b.property_id = $3
+         )`,
+      [
+        fixture.reservationIds,
+        fixture.createdCorrelationIds,
+        fixture.propertyId
+      ]
+    );
+    const trackedGuestIds = rgTrackedRes.rows.map((r) => Number(r.guest_id)).filter((id) => id > 0);
+    const trackedGuestNames = rgTrackedRes.rows.map((r) => String(r.guest_name || '').trim()).filter(Boolean);
+
+    if (fixture.propertyId) {
+      await client.query('DELETE FROM housekeeping_tasks WHERE property_id = $1', [fixture.propertyId]);
+      await client.query('DELETE FROM transaction_attachments WHERE property_id = $1', [fixture.propertyId]);
+      await client.query('DELETE FROM transaction_lines WHERE property_id = $1', [fixture.propertyId]);
+      await client.query('DELETE FROM transactions WHERE property_id = $1', [fixture.propertyId]);
+      await client.query('DELETE FROM transaction_daily_sequences WHERE property_id = $1', [fixture.propertyId]);
+    }
+
     if (fixture.reservationIds.length) {
       await client.query('DELETE FROM payment_evidences WHERE reservation_id = ANY($1::int[])', [fixture.reservationIds]);
-      await client.query('DELETE FROM payment_transactions WHERE reservation_id = ANY($1::int[])', [fixture.reservationIds]);
+      await client.query('DELETE FROM payment_allocations WHERE reservation_id = ANY($1::int[])', [fixture.reservationIds]);
       await client.query('DELETE FROM folio_entries WHERE reservation_id = ANY($1::int[])', [fixture.reservationIds]);
+      await client.query('DELETE FROM payment_transactions WHERE reservation_id = ANY($1::int[])', [fixture.reservationIds]);
       await client.query('DELETE FROM reservation_nightly_rates WHERE reservation_id = ANY($1::int[])', [fixture.reservationIds]);
       await client.query('DELETE FROM reservations WHERE id = ANY($1::int[])', [fixture.reservationIds]);
     }
 
     if (fixture.createdCorrelationIds.length) {
+      await client.query(
+        'DELETE FROM payment_evidences WHERE reservation_id IN (SELECT id FROM reservations WHERE correlation_id = ANY($1::text[]))',
+        [fixture.createdCorrelationIds]
+      );
+      await client.query(
+        'DELETE FROM payment_allocations WHERE reservation_id IN (SELECT id FROM reservations WHERE correlation_id = ANY($1::text[]))',
+        [fixture.createdCorrelationIds]
+      );
+      await client.query(
+        'DELETE FROM folio_entries WHERE reservation_id IN (SELECT id FROM reservations WHERE correlation_id = ANY($1::text[]))',
+        [fixture.createdCorrelationIds]
+      );
+      await client.query(
+        'DELETE FROM payment_transactions WHERE reservation_id IN (SELECT id FROM reservations WHERE correlation_id = ANY($1::text[]))',
+        [fixture.createdCorrelationIds]
+      );
+      await client.query(
+        'DELETE FROM reservation_nightly_rates WHERE reservation_id IN (SELECT id FROM reservations WHERE correlation_id = ANY($1::text[]))',
+        [fixture.createdCorrelationIds]
+      );
+      await client.query(
+        'DELETE FROM booking_create_requests WHERE booking_id IN (SELECT id FROM bookings WHERE correlation_id = ANY($1::text[]))',
+        [fixture.createdCorrelationIds]
+      );
+      await client.query('DELETE FROM audit_logs WHERE correlation_id = ANY($1::text[])', [fixture.createdCorrelationIds]);
       await client.query('DELETE FROM reservations WHERE correlation_id = ANY($1::text[])', [fixture.createdCorrelationIds]);
       await client.query('DELETE FROM bookings WHERE correlation_id = ANY($1::text[])', [fixture.createdCorrelationIds]);
     }
 
     if (fixture.bookingIds.length) {
+      await client.query('DELETE FROM booking_create_requests WHERE booking_id = ANY($1::bigint[])', [fixture.bookingIds]);
       await client.query('DELETE FROM bookings WHERE id = ANY($1::int[])', [fixture.bookingIds]);
     }
 
     if (fixture.propertyId) {
+      await client.query(
+        'DELETE FROM payment_evidences WHERE reservation_id IN (SELECT r.id FROM reservations r JOIN bookings b ON b.id = r.booking_id WHERE b.property_id = $1)',
+        [fixture.propertyId]
+      );
+      await client.query(
+        'DELETE FROM payment_allocations WHERE reservation_id IN (SELECT r.id FROM reservations r JOIN bookings b ON b.id = r.booking_id WHERE b.property_id = $1)',
+        [fixture.propertyId]
+      );
+      await client.query(
+        'DELETE FROM folio_entries WHERE reservation_id IN (SELECT r.id FROM reservations r JOIN bookings b ON b.id = r.booking_id WHERE b.property_id = $1)',
+        [fixture.propertyId]
+      );
+      await client.query(
+        'DELETE FROM payment_transactions WHERE reservation_id IN (SELECT r.id FROM reservations r JOIN bookings b ON b.id = r.booking_id WHERE b.property_id = $1)',
+        [fixture.propertyId]
+      );
+      await client.query(
+        'DELETE FROM reservation_nightly_rates WHERE property_id = $1 OR reservation_id IN (SELECT r.id FROM reservations r JOIN bookings b ON b.id = r.booking_id WHERE b.property_id = $1)',
+        [fixture.propertyId]
+      );
+      await client.query('DELETE FROM reservation_room_moves WHERE property_id = $1', [fixture.propertyId]);
+      await client.query('DELETE FROM booking_create_requests WHERE property_id = $1 OR booking_id IN (SELECT id FROM bookings WHERE property_id = $1)', [fixture.propertyId]);
+      await client.query('DELETE FROM reservations WHERE booking_id IN (SELECT id FROM bookings WHERE property_id = $1)', [fixture.propertyId]);
+      await client.query('DELETE FROM bookings WHERE property_id = $1', [fixture.propertyId]);
+      await cleanupOwnedGuestRows(client, trackedGuestIds, {
+        ownedGuestIds: trackedGuestIds,
+        ownedGuestNames: trackedGuestNames,
+        baselineMaxGuestId: fixture.baselineMaxGuestId,
+        ownedGuestNamePrefixes: [
+          'Guest 2027',
+          'Cross Year',
+          'Distant Future',
+          'Room 1',
+          'Room 2',
+          'Room 3',
+          'Concurrent Guest',
+          'Rollback Test'
+        ],
+        propertyId: fixture.propertyId
+      });
       await client.query('DELETE FROM audit_logs WHERE property_id = $1', [fixture.propertyId]);
-      await client.query('DELETE FROM transaction_lines WHERE transaction_id IN (SELECT id FROM transactions WHERE property_id = $1)', [fixture.propertyId]).catch(() => {});
-      await client.query('DELETE FROM transaction_attachments WHERE transaction_id IN (SELECT id FROM transactions WHERE property_id = $1)', [fixture.propertyId]).catch(() => {});
-      await client.query('DELETE FROM transactions WHERE property_id = $1', [fixture.propertyId]).catch(() => {});
       await client.query('DELETE FROM availability_locks WHERE room_type_id = $1', [fixture.roomTypeId]);
       await client.query('DELETE FROM availability_dates WHERE room_type_id = $1', [fixture.roomTypeId]);
       await client.query('DELETE FROM rate_plans WHERE property_id = $1', [fixture.propertyId]);
       await client.query('DELETE FROM rooms WHERE property_id = $1', [fixture.propertyId]);
       await client.query('DELETE FROM room_types WHERE property_id = $1', [fixture.propertyId]);
       await client.query('DELETE FROM room_categories WHERE property_id = $1', [fixture.propertyId]);
+      await client.query('DELETE FROM property_housekeeping_settings WHERE property_id = $1', [fixture.propertyId]);
       await client.query('DELETE FROM property_pricing_settings WHERE property_id = $1', [fixture.propertyId]);
+      await client.query('DELETE FROM property_quick_booking_rules WHERE property_id = $1', [fixture.propertyId]);
       await client.query('DELETE FROM properties WHERE id = $1', [fixture.propertyId]);
     }
 
@@ -190,6 +284,7 @@ async function cleanup() {
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     console.error('Error during cleanup:', err);
+    throw err;
   } finally {
     client.release();
   }
@@ -198,16 +293,19 @@ async function cleanup() {
 async function run() {
   console.log('=== TEST SUITE: Future Quick Booking & Canonical Inventory Invariants ===\n');
 
-  // Start in-process server on ephemeral port
-  server = app.listen(0);
-  const port = server.address().port;
-  baseUrl = `http://127.0.0.1:${port}`;
-  console.log(`Test server running on ${baseUrl}`);
-
-  await createFixture();
-  console.log(`Fixture created: property_id=${fixture.propertyId}, room_type_id=${fixture.roomTypeId}, rooms=[${fixture.rooms.map(r=>r.number).join(', ')}]`);
-
   try {
+    await assertSafeTestDatabase(testPool);
+    fixture.baselineMaxGuestId = await captureBaselineGuestFloor(testPool);
+
+    // Start in-process server on ephemeral port
+    server = app.listen(0);
+    const port = server.address().port;
+    baseUrl = `http://127.0.0.1:${port}`;
+    console.log(`Test server running on ${baseUrl}`);
+
+    await createFixture();
+    console.log(`Fixture created: property_id=${fixture.propertyId}, room_type_id=${fixture.roomTypeId}, rooms=[${fixture.rooms.map(r=>r.number).join(', ')}]`);
+
     // -------------------------------------------------------------------------
     // TEST 1: Problematic 2027 date (2027-07-28 to 2027-07-29)
     // -------------------------------------------------------------------------
@@ -525,13 +623,21 @@ async function run() {
 
   } finally {
     console.log('\nCleaning up fixtures and shutting down server...');
-    await cleanup();
+    let cleanupError = null;
+    try {
+      await cleanup();
+    } catch (err) {
+      cleanupError = err;
+    }
     if (server) {
       server.close();
     }
-    await testPool.end();
-    await pool.end();
+    await testPool.end().catch(() => {});
+    await pool.end().catch(() => {});
     console.log('Cleanup complete.');
+    if (cleanupError) {
+      throw cleanupError;
+    }
   }
 
   console.log('\n======================================================');

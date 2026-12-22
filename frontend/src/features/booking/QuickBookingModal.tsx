@@ -52,6 +52,12 @@ import {
   resolveOvernightStayDates
 } from './quickBookingDates';
 import { normalizeHotelDate } from '../calendar/calendarDates';
+import {
+  BreakfastPackageSelector,
+  type BreakfastSelectionItem,
+  type BreakfastPackageMeta,
+  isBreakfastRatePlan,
+} from './BreakfastPackageSelector';
 
 /**
  * QuickBookingModal is strictly CREATE-ONLY (New Quick Booking Composer).
@@ -118,6 +124,8 @@ export interface RoomDraft {
   quoteOk: boolean;
   quotedFingerprint: string;
   stayCharges: StayChargeLineItem[];
+  breakfastItems?: BreakfastSelectionItem[];
+  breakfastPackageMeta?: BreakfastPackageMeta | null;
   /** true when the user has manually edited the Day-Use start-time input */
   duTimeSeeded: boolean;
   /** true when the user has manually edited the Day-Use date input */
@@ -197,7 +205,38 @@ export default function QuickBookingModal({
     : effectivePaymentMode === 'ADVANCE_PAYMENT' ? advanceAmount : amountPaid;
 
   // --- Front Office Dynamic Property Rules & Day Use Presets ---
-  const [propertyRules, setPropertyRules] = useState<{ WALK_IN: Record<string, string>; OTA: Record<string, string> }>({ WALK_IN: {}, OTA: {} });
+  const DEFAULT_WALK_IN_RULES: Record<string, string> = {
+    booker_name: 'OPTIONAL',
+    booker_phone: 'OPTIONAL',
+    guest_name: 'REQUIRED',
+    guest_phone: 'OPTIONAL',
+    guest_segment: 'OPTIONAL',
+    referral: 'OPTIONAL',
+    identity: 'OPTIONAL',
+    payment_method: 'OPTIONAL',
+    payment_amount: 'OPTIONAL',
+    payment_evidence: 'OPTIONAL',
+    rate_plan: 'OPTIONAL',
+    day_use: 'OPTIONAL',
+  };
+  const DEFAULT_OTA_RULES: Record<string, string> = {
+    booker_name: 'OPTIONAL',
+    booker_phone: 'OPTIONAL',
+    guest_name: 'REQUIRED',
+    guest_phone: 'OPTIONAL',
+    guest_segment: 'OPTIONAL',
+    referral: 'OPTIONAL',
+    identity: 'OPTIONAL',
+    payment_method: 'OPTIONAL',
+    payment_amount: 'OPTIONAL',
+    payment_evidence: 'OPTIONAL',
+    rate_plan: 'OPTIONAL',
+    day_use: 'HIDDEN',
+  };
+  const [propertyRules, setPropertyRules] = useState<{ WALK_IN: Record<string, string>; OTA: Record<string, string> }>({
+    WALK_IN: DEFAULT_WALK_IN_RULES,
+    OTA: DEFAULT_OTA_RULES,
+  });
   const [dayUseDurationsList, setDayUseDurationsList] = useState<any[]>([]);
   const [rulesLoading, setRulesLoading] = useState<boolean>(false);
   const [rulesLoadError, setRulesLoadError] = useState<string | null>(null);
@@ -409,127 +448,149 @@ export default function QuickBookingModal({
   // --- UI & Submission State ---
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Load OTA sources, Stay Charges, Rate Plans, Rules, and Day Use Presets
+  // Load OTA sources, Stay Charges, Rate Plans, Rules, and Day Use Presets in parallel
   const loadInitialData = async () => {
-    // Capture the open instant and session key BEFORE any await so that
-    // the clock reflects the actual moment the modal was opened, not the
-    // time when the network response arrived. Stale responses (wrong
-    // session or property) are discarded when the keys no longer match.
     const openInstant = openInstantRef.current; // ISO UTC string or null
     const sessionKey = activeClockSessionKeyRef.current;
 
-    try {
-      const list = await fetchOtaSources(propertyId);
-      const active = list.filter(o => o.is_active && !o.is_archived);
-      setOtaSources(active);
-      if (active.length > 0 && !selectedOtaSourceId) {
-        setSelectedOtaSourceId(active[0].id);
-      }
-    } catch (err) {
-      console.warn('Failed to load OTA sources', err);
-    }
-
-    try {
-      if (!stayChargeRules || stayChargeRules.length === 0) {
-        const rules = await fetchStayChargeRules(propertyId);
-        setInternalStayChargeRules(rules);
-      } else {
-        setInternalStayChargeRules(stayChargeRules);
-      }
-    } catch (err) {
-      console.warn('Failed to load stay charge rules', err);
-    }
-
-    try {
-      if (!ratePlans || ratePlans.length === 0) {
-        const res = await authenticatedFetch('/api/pricing/rate-plans?property_id=' + propertyId + '&is_active=true');
-        const json = await res.json();
-
-        if (res.ok) {
-          const plans = Array.isArray(json)
-            ? json
-            : (Array.isArray(json.data) ? json.data : []);
-
-          setInternalRatePlans(plans);
+    const loadOta = async () => {
+      try {
+        const list = await fetchOtaSources(propertyId);
+        const active = list.filter(o => o.is_active && !o.is_archived);
+        setOtaSources(active);
+        if (active.length > 0 && !selectedOtaSourceId) {
+          setSelectedOtaSourceId(active[0].id);
         }
-      } else {
-        setInternalRatePlans(ratePlans);
+      } catch (err) {
+        console.warn('Failed to load OTA sources', err);
       }
-    } catch (err) {
-      console.warn('Failed to load rate plans', err);
-    }
+    };
 
-    try {
-      // Single fetch for property timezone (used to compute Day-Use start time).
-      // Guard: if the session key has changed (modal re-opened or property
-      // switched), discard this response so a stale clock never overwrites
-      // the current session's state.
-      const tzRes = await authenticatedFetch(`/api/properties/${propertyId}`);
-      if (sessionKey !== activeClockSessionKeyRef.current) return; // stale (header arrived)
-      if (tzRes.ok) {
-        const tzJson = await tzRes.json();
-        // QB-R2-03: recheck AFTER the body JSON has been read — not just before
-        // the await. A stale session's body must not seed the active session.
-        if (sessionKey !== activeClockSessionKeyRef.current) return; // stale (body read late)
-        const tz = tzJson?.data?.timezone || tzJson?.data?.data?.timezone || 'Asia/Jakarta';
-
-        // Convert the captured open-instant to property timezone and round up.
-        const clockResult = hotelNowFromInstant(openInstant, tz);
-        if (clockResult.ok) {
-          setClockState({
-            status: 'ready',
-            data: {
-              time: clockResult.time,
-              hotelDate: clockResult.hotelDate,
-              datePlusOne: clockResult.datePlusOne,
-            },
-            error: null,
-          });
+    const loadStayCharges = async () => {
+      try {
+        if (!stayChargeRules || stayChargeRules.length === 0) {
+          const rules = await fetchStayChargeRules(propertyId);
+          setInternalStayChargeRules(rules);
         } else {
-          // QB-R2-04: explicit error status — no silent fallback to 10:00.
-          console.warn('Day-Use clock unavailable:', clockResult.error);
-          setClockState({ status: 'error', data: null, error: clockResult.error });
+          setInternalStayChargeRules(stayChargeRules);
         }
-      } else {
-        // QB-R2-04: non-OK response → explicit error status, not silent null.
-        console.warn('Day-Use clock unavailable: property endpoint returned non-OK');
-        setClockState({ status: 'error', data: null, error: 'Property endpoint non-OK' });
+      } catch (err) {
+        console.warn('Failed to load stay charge rules', err);
       }
-    } catch (err) {
-      // QB-R2-03: also recheck on the error path (network failure after header guard passed)
-      if (sessionKey !== activeClockSessionKeyRef.current) return;
-      // QB-R2-04: network error → explicit error status.
-      console.warn('Failed to load property timezone', err);
-      setClockState({ status: 'error', data: null, error: String(err) });
-    }
+    };
 
-    try {
+    const loadRatePlans = async () => {
+      try {
+        if (!ratePlans || ratePlans.length === 0) {
+          const res = await authenticatedFetch('/api/pricing/rate-plans?property_id=' + propertyId + '&is_active=true');
+          const json = await res.json();
+          if (res.ok) {
+            const plans = Array.isArray(json)
+              ? json
+              : (Array.isArray(json.data) ? json.data : []);
+            setInternalRatePlans(plans);
+          }
+        } else {
+          setInternalRatePlans(ratePlans);
+        }
+      } catch (err) {
+        console.warn('Failed to load rate plans', err);
+      }
+    };
+
+    const loadTimezone = async () => {
+      try {
+        const tzRes = await authenticatedFetch(`/api/properties/${propertyId}`);
+        if (sessionKey !== activeClockSessionKeyRef.current) return;
+        if (tzRes.ok) {
+          const tzJson = await tzRes.json();
+          if (sessionKey !== activeClockSessionKeyRef.current) return;
+          const tz = tzJson?.data?.timezone || tzJson?.data?.data?.timezone || 'Asia/Jakarta';
+          const clockResult = hotelNowFromInstant(openInstant, tz);
+          if (clockResult.ok) {
+            setClockState({
+              status: 'ready',
+              data: {
+                time: clockResult.time,
+                hotelDate: clockResult.hotelDate,
+                datePlusOne: clockResult.datePlusOne,
+              },
+              error: null,
+            });
+          } else {
+            console.warn('Day-Use clock unavailable:', clockResult.error);
+            setClockState({ status: 'error', data: null, error: clockResult.error });
+          }
+        } else {
+          console.warn('Day-Use clock unavailable: property endpoint returned non-OK');
+          setClockState({ status: 'error', data: null, error: 'Property endpoint non-OK' });
+        }
+      } catch (err) {
+        if (sessionKey !== activeClockSessionKeyRef.current) return;
+        console.warn('Failed to load property timezone', err);
+        setClockState({ status: 'error', data: null, error: String(err) });
+      }
+    };
+
+    const loadRulesAndDurations = async () => {
       setRulesLoading(true);
       setRulesLoadError(null);
-      const [rulesRes, durRes] = await Promise.all([
-        authenticatedFetch(`/api/properties/${propertyId}/quick-booking-rules`),
-        authenticatedFetch(`/api/properties/${propertyId}/day-use-durations`)
-      ]);
-      if (rulesRes.ok) {
-        const rulesJson = await rulesRes.json();
-        if (rulesJson.data?.rules) {
-          setPropertyRules(rulesJson.data.rules);
+      try {
+        const fetchWithRetry = async (url: string, attempts = 3): Promise<Response | null> => {
+          for (let i = 0; i < attempts; i++) {
+            try {
+              const res = await authenticatedFetch(url);
+              if (res.ok) return res;
+            } catch {
+              // retry on network error
+            }
+            if (i < attempts - 1) {
+              await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+            }
+          }
+          return null;
+        };
+
+        const [rulesRes, durRes] = await Promise.all([
+          fetchWithRetry(`/api/properties/${propertyId}/quick-booking-rules`, 3),
+          fetchWithRetry(`/api/properties/${propertyId}/day-use-durations`, 2),
+        ]);
+
+        if (rulesRes && rulesRes.ok) {
+          const rulesJson = await rulesRes.json().catch(() => null);
+          if (rulesJson?.data?.rules) {
+            setPropertyRules(rulesJson.data.rules);
+          } else {
+            setPropertyRules({ WALK_IN: DEFAULT_WALK_IN_RULES, OTA: DEFAULT_OTA_RULES });
+          }
+        } else {
+          // Graceful fallback to standard Front Office rules so booking creation is never locked
+          console.warn('Fallback to default Front Office quick-booking rules');
+          setPropertyRules({ WALK_IN: DEFAULT_WALK_IN_RULES, OTA: DEFAULT_OTA_RULES });
         }
-      } else {
-        setRulesLoadError('Gagal memuat konfigurasi Front Office');
-      }
-      if (durRes.ok) {
-        const durJson = await durRes.json();
-        if (Array.isArray(durJson.data)) {
-          setDayUseDurationsList(durJson.data);
+
+        if (durRes && durRes.ok) {
+          const durJson = await durRes.json().catch(() => null);
+          if (Array.isArray(durJson?.data)) {
+            setDayUseDurationsList(durJson.data);
+          }
         }
+      } catch (err) {
+        console.warn('Failed to load FO property rules / day use durations, using defaults', err);
+        setPropertyRules({ WALK_IN: DEFAULT_WALK_IN_RULES, OTA: DEFAULT_OTA_RULES });
+        setRulesLoadError(null);
+      } finally {
+        setRulesLoading(false);
       }
-    } catch (err) {
-      console.warn('Failed to load FO property rules / day use durations', err);
-      setRulesLoadError('Konfigurasi Front Office gagal dimuat');
-    } finally {
-      setRulesLoading(false);
-    }
+    };
+
+    await Promise.allSettled([
+      loadRulesAndDurations(),
+      loadTimezone(),
+      loadOta(),
+      loadStayCharges(),
+      loadRatePlans(),
+    ]);
   };
 
   useEffect(() => {
@@ -865,7 +926,8 @@ export default function QuickBookingModal({
           : Math.max(0, (Number(draft.manualOverridePrice) || 0) * effectiveNights))
         : Math.max(0, Number(draft.roomNightlyRate) || 0);
 
-      const stayChargesTotal = draft.stayCharges.reduce((acc, curr) => acc + curr.amount, 0);
+      const extraBfCharge = Math.max(0, Number(draft.breakfastPackageMeta?.extra_charge_total || 0));
+      const stayChargesTotal = draft.stayCharges.reduce((acc, curr) => acc + curr.amount, 0) + extraBfCharge;
       const grossSubtotal = roomCharge + stayChargesTotal;
 
       const matchedRoom = rooms.find(r => Number(r.id) === Number(draft.roomId));
@@ -889,7 +951,6 @@ export default function QuickBookingModal({
     });
   }, [roomsList, rooms, roomTypes, rowAvailabilityTypes]);
 
-  const totalStayCharges = useMemo(() => roomCalculations.reduce((s, c) => s + c.stayChargesTotal, 0), [roomCalculations]);
   const grossBookingTotal = useMemo(
     () => roomCalculations.reduce((s, c) => s + c.grossSubtotal, 0),
     [roomCalculations]
@@ -1586,6 +1647,8 @@ export default function QuickBookingModal({
             discount_percent: 0,
             discount_reason: undefined,
             stay_charges: r.stayCharges,
+            breakfast_items: Array.isArray(r.breakfastItems) && r.breakfastItems.length > 0 ? r.breakfastItems : undefined,
+            breakfast_package_meta: r.breakfastPackageMeta || undefined,
             amount_paid: 0,
             ktp_path: ktpPath || undefined,
             identity_number: identityNumber.trim() || undefined,
@@ -2051,16 +2114,6 @@ export default function QuickBookingModal({
                     <span className="w-2 h-2 rounded-full bg-emerald-700"></span>
                     4. Daftar Kamar Reservasi ({roomsList.length} Kamar)
                   </h3>
-                  <button
-                    type="button"
-                    onClick={handleAddRoom}
-                    className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer"
-                  >
-                    <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                    </svg>
-                    + Tambah Kamar
-                  </button>
                 </div>
 
                 {roomsList.map((roomDraft, roomIdx) => {
@@ -2399,12 +2452,45 @@ export default function QuickBookingModal({
                               </option>
                               {availableRPlans.map((rp: any) => (
                                 <option key={rp.id} value={rp.id}>
-                                  {rp.name} ({rp.code}) {rp.meal_plan_name ? ('• ' + rp.meal_plan_name) : ''}
+                                  {rp.name} ({rp.code}){!isDayUse && rp.rate_type !== 'DAY_USE' && rp.meal_plan_name ? (' • ' + rp.meal_plan_name) : ''}
                                 </option>
                               ))}
                             </select>
                           </div>
                         )}
+                        {(() => {
+                          const selectedRp = availableRPlans.find((rp: any) => Number(rp.id) === Number(roomDraft.ratePlanId));
+                          const isIncBf = !isDayUse && channelType !== 'OTA' && isBreakfastRatePlan(selectedRp);
+                          const isTriple = /TRIPLE/i.test(
+                            String(selectedRp?.name || '') + ' ' + String(roomCalculations[roomIdx]?.roomTypeName || '')
+                          );
+                          const incPax = isIncBf ? (isTriple ? 3 : 2) : 0;
+                          return (
+                            <div className="sm:col-span-2">
+                              <BreakfastPackageSelector
+                                propertyId={propertyId}
+                                value={roomDraft.breakfastItems || []}
+                                meta={roomDraft.breakfastPackageMeta || null}
+                                isIncludedBreakfastPlan={isIncBf}
+                                includedPaxCount={incPax}
+                                onChange={(items, nextMeta) =>
+                                  handleUpdateRoom(roomIdx, {
+                                    breakfastItems: items,
+                                    breakfastPackageMeta: nextMeta || null,
+                                  })
+                                }
+                                nights={roomCalculations[roomIdx]?.nights || 1}
+                                printContext={{
+                                  roomNumber: roomCalculations[roomIdx]?.roomNumber,
+                                  roomTypeName: roomCalculations[roomIdx]?.roomTypeName,
+                                  guestName: guestName || 'Tamu Hotel',
+                                  checkIn: roomDraft.checkIn,
+                                  checkOut: roomDraft.checkOut,
+                                }}
+                              />
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       {/* Pricing Quote & Override */}
@@ -2907,13 +2993,6 @@ export default function QuickBookingModal({
                             <span className="text-stone-400 font-normal ml-1">(opsional)</span>
                           )}
                         </label>
-                        {effectivePaymentMode === 'PAY_BILL' && <button
-                          type="button"
-                          onClick={() => { isPaymentTouchedRef.current = true; setAmountPaid(grandTotal); }}
-                          className="text-[10px] font-bold text-emerald-800 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded-lg border border-emerald-200 cursor-pointer transition-colors"
-                        >
-                          Bayar Penuh (Rp {grandTotal.toLocaleString('id-ID')})
-                        </button>}
                       </div>
                       <input
                         type="number"
@@ -2958,9 +3037,38 @@ export default function QuickBookingModal({
                       className="w-full text-xs px-3 py-2 bg-stone-50 border border-stone-300 rounded-xl outline-none file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-800 file:text-white hover:file:bg-emerald-700 cursor-pointer"
                     />
                     {buktiBayarFile && (
-                      <span className="text-[11px] text-emerald-800 font-semibold mt-1 block">
-                        ✓ File terpilih: {buktiBayarFile.name}
-                      </span>
+                      <div className="mt-2.5 p-3 bg-white rounded-xl border border-emerald-300 flex items-start gap-3 shadow-2xs">
+                        {buktiBayarFile.type.startsWith('image/') ? (
+                          <div className="w-14 h-14 rounded-lg border border-stone-200 overflow-hidden shrink-0 bg-stone-100">
+                            <img
+                              src={URL.createObjectURL(buktiBayarFile)}
+                              alt="Preview Bukti Bayar"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                        ) : (
+                          <div className="w-14 h-14 rounded-lg bg-rose-50 border border-rose-200 flex flex-col items-center justify-center text-rose-700 font-bold shrink-0">
+                            <span className="text-base">📄</span>
+                            <span className="text-[9px]">PDF</span>
+                          </div>
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 inline-block mb-1">
+                            ✓ Bukti Bayar Terpilih
+                          </span>
+                          <p className="text-xs font-semibold text-stone-800 truncate" title={buktiBayarFile.name}>
+                            {buktiBayarFile.name}
+                          </p>
+                          <p className="text-[10px] text-stone-500">{(buktiBayarFile.size / 1024).toFixed(1)} KB</p>
+                          <button
+                            type="button"
+                            onClick={() => setBuktiBayarFile(null)}
+                            className="text-[11px] font-bold text-rose-600 hover:text-rose-800 underline mt-1 cursor-pointer block"
+                          >
+                            Hapus File
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
                   )}
@@ -2985,9 +3093,38 @@ export default function QuickBookingModal({
                       className="w-full text-xs px-3 py-2 bg-stone-50 border border-stone-300 rounded-xl outline-none file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-800 file:text-white hover:file:bg-emerald-700 cursor-pointer"
                     />
                     {buktiBayarFile && (
-                      <span className="text-[11px] text-emerald-800 font-semibold mt-1 block">
-                        ✓ Voucher terpilih: {buktiBayarFile.name}
-                      </span>
+                      <div className="mt-2.5 p-3 bg-white rounded-xl border border-emerald-300 flex items-start gap-3 shadow-2xs">
+                        {buktiBayarFile.type.startsWith('image/') ? (
+                          <div className="w-14 h-14 rounded-lg border border-stone-200 overflow-hidden shrink-0 bg-stone-100">
+                            <img
+                              src={URL.createObjectURL(buktiBayarFile)}
+                              alt="Preview Voucher OTA"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                        ) : (
+                          <div className="w-14 h-14 rounded-lg bg-rose-50 border border-rose-200 flex flex-col items-center justify-center text-rose-700 font-bold shrink-0">
+                            <span className="text-base">📄</span>
+                            <span className="text-[9px]">PDF</span>
+                          </div>
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 inline-block mb-1">
+                            ✓ Voucher OTA Terpilih
+                          </span>
+                          <p className="text-xs font-semibold text-stone-800 truncate" title={buktiBayarFile.name}>
+                            {buktiBayarFile.name}
+                          </p>
+                          <p className="text-[10px] text-stone-500">{(buktiBayarFile.size / 1024).toFixed(1)} KB</p>
+                          <button
+                            type="button"
+                            onClick={() => setBuktiBayarFile(null)}
+                            className="text-[11px] font-bold text-rose-600 hover:text-rose-800 underline mt-1 cursor-pointer block"
+                          >
+                            Hapus File
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
                 )}
@@ -3036,12 +3173,37 @@ export default function QuickBookingModal({
                       </div>
                     ))}
 
-                    {totalStayCharges > 0 && (
-                      <div className="flex justify-between text-stone-600">
-                        <span>Total Layanan Tambahan</span>
-                        <span className="font-mono font-semibold">Rp {totalStayCharges.toLocaleString('id-ID')}</span>
-                      </div>
-                    )}
+                    {roomsList.map((draft, roomIdx) => {
+                      const roomPrefix = roomsList.length > 1 ? `Kamar ${roomIdx + 1}: ` : '';
+                      const extraBf = Math.max(0, Math.round(Number(draft.breakfastPackageMeta?.extra_charge_total || 0)));
+                      const extraBfPax = Number(draft.breakfastPackageMeta?.extra_adults || 0) + Number(draft.breakfastPackageMeta?.extra_children || 0);
+                      return (
+                        <React.Fragment key={`sc-group-${draft.id || roomIdx}`}>
+                          {draft.stayCharges.map((sc) => (
+                            <div key={`sc-${draft.id}-${sc.id}`} className="flex justify-between text-stone-600 py-0.5">
+                              <span>
+                                {roomPrefix}{sc.description}
+                                {sc.quantity > 1 && !String(sc.description).includes(`${sc.quantity}`) ? ` (${sc.quantity}x)` : ''}
+                              </span>
+                              <span className="font-mono font-semibold">
+                                Rp {Math.round(Number(sc.amount || 0)).toLocaleString('id-ID')}
+                              </span>
+                            </div>
+                          ))}
+                          {extraBf > 0 && (
+                            <div key={`bf-${draft.id || roomIdx}`} className="flex justify-between text-stone-600 py-0.5">
+                              <span>
+                                {roomPrefix}Tambahan Paket Sarapan
+                                {extraBfPax > 0 ? ` (${extraBfPax} Pax)` : ''}
+                              </span>
+                              <span className="font-mono font-semibold">
+                                Rp {extraBf.toLocaleString('id-ID')}
+                              </span>
+                            </div>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
 
                     <div className="flex justify-between text-stone-800 font-medium pt-1 border-t border-stone-100">
                       <span>Gross Total</span>

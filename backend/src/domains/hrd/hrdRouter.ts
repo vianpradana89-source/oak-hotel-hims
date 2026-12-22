@@ -8,6 +8,7 @@ import {
   updateHrdRolePolicies,
   getAvailableRolesForHrd,
   getEmployees,
+  getEmployeeComplimentaryUsages,
   createEmployeeAccount,
   updateEmployeeAccount,
   deactivateEmployeeAccount,
@@ -273,7 +274,10 @@ export function createHrdRouter(pool: Pool): Router {
           : undefined,
         monthly_salary: req.body.monthly_salary !== undefined ? Number(req.body.monthly_salary) : undefined,
         status: req.body.status,
-        is_active: req.body.is_active !== undefined ? Boolean(req.body.is_active) : undefined
+        is_active: req.body.is_active !== undefined ? Boolean(req.body.is_active) : undefined,
+        complimentary_quota_enabled: req.body.complimentary_quota_enabled !== undefined ? Boolean(req.body.complimentary_quota_enabled) : undefined,
+        complimentary_quota_limit: req.body.complimentary_quota_limit !== undefined ? Number(req.body.complimentary_quota_limit) : undefined,
+        complimentary_pin: req.body.complimentary_pin !== undefined ? String(req.body.complimentary_pin) : undefined
       };
 
       const actor = {
@@ -353,6 +357,26 @@ export function createHrdRouter(pool: Pool): Router {
 
   router.delete('/employees/:id', handleDeactivate);
   router.post('/employees/:id/deactivate', handleDeactivate);
+
+
+  // 7c. Get Employee Complimentary Usages History (Bulan Berjalan / Spesifik)
+  router.get('/employees/:id/complimentary-usages', async (req: Request, res: Response) => {
+    const client = await pool.connect();
+    try {
+      const propertyId = parsePropertyId((req as any).user?.property_id || req.query.property_id || req.query.propertyId);
+      const employeeId = Number(req.params.id);
+      if (isNaN(employeeId) || employeeId <= 0) {
+        return res.status(400).json({ status: 'ERROR', code: 'INVALID_ID', message: 'ID Karyawan tidak valid' });
+      }
+      const month = typeof req.query.month === 'string' ? req.query.month : undefined;
+      const usages = await getEmployeeComplimentaryUsages(client, propertyId, employeeId, month);
+      res.json({ status: 'OK', data: usages });
+    } catch (err: any) {
+      res.status(err.statusCode || 500).json({ status: 'ERROR', message: err.message });
+    } finally {
+      client.release();
+    }
+  });
 
   // 7b. Reactivate Employee Personnel Record
   router.post('/employees/:id/reactivate', async (req: Request, res: Response) => {
@@ -464,7 +488,8 @@ export function createHrdRouter(pool: Pool): Router {
         role: 'Super Admin'
       };
 
-      const result = await hardDeleteEmployeeAccount(client, propertyId, employeeId, actor);
+      const cascade = req.query.cascade === 'true' || req.query.force === 'true' || req.body?.cascade === true;
+      const result = await hardDeleteEmployeeAccount(client, propertyId, employeeId, actor, { cascade });
       await client.query('COMMIT');
       res.json({
         status: 'OK',

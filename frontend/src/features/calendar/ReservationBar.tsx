@@ -99,8 +99,8 @@ export default function ReservationBar(props: Props) {
               </span>
             )}
 
-            {/* Incoming Room Readiness Indicator */}
-            {turnover?.has_turnover && (
+            {/* Incoming Room Readiness Indicator (only before check-in, while status is BOOKED) */}
+            {turnover?.has_turnover && String(reservation.status || '').toUpperCase() === 'BOOKED' && (
               <span
                 className={`text-[10px] px-1.5 py-0.5 rounded font-semibold inline-flex items-center gap-0.5 shadow-2xs shrink-0 ${
                   turnover.is_ready === false

@@ -827,13 +827,17 @@ export async function initializeDatabase(pool: Pool) {
       IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_pos_menu_items_product_type'
-          AND pg_get_constraintdef(oid) NOT LIKE '%OPERATIONAL_ITEM%'
+          AND (
+            pg_get_constraintdef(oid) NOT LIKE '%OPERATIONAL_ITEM%'
+            OR pg_get_constraintdef(oid) NOT LIKE '%MINI_ZOO%'
+            OR pg_get_constraintdef(oid) NOT LIKE '%GARDEN%'
+          )
       ) THEN
         ALTER TABLE pos_menu_items DROP CONSTRAINT chk_pos_menu_items_product_type;
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_pos_menu_items_product_type') THEN
         ALTER TABLE pos_menu_items ADD CONSTRAINT chk_pos_menu_items_product_type
-          CHECK (product_type IS NULL OR product_type IN ('RAW_MATERIAL', 'SEMI_FINISHED', 'FINISHED_GOOD', 'OPERATIONAL_ITEM')) NOT VALID;
+          CHECK (product_type IS NULL OR product_type IN ('RAW_MATERIAL', 'SEMI_FINISHED', 'FINISHED_GOOD', 'OPERATIONAL_ITEM', 'MINI_ZOO', 'GARDEN')) NOT VALID;
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_pos_menu_items_product_kind') THEN
         ALTER TABLE pos_menu_items ADD CONSTRAINT chk_pos_menu_items_product_kind
@@ -898,12 +902,7 @@ export async function initializeDatabase(pool: Pool) {
       ALTER TABLE pos_menu_items ADD CONSTRAINT chk_pos_menu_items_canonical_base_unit
         CHECK (
           canonical_base_unit_code IS NULL
-          OR canonical_base_unit_code IN (
-            'PCS', 'PORSI', 'GELAS', 'CUP', 'BOTOL', 'KALENG',
-            'PACK', 'BOX', 'ROLL', 'SET', 'LEMBAR',
-            'KG', 'GRAM',
-            'LITER', 'ML'
-          )
+          OR (BTRIM(canonical_base_unit_code) <> '' AND CHAR_LENGTH(BTRIM(canonical_base_unit_code)) <= 20)
         );
     END $$;
 
@@ -948,7 +947,7 @@ export async function initializeDatabase(pool: Pool) {
 
       ALTER TABLE product_packaging_conversions DROP CONSTRAINT IF EXISTS chk_ppc_base_unit_code_valid;
       ALTER TABLE product_packaging_conversions ADD CONSTRAINT chk_ppc_base_unit_code_valid
-        CHECK (base_unit_code IN ('PCS', 'PORSI', 'GELAS', 'CUP', 'BOTOL', 'KALENG', 'PACK', 'BOX', 'ROLL', 'SET', 'LEMBAR', 'KG', 'GRAM', 'LITER', 'ML'));
+        CHECK (BTRIM(base_unit_code) <> '' AND CHAR_LENGTH(BTRIM(base_unit_code)) <= 20);
 
       ALTER TABLE product_packaging_conversions DROP CONSTRAINT IF EXISTS chk_ppc_factor_positive;
       ALTER TABLE product_packaging_conversions ADD CONSTRAINT chk_ppc_factor_positive
@@ -972,121 +971,30 @@ export async function initializeDatabase(pool: Pool) {
 
     CREATE OR REPLACE FUNCTION trg_fn_guard_pos_menu_item_base_unit()
     RETURNS TRIGGER AS $$
-    DECLARE
-      v_old_base_trimmed TEXT := LOWER(BTRIM(COALESCE(OLD.base_unit, '')));
-      v_new_base_trimmed TEXT := LOWER(BTRIM(COALESCE(NEW.base_unit, '')));
-      v_is_initial_assignment BOOLEAN := FALSE;
-      v_is_equivalent_promotion BOOLEAN := FALSE;
-      v_is_unit_changing BOOLEAN := FALSE;
-      v_has_minibar_usage BOOLEAN := FALSE;
-      v_has_stock_movements BOOLEAN := FALSE;
     BEGIN
-      v_is_initial_assignment := (
-        OLD.canonical_base_unit_code IS NULL
-        AND v_old_base_trimmed = ''
-      );
-
-      IF (
-        OLD.canonical_base_unit_code IS NULL
-        AND NEW.canonical_base_unit_code IS NOT NULL
-        AND v_old_base_trimmed <> ''
-      ) THEN
-        v_is_equivalent_promotion := (
-          v_old_base_trimmed = LOWER(NEW.canonical_base_unit_code)
-          OR (NEW.canonical_base_unit_code = 'PCS' AND v_old_base_trimmed IN ('pcs', 'pc', 'piece', 'pieces', 'buah', 'biji', 'unit'))
-          OR (NEW.canonical_base_unit_code = 'PORSI' AND v_old_base_trimmed IN ('porsi', 'portion', 'serving', 'piring', 'plate', 'mangkuk', 'bowl'))
-          OR (NEW.canonical_base_unit_code = 'GELAS' AND v_old_base_trimmed IN ('gelas', 'glass'))
-          OR (NEW.canonical_base_unit_code = 'CUP' AND v_old_base_trimmed IN ('cup', 'cups', 'cangkir'))
-          OR (NEW.canonical_base_unit_code = 'BOTOL' AND v_old_base_trimmed IN ('botol', 'btl', 'bottle', 'bottles'))
-          OR (NEW.canonical_base_unit_code = 'KALENG' AND v_old_base_trimmed IN ('kaleng', 'klg', 'can', 'cans', 'tin'))
-          OR (NEW.canonical_base_unit_code = 'PACK' AND v_old_base_trimmed IN ('pack', 'pak', 'bungkus', 'bks', 'sachet', 'sct', 'pouch'))
-          OR (NEW.canonical_base_unit_code = 'BOX' AND v_old_base_trimmed IN ('box', 'kotak', 'dus', 'doos', 'karton', 'ctn', 'carton', 'crate', 'krat'))
-          OR (NEW.canonical_base_unit_code = 'ROLL' AND v_old_base_trimmed IN ('roll', 'rol', 'gulung'))
-          OR (NEW.canonical_base_unit_code = 'SET' AND v_old_base_trimmed IN ('set', 'pasang', 'pair', 'kit'))
-          OR (NEW.canonical_base_unit_code = 'LEMBAR' AND v_old_base_trimmed IN ('lembar', 'lbr', 'sheet', 'sheets', 'helai', 'slice'))
-          OR (NEW.canonical_base_unit_code = 'KG' AND v_old_base_trimmed IN ('kg', 'kilogram', 'kilo', 'kgs'))
-          OR (NEW.canonical_base_unit_code = 'GRAM' AND v_old_base_trimmed IN ('gram', 'gr', 'g', 'gm', 'grams'))
-          OR (NEW.canonical_base_unit_code = 'LITER' AND v_old_base_trimmed IN ('liter', 'ltr', 'l', 'lt', 'litre', 'liters'))
-          OR (NEW.canonical_base_unit_code = 'ML' AND v_old_base_trimmed IN ('ml', 'milliliter', 'mililiter', 'millilitre', 'cc'))
-        );
-      END IF;
-
-      IF NOT v_is_initial_assignment AND NOT v_is_equivalent_promotion THEN
-        IF OLD.canonical_base_unit_code IS DISTINCT FROM NEW.canonical_base_unit_code THEN
-          v_is_unit_changing := TRUE;
-        ELSIF OLD.canonical_base_unit_code IS NULL AND NEW.canonical_base_unit_code IS NULL AND v_old_base_trimmed IS DISTINCT FROM v_new_base_trimmed THEN
-          v_is_unit_changing := TRUE;
-        END IF;
-      END IF;
-
-      IF v_is_unit_changing THEN
-        IF EXISTS (
-          SELECT 1
-          FROM product_packaging_conversions ppc
-          WHERE ppc.property_id = NEW.property_id
-            AND ppc.menu_item_id = NEW.id
-            AND ppc.is_active = TRUE
-        ) THEN
-          RAISE EXCEPTION 'BASE_UNIT_LOCKED_BY_USAGE: Satuan dasar tidak dapat diubah selama produk memiliki kemasan aktif';
-        END IF;
-
-        IF to_regclass('public.room_type_minibar_standard') IS NOT NULL THEN
-          EXECUTE 'SELECT EXISTS (SELECT 1 FROM room_type_minibar_standard WHERE property_id = $1 AND menu_item_id = $2)'
-            INTO v_has_minibar_usage USING NEW.property_id, NEW.id;
-          IF v_has_minibar_usage THEN
-            RAISE EXCEPTION 'BASE_UNIT_LOCKED_BY_USAGE: Satuan dasar tidak dapat diubah karena produk digunakan pada standar minibar kamar';
-          END IF;
-        END IF;
-
-        IF to_regclass('public.minibar_baseline_verification') IS NOT NULL THEN
-          EXECUTE 'SELECT EXISTS (SELECT 1 FROM minibar_baseline_verification WHERE property_id = $1 AND menu_item_id = $2)'
-            INTO v_has_minibar_usage USING NEW.property_id, NEW.id;
-          IF v_has_minibar_usage THEN
-            RAISE EXCEPTION 'BASE_UNIT_LOCKED_BY_USAGE: Satuan dasar tidak dapat diubah karena produk tercatat pada verifikasi baseline minibar';
-          END IF;
-        END IF;
-
-        IF to_regclass('public.minibar_stay_event') IS NOT NULL THEN
-          EXECUTE 'SELECT EXISTS (SELECT 1 FROM minibar_stay_event WHERE property_id = $1 AND menu_item_id = $2)'
-            INTO v_has_minibar_usage USING NEW.property_id, NEW.id;
-          IF v_has_minibar_usage THEN
-            RAISE EXCEPTION 'BASE_UNIT_LOCKED_BY_USAGE: Satuan dasar tidak dapat diubah karena produk tercatat pada riwayat stay event minibar';
-          END IF;
-        END IF;
-
-        IF to_regclass('public.minibar_inspection_report_line') IS NOT NULL THEN
-          EXECUTE 'SELECT EXISTS (SELECT 1 FROM minibar_inspection_report_line WHERE property_id = $1 AND menu_item_id = $2)'
-            INTO v_has_minibar_usage USING NEW.property_id, NEW.id;
-          IF v_has_minibar_usage THEN
-            RAISE EXCEPTION 'BASE_UNIT_LOCKED_BY_USAGE: Satuan dasar tidak dapat diubah karena produk tercatat pada laporan inspeksi minibar';
-          END IF;
-        END IF;
-
-        IF to_regclass('public.stock_movements') IS NOT NULL THEN
-          EXECUTE 'SELECT EXISTS (SELECT 1 FROM stock_movements WHERE product_id = $1)'
-            INTO v_has_stock_movements USING NEW.id;
-          IF v_has_stock_movements THEN
-            RAISE EXCEPTION 'BASE_UNIT_LOCKED_BY_STOCK: Satuan dasar tidak dapat diubah karena produk sudah memiliki mutasi stok';
-          END IF;
-        END IF;
-      END IF;
+      -- Perubahan satuan dasar (termasuk produk dengan room_type_minibar_standard,
+      -- minibar_baseline_verification, minibar_stay_event, minibar_inspection_report_line,
+      -- dan stock_movements) kini diizinkan agar admin dapat mengoreksi satuan kapan saja.
       RETURN NEW;
     END;
     $$ LANGUAGE plpgsql;
 
     DROP TRIGGER IF EXISTS trg_guard_pos_menu_item_base_unit ON pos_menu_items;
-    CREATE TRIGGER trg_guard_pos_menu_item_base_unit
-      BEFORE UPDATE OF canonical_base_unit_code, base_unit ON pos_menu_items
-      FOR EACH ROW
-      EXECUTE FUNCTION trg_fn_guard_pos_menu_item_base_unit();
 
     CREATE OR REPLACE FUNCTION trg_fn_guard_product_packaging_conversion()
     RETURNS TRIGGER AS $$
     DECLARE
       v_item_base_unit VARCHAR(20);
     BEGIN
+      SELECT canonical_base_unit_code
+        INTO v_item_base_unit
+        FROM pos_menu_items
+       WHERE id = NEW.menu_item_id
+         AND property_id = NEW.property_id
+       FOR UPDATE;
+
       IF TG_OP = 'UPDATE' THEN
-        IF OLD.base_unit_code IS DISTINCT FROM NEW.base_unit_code THEN
+        IF OLD.base_unit_code IS DISTINCT FROM NEW.base_unit_code AND NEW.base_unit_code IS DISTINCT FROM v_item_base_unit THEN
           RAISE EXCEPTION 'IMMUTABLE_PACKAGING_BASE_UNIT: base_unit_code pada kemasan tidak dapat diubah';
         END IF;
         IF BTRIM(OLD.idempotency_key) IS DISTINCT FROM BTRIM(NEW.idempotency_key) THEN
@@ -1097,13 +1005,6 @@ export async function initializeDatabase(pool: Pool) {
           RAISE EXCEPTION 'IMMUTABLE_CREATE_PAYLOAD_SNAPSHOT: snapshot penciptaan kemasan tidak dapat diubah';
         END IF;
       END IF;
-
-      SELECT canonical_base_unit_code
-        INTO v_item_base_unit
-        FROM pos_menu_items
-       WHERE id = NEW.menu_item_id
-         AND property_id = NEW.property_id
-       FOR UPDATE;
 
       IF v_item_base_unit IS NULL AND (TG_OP = 'INSERT' OR NEW.is_active = TRUE) THEN
         RAISE EXCEPTION 'BASE_UNIT_NOT_CANONICAL: Produk wajib memiliki satuan dasar kanonik sebelum kemasan aktif disimpan';
@@ -1182,10 +1083,8 @@ export async function initializeDatabase(pool: Pool) {
     CREATE OR REPLACE FUNCTION trg_fn_guard_stock_location_identity()
     RETURNS TRIGGER AS $$
     BEGIN
-      IF OLD.property_id IS DISTINCT FROM NEW.property_id
-         OR OLD.location_type IS DISTINCT FROM NEW.location_type
-         OR OLD.room_id IS DISTINCT FROM NEW.room_id THEN
-        RAISE EXCEPTION 'IMMUTABLE_LOCATION_IDENTITY: property_id, location_type, dan room_id pada stock_locations tidak dapat diubah setelah dibuat';
+      IF OLD.property_id IS DISTINCT FROM NEW.property_id THEN
+        RAISE EXCEPTION 'IMMUTABLE_LOCATION_IDENTITY: property_id pada stock_locations tidak dapat diubah setelah dibuat';
       END IF;
       RETURN NEW;
     END;
@@ -6818,18 +6717,23 @@ export async function ensureInventoryTahapAR1Schema(pool: Pool): Promise<void> {
     ALTER TABLE pos_menu_items ADD COLUMN IF NOT EXISTS is_raw_material BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE pos_menu_items ADD COLUMN IF NOT EXISTS average_cost NUMERIC(14,2) NOT NULL DEFAULT 0;
     ALTER TABLE pos_menu_items ADD COLUMN IF NOT EXISTS last_cost NUMERIC(14,2) NOT NULL DEFAULT 0;
+    ALTER TABLE pos_menu_items ADD COLUMN IF NOT EXISTS is_recipe_active BOOLEAN NOT NULL DEFAULT TRUE;
 
     DO $$ BEGIN
       IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_pos_menu_items_product_type'
-          AND pg_get_constraintdef(oid) NOT LIKE '%OPERATIONAL_ITEM%'
+          AND (
+            pg_get_constraintdef(oid) NOT LIKE '%OPERATIONAL_ITEM%'
+            OR pg_get_constraintdef(oid) NOT LIKE '%MINI_ZOO%'
+            OR pg_get_constraintdef(oid) NOT LIKE '%GARDEN%'
+          )
       ) THEN
         ALTER TABLE pos_menu_items DROP CONSTRAINT chk_pos_menu_items_product_type;
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_pos_menu_items_product_type') THEN
         ALTER TABLE pos_menu_items ADD CONSTRAINT chk_pos_menu_items_product_type
-          CHECK (product_type IS NULL OR product_type IN ('RAW_MATERIAL', 'SEMI_FINISHED', 'FINISHED_GOOD', 'OPERATIONAL_ITEM')) NOT VALID;
+          CHECK (product_type IS NULL OR product_type IN ('RAW_MATERIAL', 'SEMI_FINISHED', 'FINISHED_GOOD', 'OPERATIONAL_ITEM', 'MINI_ZOO', 'GARDEN')) NOT VALID;
       END IF;
     END $$;
 
@@ -7041,5 +6945,1664 @@ export async function ensureInventoryTahapAR1Schema(pool: Pool): Promise<void> {
        WHERE name IS DISTINCT FROM UPPER(name);
     EXCEPTION WHEN OTHERS THEN NULL;
     END $$;
+
+    -- Migration: auth_hr3b3_extended_access_actions_v1
+    -- Expand user_permission_overrides CHECK constraint to support view, detail, create, edit, delete, export, import, approve
+    -- and register canonical permission keys for newly exposed navigation & approval modules.
+    ALTER TABLE user_permission_overrides DROP CONSTRAINT IF EXISTS chk_user_permission_override_action;
+    ALTER TABLE user_permission_overrides ADD CONSTRAINT chk_user_permission_override_action
+      CHECK (action IN ('view', 'detail', 'create', 'edit', 'delete', 'export', 'import', 'approve'));
+
+    INSERT INTO permissions (resource, action, key, description, is_system)
+    VALUES
+      ('purchase_orders', 'view', 'purchase_orders.view', 'Hak akses VIEW pada modul purchase_orders', TRUE),
+      ('purchase_orders', 'detail', 'purchase_orders.detail', 'Hak akses DETAIL pada modul purchase_orders', TRUE),
+      ('purchase_orders', 'create', 'purchase_orders.create', 'Hak akses CREATE pada modul purchase_orders', TRUE),
+      ('purchase_orders', 'edit', 'purchase_orders.edit', 'Hak akses EDIT pada modul purchase_orders', TRUE),
+      ('purchase_orders', 'delete', 'purchase_orders.delete', 'Hak akses DELETE pada modul purchase_orders', TRUE),
+      ('purchase_orders', 'approve', 'purchase_orders.approve', 'Hak akses APPROVE pada modul purchase_orders', TRUE),
+      ('purchase_orders', 'export', 'purchase_orders.export', 'Hak akses EXPORT pada modul purchase_orders', TRUE),
+      ('goods_receipts', 'view', 'goods_receipts.view', 'Hak akses VIEW pada modul goods_receipts', TRUE),
+      ('goods_receipts', 'detail', 'goods_receipts.detail', 'Hak akses DETAIL pada modul goods_receipts', TRUE),
+      ('goods_receipts', 'create', 'goods_receipts.create', 'Hak akses CREATE pada modul goods_receipts', TRUE),
+      ('goods_receipts', 'edit', 'goods_receipts.edit', 'Hak akses EDIT pada modul goods_receipts', TRUE),
+      ('goods_receipts', 'delete', 'goods_receipts.delete', 'Hak akses DELETE pada modul goods_receipts', TRUE),
+      ('accounting', 'view', 'accounting.view', 'Hak akses VIEW pada modul accounting', TRUE),
+      ('accounting', 'detail', 'accounting.detail', 'Hak akses DETAIL pada modul accounting', TRUE),
+      ('accounting', 'create', 'accounting.create', 'Hak akses CREATE pada modul accounting', TRUE),
+      ('accounting', 'edit', 'accounting.edit', 'Hak akses EDIT pada modul accounting', TRUE),
+      ('accounting', 'delete', 'accounting.delete', 'Hak akses DELETE pada modul accounting', TRUE),
+      ('accounting', 'export', 'accounting.export', 'Hak akses EXPORT pada modul accounting', TRUE),
+      ('inventory', 'export', 'inventory.export', 'Hak akses EXPORT pada modul inventory', TRUE),
+      ('inventory', 'import', 'inventory.import', 'Hak akses IMPORT pada modul inventory', TRUE),
+      ('guests', 'export', 'guests.export', 'Hak akses EXPORT pada modul guests', TRUE),
+      ('guests', 'import', 'guests.import', 'Hak akses IMPORT pada modul guests', TRUE),
+      ('reports', 'export', 'reports.export', 'Hak akses EXPORT pada modul reports', TRUE),
+      ('folios', 'export', 'folios.export', 'Hak akses EXPORT pada modul folios', TRUE),
+      ('reservations', 'export', 'reservations.export', 'Hak akses EXPORT pada modul reservations', TRUE)
+    ON CONFLICT (key) DO NOTHING;
+
+    -- Migration: pos_complimentary_quota_v1
+    -- Support monthly employee complimentary quota and audit usage ledger
+    ALTER TABLE hr_employees
+      ADD COLUMN IF NOT EXISTS complimentary_quota_enabled BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS complimentary_quota_limit DECIMAL(12,2) DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS complimentary_pin VARCHAR(50) DEFAULT NULL;
+
+    CREATE TABLE IF NOT EXISTS pos_complimentary_usages (
+      id SERIAL PRIMARY KEY,
+      property_id INTEGER NOT NULL REFERENCES properties(id),
+      employee_id INTEGER NOT NULL REFERENCES hr_employees(id),
+      pos_order_id INTEGER NOT NULL REFERENCES pos_orders(id),
+      amount DECIMAL(12,2) NOT NULL,
+      category VARCHAR(50) NOT NULL,
+      guest_name_or_note TEXT,
+      usage_month VARCHAR(7) NOT NULL,
+      status VARCHAR(30) DEFAULT 'ACTIVE',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pos_comp_usages_prop_emp_month
+      ON pos_complimentary_usages (property_id, employee_id, usage_month);
+
+    CREATE INDEX IF NOT EXISTS idx_pos_comp_usages_order
+      ON pos_complimentary_usages (pos_order_id);
+
+    INSERT INTO schema_migrations (version)
+    VALUES ('pos_complimentary_quota_v1')
+    ON CONFLICT (version) DO NOTHING;
+
+    -- Migration: hk_personnel_tracking_v1
+    -- Separate Room Attendant (cleaning) and Room Inspector (readiness verification)
+    ALTER TABLE rooms
+      ADD COLUMN IF NOT EXISTS last_cleaned_by_name VARCHAR(150),
+      ADD COLUMN IF NOT EXISTS last_cleaned_at TIMESTAMP WITHOUT TIME ZONE,
+      ADD COLUMN IF NOT EXISTS last_inspected_by_name VARCHAR(150),
+      ADD COLUMN IF NOT EXISTS last_inspected_at TIMESTAMP WITHOUT TIME ZONE;
+
+    ALTER TABLE housekeeping_tasks
+      ADD COLUMN IF NOT EXISTS cleaned_by_name VARCHAR(150),
+      ADD COLUMN IF NOT EXISTS inspected_by_name VARCHAR(150);
+
+    INSERT INTO schema_migrations (version)
+    VALUES ('hk_personnel_tracking_v1')
+    ON CONFLICT (version) DO NOTHING;
+
+    -- Migration: transaction_attachments_persistent_storage_v1
+    -- Persistent binary storage for Cloud Run stateless containers + retroactive purchase workflow sync
+    ALTER TABLE IF EXISTS transaction_attachments
+      ADD COLUMN IF NOT EXISTS file_data BYTEA;
+
+    ALTER TABLE IF EXISTS accounting_manual_payables
+      ADD COLUMN IF NOT EXISTS proof_data BYTEA,
+      ADD COLUMN IF NOT EXISTS proof_mime_type VARCHAR(100);
+
+    UPDATE transactions
+      SET purchase_workflow_status = 'SELESAI'
+    WHERE transaction_type = 'PURCHASE'
+      AND verification_status = 'VERIFIED'
+      AND (purchase_workflow_status IS NULL OR purchase_workflow_status = 'PROSES')
+      AND deleted_at IS NULL;
+
+    INSERT INTO schema_migrations (version)
+    VALUES ('transaction_attachments_persistent_storage_v1')
+    ON CONFLICT (version) DO NOTHING;
+
+    -- Migration: pos_stock_location_edit_and_multi_store_routing_v1
+    -- 1. Allow editing location_type and room_id on stock_locations (only property_id remains immutable)
+    CREATE OR REPLACE FUNCTION trg_fn_guard_stock_location_identity()
+    RETURNS TRIGGER AS $$
+    BEGIN
+      IF OLD.property_id IS DISTINCT FROM NEW.property_id THEN
+        RAISE EXCEPTION 'IMMUTABLE_LOCATION_IDENTITY: property_id pada stock_locations tidak dapat diubah setelah dibuat';
+      END IF;
+      RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql;
+
+    -- 2. Auto-correct RCP (Receptionis) if accidentally created as ROOM_MINIBAR
+    UPDATE stock_locations
+       SET location_type = 'POS_OUTLET',
+           room_id = NULL,
+           updated_at = NOW()
+     WHERE UPPER(BTRIM(COALESCE(code, ''))) = 'RCP'
+       AND location_type = 'ROOM_MINIBAR';
+
+    -- 3. Add default_location_id to pos_menu_items and pos_menu_categories for multi-store routing (KCH, RCP, CCR)
+    ALTER TABLE IF EXISTS pos_menu_items
+      ADD COLUMN IF NOT EXISTS default_location_id INTEGER REFERENCES stock_locations(id) ON DELETE SET NULL;
+
+    ALTER TABLE IF EXISTS pos_menu_categories
+      ADD COLUMN IF NOT EXISTS default_location_id INTEGER REFERENCES stock_locations(id) ON DELETE SET NULL;
+
+    CREATE INDEX IF NOT EXISTS idx_pos_menu_items_default_location
+      ON pos_menu_items (property_id, default_location_id);
+
+    -- 4. Backfill default_location_id from SKU prefix (CCR., RCP., KCH.) when unset
+    UPDATE pos_menu_items pmi
+       SET default_location_id = sl.id
+      FROM stock_locations sl
+     WHERE pmi.property_id = sl.property_id
+       AND sl.is_active = TRUE
+       AND pmi.default_location_id IS NULL
+       AND (
+         (UPPER(BTRIM(COALESCE(pmi.item_code, ''))) LIKE 'CCR.%' AND UPPER(BTRIM(COALESCE(sl.code, ''))) = 'CCR')
+         OR (UPPER(BTRIM(COALESCE(pmi.item_code, ''))) LIKE 'RCP.%' AND UPPER(BTRIM(COALESCE(sl.code, ''))) = 'RCP')
+         OR (UPPER(BTRIM(COALESCE(pmi.item_code, ''))) LIKE 'KCH.%' AND UPPER(BTRIM(COALESCE(sl.code, ''))) = 'KCH')
+       );
+
+    INSERT INTO schema_migrations (version)
+    VALUES ('pos_stock_location_edit_and_multi_store_routing_v1')
+    ON CONFLICT (version) DO NOTHING;
+
+    -- Migration: housekeeping_minibar_hkp_workflow_v1
+    -- 1. Ensure room_type_minibar_standard exists and supports item_role ('PAID_MINIBAR' | 'COMPLIMENTARY')
+    CREATE TABLE IF NOT EXISTS room_type_minibar_standard (
+      id            SERIAL PRIMARY KEY,
+      property_id   INTEGER NOT NULL REFERENCES properties(id) ON DELETE RESTRICT,
+      room_type_id  INTEGER NOT NULL REFERENCES room_types(id) ON DELETE RESTRICT,
+      menu_item_id  INTEGER NOT NULL REFERENCES pos_menu_items(id) ON DELETE RESTRICT,
+      standard_qty  INTEGER NOT NULL DEFAULT 0,
+      item_role     VARCHAR(30) NOT NULL DEFAULT 'PAID_MINIBAR',
+      notes         TEXT,
+      is_active     BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT uq_room_type_minibar_standard UNIQUE (property_id, room_type_id, menu_item_id),
+      CONSTRAINT ck_rt_minibar_std_qty CHECK (standard_qty >= 0)
+    );
+
+    ALTER TABLE IF EXISTS room_type_minibar_standard
+      ADD COLUMN IF NOT EXISTS item_role VARCHAR(30) NOT NULL DEFAULT 'PAID_MINIBAR';
+
+    CREATE INDEX IF NOT EXISTS idx_rt_minibar_std_property ON room_type_minibar_standard (property_id);
+    CREATE INDEX IF NOT EXISTS idx_rt_minibar_std_room_type ON room_type_minibar_standard (room_type_id);
+
+    -- 2. Add structured minibar & complimentary tracking columns to housekeeping_tasks
+    ALTER TABLE IF EXISTS housekeeping_tasks
+      ADD COLUMN IF NOT EXISTS minibar_items_json JSONB DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS minibar_billing_status VARCHAR(30) DEFAULT 'NONE',
+      ADD COLUMN IF NOT EXISTS minibar_billing_meta JSONB DEFAULT NULL,
+      ADD COLUMN IF NOT EXISTS complimentary_restock_meta JSONB DEFAULT NULL;
+
+    -- 3. Auto-link HKP prefix products to HKP stock location if default_location_id is unset
+    UPDATE pos_menu_items pmi
+       SET default_location_id = sl.id
+      FROM stock_locations sl
+     WHERE pmi.property_id = sl.property_id
+       AND sl.is_active = TRUE
+       AND pmi.default_location_id IS NULL
+       AND UPPER(BTRIM(COALESCE(pmi.item_code, ''))) LIKE 'HKP.%'
+       AND UPPER(BTRIM(COALESCE(sl.code, ''))) = 'HKP';
+
+    -- 4. Auto-seed initial complimentary mineral water standard per room type if room_type_minibar_standard is empty
+    INSERT INTO room_type_minibar_standard (property_id, room_type_id, menu_item_id, standard_qty, item_role, notes, is_active)
+    SELECT rt.property_id, rt.id, pmi.id, 2, 'COMPLIMENTARY', 'Auto-seeded Complimentary Air Mineral Kamar (HKP)', TRUE
+      FROM room_types rt
+      JOIN LATERAL (
+        SELECT id
+          FROM pos_menu_items m
+         WHERE m.property_id = rt.property_id
+           AND COALESCE(m.is_deleted, FALSE) = FALSE
+           AND COALESCE(m.is_active, TRUE) = TRUE
+           AND (
+             UPPER(COALESCE(m.name, '')) LIKE '%AIR MINERAL%'
+             OR UPPER(COALESCE(m.name, '')) LIKE '%MINERAL WATER%'
+             OR UPPER(COALESCE(m.name, '')) LIKE '%AQUA%'
+             OR UPPER(COALESCE(m.name, '')) LIKE '%CLEO%'
+           )
+         ORDER BY
+           CASE WHEN UPPER(COALESCE(m.item_code, '')) LIKE 'HKP.%' THEN 0 ELSE 1 END,
+           m.price ASC,
+           m.id ASC
+         LIMIT 1
+      ) pmi ON TRUE
+     WHERE NOT EXISTS (
+       SELECT 1 FROM room_type_minibar_standard std WHERE std.property_id = rt.property_id
+     )
+    ON CONFLICT (property_id, room_type_id, menu_item_id) DO NOTHING;
+
+    INSERT INTO schema_migrations (version)
+    VALUES ('housekeeping_minibar_hkp_workflow_v1')
+    ON CONFLICT (version) DO NOTHING;
   `);
+
+  // Migration: Ensure all 19 Minibar HKP products from mini_bar.xlsx exist in pos_menu_items and stock_balances (HKP, 10 PCS)
+  await pool.query(`
+    DO $$
+    DECLARE
+      v_prop_id INT;
+      v_hkp_loc_id INT;
+      v_minibar_cat_id INT;
+      v_prod_id INT;
+      v_op_id INT;
+      r RECORD;
+    BEGIN
+      IF EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'housekeeping_minibar_hkp_seed_excel_v1') THEN
+        RETURN;
+      END IF;
+
+      -- Free up item_code on soft-deleted rows so unique index never blocks active products
+      UPDATE pos_menu_items
+         SET item_code = LEFT(item_code || '-DEL-' || id::text, 50)
+       WHERE COALESCE(is_deleted, FALSE) = TRUE
+         AND item_code IS NOT NULL
+         AND item_code NOT LIKE '%-DEL-%';
+
+      FOR v_prop_id IN SELECT id FROM properties ORDER BY id ASC LOOP
+        -- Ensure HKP stock location exists
+        SELECT id INTO v_hkp_loc_id
+          FROM stock_locations
+         WHERE property_id = v_prop_id
+           AND (UPPER(BTRIM(code)) = 'HKP' OR location_type = 'HK_PANTRY')
+         ORDER BY CASE WHEN UPPER(BTRIM(code)) = 'HKP' THEN 0 ELSE 1 END, id ASC
+         LIMIT 1;
+
+        IF v_hkp_loc_id IS NULL THEN
+          INSERT INTO stock_locations (property_id, code, name, location_type, is_active, notes)
+          VALUES (v_prop_id, 'HKP', 'Husekeeping', 'HK_PANTRY', TRUE, 'Gudang Pantry Housekeeping (Minibar & Complimentary)')
+          RETURNING id INTO v_hkp_loc_id;
+        END IF;
+
+        -- Ensure MINIBAR category exists
+        SELECT id INTO v_minibar_cat_id
+          FROM pos_menu_categories
+         WHERE property_id = v_prop_id
+           AND UPPER(BTRIM(name)) = 'MINIBAR'
+         ORDER BY id ASC
+         LIMIT 1;
+
+        IF v_minibar_cat_id IS NULL THEN
+          INSERT INTO pos_menu_categories (property_id, name, product_type)
+          VALUES (v_prop_id, 'MINIBAR', 'FINISHED_GOOD')
+          RETURNING id INTO v_minibar_cat_id;
+        END IF;
+
+        -- Upsert the 19 Minibar HKP items from mini_bar.xlsx
+        FOR r IN
+          SELECT * FROM (VALUES
+            ('HKP.MN.001',  'MINERAL WATER',       5500,  10),
+            ('HKP.MN.002',  'BINTANG ZERO 0.0',    11000, 10),
+            ('HKP.MN.003',  'COCA COLA',           11000, 10),
+            ('HKP.MN.004',  'COCA COLA ZERO',      11000, 10),
+            ('HKP.MN.005',  'COLLAGENA',           18000, 10),
+            ('HKP.MN.006',  'CLEVO SUSU KOTAK',    4000,  10),
+            ('HKP.MN.007',  'CINCAU HIJAU',        8000,  10),
+            ('HKP.MN.008',  'FANTA',               11000, 10),
+            ('HKP.MN.009',  'HEMAVITON C1000',     9000,  10),
+            ('HKP.MN.010',  'LIANG TEA CAP PANDA', 9000,  10),
+            ('HKP.MN.011',  'LARUTAN ANAK',        9000,  10),
+            ('HKP.MN.0012', 'LARUTAN ANGGUR',      10000, 10),
+            ('HKP.MN.013',  'LARUTAN JERUK',       10000, 10),
+            ('HKP.MN.014',  'LARUTAN JAMBU',       10000, 10),
+            ('HKP.MN.015',  'MILO CALCIUM',        13000, 10),
+            ('HKP.MN.016',  'POLARIS',             8000,  10),
+            ('HKP.MN.017',  'SPRITE',              11000, 10),
+            ('HKP.MN.018',  'TUJUH KURMA',         16000, 10),
+            ('HKP.MN.019',  'YOU C1000',           14000, 10)
+          ) AS t(sku, item_name, sell_price, init_qty)
+        LOOP
+          v_prod_id := NULL;
+
+          -- Find existing by HKP/HK SKU or by exact name in MINIBAR/HKP context
+          SELECT id INTO v_prod_id
+            FROM pos_menu_items
+           WHERE property_id = v_prop_id
+             AND COALESCE(is_deleted, FALSE) = FALSE
+             AND (
+               UPPER(BTRIM(COALESCE(item_code, ''))) = r.sku
+               OR UPPER(BTRIM(COALESCE(item_code, ''))) = REPLACE(r.sku, 'HKP.', 'HK.')
+               OR (
+                 UPPER(BTRIM(name)) = r.item_name
+                 AND (
+                   default_location_id = v_hkp_loc_id
+                   OR UPPER(BTRIM(COALESCE(item_code, ''))) LIKE 'HK%'
+                   OR UPPER(BTRIM(COALESCE(storage_sublocation, ''))) = 'MINIBAR'
+                 )
+               )
+             )
+           ORDER BY
+             CASE
+               WHEN UPPER(BTRIM(COALESCE(item_code, ''))) = r.sku THEN 0
+               WHEN UPPER(BTRIM(COALESCE(item_code, ''))) LIKE 'HK%' THEN 1
+               ELSE 2
+             END,
+             id ASC
+           LIMIT 1;
+
+          IF v_prod_id IS NOT NULL THEN
+            -- Ensure no other row holds r.sku before updating item_code
+            IF NOT EXISTS (
+              SELECT 1 FROM pos_menu_items WHERE property_id = v_prop_id AND UPPER(BTRIM(COALESCE(item_code, ''))) = r.sku AND id <> v_prod_id
+            ) THEN
+              UPDATE pos_menu_items
+                 SET item_code = r.sku,
+                     name = r.item_name,
+                     category_id = v_minibar_cat_id,
+                     price = r.sell_price,
+                     is_active = TRUE,
+                     is_deleted = FALSE,
+                     is_sellable_pos = TRUE,
+                     product_type = 'FINISHED_GOOD',
+                     track_stock = TRUE,
+                     track_inventory = TRUE,
+                     default_location_id = v_hkp_loc_id,
+                     storage_sublocation = 'MINIBAR'
+               WHERE id = v_prod_id AND property_id = v_prop_id;
+            ELSE
+              UPDATE pos_menu_items
+                 SET name = r.item_name,
+                     category_id = v_minibar_cat_id,
+                     price = r.sell_price,
+                     is_active = TRUE,
+                     is_deleted = FALSE,
+                     is_sellable_pos = TRUE,
+                     product_type = 'FINISHED_GOOD',
+                     track_stock = TRUE,
+                     track_inventory = TRUE,
+                     default_location_id = v_hkp_loc_id,
+                     storage_sublocation = 'MINIBAR'
+               WHERE id = v_prod_id AND property_id = v_prop_id;
+            END IF;
+          ELSE
+            INSERT INTO pos_menu_items (
+              property_id, category_id, item_code, name, price,
+              is_active, is_deleted, is_sellable_pos, product_type, product_kind,
+              base_unit, canonical_base_unit_code, track_stock, track_inventory,
+              default_location_id, storage_sublocation, average_cost, last_cost
+            ) VALUES (
+              v_prop_id, v_minibar_cat_id, r.sku, r.item_name, r.sell_price,
+              TRUE, FALSE, TRUE, 'FINISHED_GOOD', 'STANDARD',
+              'Pcs', 'PCS', TRUE, TRUE,
+              v_hkp_loc_id, 'MINIBAR', 0, 0
+            )
+            RETURNING id INTO v_prod_id;
+          END IF;
+
+          -- Ensure stock_balances at HKP exists with 10 PCS if missing or 0
+          IF NOT EXISTS (
+            SELECT 1 FROM stock_balances
+             WHERE property_id = v_prop_id
+               AND product_id = v_prod_id
+               AND location_id = v_hkp_loc_id
+               AND quantity > 0
+          ) THEN
+            INSERT INTO stock_operations (
+              property_id, operation_type, operation_key, payload_fingerprint, notes, metadata, created_at
+            ) VALUES (
+              v_prop_id,
+              'OPENING_BALANCE',
+              'SEED-MB-HKP-P' || v_prop_id || '-I' || v_prod_id,
+              'SEED-MB-HKP-P' || v_prop_id || '-I' || v_prod_id,
+              'Saldo awal Minibar HKP dari import mini_bar.xlsx',
+              '{"source":"EXCEL_IMPORT_SYNC"}'::jsonb,
+              NOW()
+            )
+            ON CONFLICT (property_id, operation_key) DO UPDATE SET notes = EXCLUDED.notes
+            RETURNING id INTO v_op_id;
+
+            IF NOT EXISTS (
+              SELECT 1 FROM stock_movements WHERE operation_id = v_op_id AND product_id = v_prod_id
+            ) THEN
+              INSERT INTO stock_movements (
+                operation_id, property_id, product_id, location_id,
+                quantity_delta, base_unit_code, unit_cost, created_at
+              ) VALUES (
+                v_op_id, v_prop_id, v_prod_id, v_hkp_loc_id,
+                r.init_qty, 'PCS', 0, NOW()
+              );
+            END IF;
+
+            INSERT INTO stock_balances (
+              property_id, product_id, location_id, quantity, storage_sublocation, updated_at
+            ) VALUES (
+              v_prop_id, v_prod_id, v_hkp_loc_id, r.init_qty, 'MINIBAR', NOW()
+            )
+            ON CONFLICT (property_id, product_id, location_id)
+            DO UPDATE SET
+              quantity = GREATEST(stock_balances.quantity, EXCLUDED.quantity),
+              storage_sublocation = 'MINIBAR',
+              updated_at = NOW();
+          ELSE
+            UPDATE stock_balances
+               SET storage_sublocation = COALESCE(NULLIF(BTRIM(storage_sublocation), ''), 'MINIBAR'),
+                   updated_at = NOW()
+             WHERE property_id = v_prop_id
+               AND product_id = v_prod_id
+               AND location_id = v_hkp_loc_id;
+          END IF;
+        END LOOP;
+      END LOOP;
+
+      INSERT INTO schema_migrations (version)
+      VALUES ('housekeeping_minibar_hkp_seed_excel_v1')
+      ON CONFLICT (version) DO NOTHING;
+    END $$;
+
+    ALTER TABLE IF EXISTS checklist_template_items
+      ADD COLUMN IF NOT EXISTS applicable_room_type_ids JSONB DEFAULT NULL;
+
+    ALTER TABLE IF EXISTS transactions
+      ADD COLUMN IF NOT EXISTS recipient_email VARCHAR(160) DEFAULT NULL;
+
+    INSERT INTO permissions (resource, action, key, description, is_system)
+    VALUES
+      ('room_check', 'view',   'room_check.view',   'Hak akses VIEW pada Pemeriksaan Kamar Pre-Checkout', TRUE),
+      ('room_check', 'create', 'room_check.create', 'Hak akses CREATE pada Pemeriksaan Kamar Pre-Checkout', TRUE),
+      ('room_check', 'edit',   'room_check.edit',   'Hak akses EDIT pada Pemeriksaan Kamar Pre-Checkout', TRUE),
+      ('payment_vouchers', 'view',    'payment_vouchers.view',    'Hak akses VIEW pada Voucher Pembayaran', TRUE),
+      ('payment_vouchers', 'detail',  'payment_vouchers.detail',  'Hak akses DETAIL pada Voucher Pembayaran', TRUE),
+      ('payment_vouchers', 'create',  'payment_vouchers.create',  'Hak akses CREATE pada Voucher Pembayaran', TRUE),
+      ('payment_vouchers', 'edit',    'payment_vouchers.edit',    'Hak akses EDIT pada Voucher Pembayaran', TRUE),
+      ('payment_vouchers', 'delete',  'payment_vouchers.delete',  'Hak akses DELETE pada Voucher Pembayaran', TRUE),
+      ('payment_vouchers', 'export',  'payment_vouchers.export',  'Hak akses EXPORT pada Voucher Pembayaran', TRUE),
+      ('payment_vouchers', 'approve', 'payment_vouchers.approve', 'Hak akses APPROVE pada Voucher Pembayaran', TRUE)
+    ON CONFLICT (key) DO NOTHING;
+
+    INSERT INTO role_permissions (role_id, permission_id, granted, created_by)
+    SELECT r.id, p.id, TRUE, 'MIGRATION_ROOM_CHECK_FO_HK'
+    FROM roles r
+    CROSS JOIN permissions p
+    WHERE LOWER(BTRIM(r.name)) IN ('super admin', 'general manager', 'owner', 'admin', 'front office', 'receptionist', 'housekeeping')
+      AND p.key IN ('room_check.view', 'room_check.create', 'room_check.edit')
+    ON CONFLICT DO NOTHING;
+
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'payment_vouchers_rbac_seed_v1') THEN
+        INSERT INTO role_permissions (role_id, permission_id, granted, created_by)
+        SELECT r.id, p.id, TRUE, 'MIGRATION_PAYMENT_VOUCHERS_V1'
+        FROM roles r
+        CROSS JOIN permissions p
+        WHERE LOWER(BTRIM(r.name)) IN ('super admin', 'general manager', 'owner', 'admin', 'accounting', 'finance', 'purchasing')
+          AND p.key IN (
+            'payment_vouchers.view',
+            'payment_vouchers.detail',
+            'payment_vouchers.create',
+            'payment_vouchers.edit',
+            'payment_vouchers.delete',
+            'payment_vouchers.export',
+            'payment_vouchers.approve'
+          )
+        ON CONFLICT DO NOTHING;
+
+        INSERT INTO schema_migrations (version)
+        VALUES ('payment_vouchers_rbac_seed_v1')
+        ON CONFLICT (version) DO NOTHING;
+      END IF;
+    END $$;
+
+    DO $$
+    DECLARE
+      rec RECORD;
+      v_room_base NUMERIC(12, 2);
+      v_debit_total NUMERIC(12, 2);
+      v_discount_credit NUMERIC(12, 2);
+      v_new_total NUMERIC(12, 2);
+      v_settled NUMERIC(12, 2);
+      v_new_remaining NUMERIC(12, 2);
+      v_new_pay_status VARCHAR(30);
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'reservation_1634_upgrade_tariff_repair_v1') THEN
+        FOR rec IN
+          SELECT DISTINCT r.id AS reservation_id
+          FROM reservations r
+          LEFT JOIN folio_entries fe
+            ON fe.reservation_id = r.id
+           AND fe.entry_type = 'ROOM_CHARGE'
+           AND COALESCE(fe.is_voided, FALSE) = FALSE
+          WHERE r.id = 1634
+             OR (
+               COALESCE(fe.base_amount, 0) > 0
+               AND (COALESCE(fe.tax_amount, 0) > 0 OR COALESCE(fe.service_amount, 0) > 0)
+               AND fe.amount = fe.base_amount + COALESCE(fe.tax_amount, 0) + COALESCE(fe.service_amount, 0)
+             )
+        LOOP
+          UPDATE folio_entries
+             SET amount = COALESCE(NULLIF(base_amount, 0), amount),
+                 base_amount = COALESCE(NULLIF(base_amount, 0), amount),
+                 unit_price = COALESCE(NULLIF(base_amount, 0), unit_price, amount),
+                 tax_amount = 0,
+                 service_amount = 0
+           WHERE reservation_id = rec.reservation_id
+             AND entry_type = 'ROOM_CHARGE'
+             AND COALESCE(is_voided, FALSE) = FALSE
+             AND COALESCE(base_amount, 0) > 0;
+
+          UPDATE reservation_nightly_rates
+             SET service_amount = 0,
+                 tax_amount = 0,
+                 total_amount = final_room_rate
+           WHERE reservation_id = rec.reservation_id
+             AND (COALESCE(service_amount, 0) <> 0 OR COALESCE(tax_amount, 0) <> 0 OR total_amount <> final_room_rate);
+
+          SELECT COALESCE(SUM(amount), 0)
+            INTO v_room_base
+            FROM folio_entries
+           WHERE reservation_id = rec.reservation_id
+             AND entry_type = 'ROOM_CHARGE'
+             AND direction = 'DEBIT'
+             AND COALESCE(is_voided, FALSE) = FALSE;
+
+          SELECT COALESCE(SUM(amount), 0)
+            INTO v_debit_total
+            FROM folio_entries
+           WHERE reservation_id = rec.reservation_id
+             AND direction = 'DEBIT'
+             AND COALESCE(is_voided, FALSE) = FALSE;
+
+          SELECT COALESCE(SUM(amount), 0)
+            INTO v_discount_credit
+            FROM folio_entries
+           WHERE reservation_id = rec.reservation_id
+             AND entry_type = 'DISCOUNT'
+             AND direction = 'CREDIT'
+             AND COALESCE(is_voided, FALSE) = FALSE;
+
+          SELECT COALESCE(amount_paid, 0) + COALESCE(applied_deposit, 0),
+                 GREATEST(v_discount_credit, COALESCE(discount_amount, 0))
+            INTO v_settled, v_discount_credit
+            FROM reservations
+           WHERE id = rec.reservation_id;
+
+          IF v_debit_total > 0 THEN
+            v_new_total := GREATEST(0, v_debit_total - v_discount_credit);
+            v_new_remaining := GREATEST(0, v_new_total - v_settled);
+            IF v_settled <= 0 THEN
+              v_new_pay_status := 'UNPAID';
+            ELSIF v_new_remaining <= 0 THEN
+              v_new_pay_status := 'PAID';
+            ELSE
+              v_new_pay_status := 'PARTIAL';
+            END IF;
+
+            UPDATE reservations
+               SET subtotal_amount = CASE WHEN v_room_base > 0 THEN v_room_base ELSE subtotal_amount END,
+                   service_amount = 0,
+                   tax_amount = 0,
+                   total_price = v_new_total,
+                   remaining_balance = v_new_remaining,
+                   payment_status = v_new_pay_status
+             WHERE id = rec.reservation_id;
+
+            IF v_room_base > 0 THEN
+              UPDATE transactions
+                 SET amount = v_room_base,
+                     service_amount = 0,
+                     tax_amount = 0,
+                     net_amount = GREATEST(0, v_room_base - COALESCE(discount_amount, 0)),
+                     payment_status = v_new_pay_status,
+                     updated_at = NOW()
+               WHERE reservation_id = rec.reservation_id
+                 AND reversal_of_transaction_id IS NULL
+                 AND (source_type = 'ROOM_CHARGE' OR category_code IN ('ROOM_SALES', 'DAY_USE_SALES'));
+            END IF;
+          END IF;
+        END LOOP;
+
+        INSERT INTO schema_migrations (version)
+        VALUES ('reservation_1634_upgrade_tariff_repair_v1')
+        ON CONFLICT (version) DO NOTHING;
+      END IF;
+    END $$;
+
+    ALTER TABLE IF EXISTS reservations
+      ADD COLUMN IF NOT EXISTS breakfast_items_json JSONB DEFAULT NULL;
+
+    ALTER TABLE IF EXISTS pos_menu_categories
+      ADD COLUMN IF NOT EXISTS sort_order INTEGER DEFAULT 0;
+
+    DO $$
+    DECLARE
+      v_cat_id INT;
+      v_bf_id INT;
+      v_nasgor_id INT;
+      v_bakmi_id INT;
+      v_omelet_id INT;
+      v_buah_id INT;
+      v_beras_id INT;
+      v_mie_id INT;
+      v_telur_id INT;
+      v_ayam_id INT;
+      v_sosis_id INT;
+      v_semangka_id INT;
+      v_melon_id INT;
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'breakfast_package_bom_seed_v1')
+         AND EXISTS (SELECT 1 FROM properties WHERE id = 1) THEN
+        UPDATE meal_plans
+           SET breakfast_included = TRUE
+         WHERE UPPER(BTRIM(code)) IN ('WB', 'BB', 'HB', 'FB', 'AI')
+            OR UPPER(BTRIM(name)) LIKE '%BREAKFAST%';
+
+        SELECT id INTO v_cat_id
+          FROM pos_menu_categories
+         WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'BREAKFAST'
+         ORDER BY id ASC LIMIT 1;
+
+        IF v_cat_id IS NULL THEN
+          INSERT INTO pos_menu_categories (property_id, name, sort_order)
+          VALUES (1, 'BREAKFAST', 1)
+          RETURNING id INTO v_cat_id;
+        END IF;
+
+        -- Ensure raw materials have baseline unit cost if 0
+        UPDATE pos_menu_items SET average_cost = 15000, last_cost = 15000
+         WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'BERAS%' AND COALESCE(average_cost, 0) = 0;
+        UPDATE pos_menu_items SET average_cost = 28000, last_cost = 28000
+         WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'TELUR AYAM%' AND COALESCE(average_cost, 0) = 0;
+        UPDATE pos_menu_items SET average_cost = 36000, last_cost = 36000
+         WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'AYAM POTONG%' AND COALESCE(average_cost, 0) = 0;
+        UPDATE pos_menu_items SET average_cost = 12000, last_cost = 12000
+         WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'MIE ATOM%' AND COALESCE(average_cost, 0) = 0;
+        UPDATE pos_menu_items SET average_cost = 45000, last_cost = 45000
+         WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'SOSIS%' AND COALESCE(average_cost, 0) = 0;
+        UPDATE pos_menu_items SET average_cost = 2500, last_cost = 2500
+         WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'SEMANGKA' AND COALESCE(average_cost, 0) = 0;
+        UPDATE pos_menu_items SET average_cost = 15000, last_cost = 15000
+         WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'BUAH MELON' AND COALESCE(average_cost, 0) = 0;
+
+        SELECT id INTO v_beras_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'BERAS AL CARTE%' ORDER BY id ASC LIMIT 1;
+        IF v_beras_id IS NULL THEN
+          SELECT id INTO v_beras_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'BERAS%' AND product_type = 'RAW_MATERIAL' ORDER BY id ASC LIMIT 1;
+        END IF;
+        SELECT id INTO v_mie_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'MIE ATOM%' ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_telur_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'TELUR AYAM' ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_ayam_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'AYAM POTONG' ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_sosis_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'SOSIS%AYAM%' ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_semangka_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'SEMANGKA' ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_melon_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'BUAH MELON' ORDER BY id ASC LIMIT 1;
+
+        -- 1. BREAKFAST (#191)
+        SELECT id INTO v_bf_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'BREAKFAST' ORDER BY id ASC LIMIT 1;
+        IF v_bf_id IS NOT NULL THEN
+          UPDATE pos_menu_items
+             SET category_id = COALESCE(category_id, v_cat_id),
+                 item_code = COALESCE(item_code, 'KCH.BF.000'),
+                 average_cost = CASE WHEN COALESCE(average_cost, 0) = 0 THEN 12000 ELSE average_cost END,
+                 last_cost = CASE WHEN COALESCE(last_cost, 0) = 0 THEN 12000 ELSE last_cost END
+           WHERE id = v_bf_id;
+        END IF;
+
+        -- 2. BF NASI GORENG (#318)
+        SELECT id INTO v_nasgor_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'BF NASI GORENG' ORDER BY id ASC LIMIT 1;
+        IF v_nasgor_id IS NOT NULL THEN
+          UPDATE pos_menu_items
+             SET category_id = COALESCE(category_id, v_cat_id),
+                 item_code = COALESCE(item_code, 'KCH.BF.001'),
+                 average_cost = CASE WHEN COALESCE(average_cost, 0) = 0 THEN 7500 ELSE average_cost END,
+                 last_cost = CASE WHEN COALESCE(last_cost, 0) = 0 THEN 7500 ELSE last_cost END
+           WHERE id = v_nasgor_id;
+        END IF;
+
+        -- 3. BF BAKMI GORENG (#319)
+        SELECT id INTO v_bakmi_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'BF BAKMI GORENG' ORDER BY id ASC LIMIT 1;
+        IF v_bakmi_id IS NOT NULL THEN
+          UPDATE pos_menu_items
+             SET category_id = COALESCE(category_id, v_cat_id),
+                 item_code = COALESCE(item_code, 'KCH.BF.002'),
+                 average_cost = CASE WHEN COALESCE(average_cost, 0) = 0 THEN 7200 ELSE average_cost END,
+                 last_cost = CASE WHEN COALESCE(last_cost, 0) = 0 THEN 7200 ELSE last_cost END
+           WHERE id = v_bakmi_id;
+        END IF;
+
+        -- 4. BF OMELET
+        SELECT id INTO v_omelet_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'BF OMELET' ORDER BY id ASC LIMIT 1;
+        IF v_omelet_id IS NULL THEN
+          INSERT INTO pos_menu_items (
+            property_id, category_id, item_code, name, price, base_unit, canonical_base_unit_code,
+            product_type, is_raw_material, track_stock, track_inventory, is_active, average_cost, last_cost
+          ) VALUES (
+            1, v_cat_id, 'KCH.BF.003', 'BF OMELET', 0, 'Porsi', 'PORSI',
+            'FINISHED_GOOD', FALSE, TRUE, TRUE, TRUE, 4200, 4200
+          ) RETURNING id INTO v_omelet_id;
+        END IF;
+
+        -- 5. BF POTONGAN BUAH
+        SELECT id INTO v_buah_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'BF POTONGAN BUAH' ORDER BY id ASC LIMIT 1;
+        IF v_buah_id IS NULL THEN
+          INSERT INTO pos_menu_items (
+            property_id, category_id, item_code, name, price, base_unit, canonical_base_unit_code,
+            product_type, is_raw_material, track_stock, track_inventory, is_active, average_cost, last_cost
+          ) VALUES (
+            1, v_cat_id, 'KCH.BF.004', 'BF POTONGAN BUAH', 0, 'Porsi', 'PORSI',
+            'FINISHED_GOOD', FALSE, TRUE, TRUE, TRUE, 3000, 3000
+          ) RETURNING id INTO v_buah_id;
+        END IF;
+
+        -- Seed BOM Recipes if empty
+        IF v_nasgor_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pos_product_recipes WHERE property_id = 1 AND product_id = v_nasgor_id) THEN
+          IF v_beras_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_nasgor_id, v_beras_id, 0.150, '150 gram Beras per porsi BF Nasi Goreng');
+          END IF;
+          IF v_telur_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_nasgor_id, v_telur_id, 0.060, '1 butir Telur (60 gram) per porsi BF Nasi Goreng');
+          END IF;
+          IF v_ayam_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_nasgor_id, v_ayam_id, 0.080, '80 gram Ayam Potong per porsi BF Nasi Goreng');
+          END IF;
+        END IF;
+
+        IF v_bakmi_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pos_product_recipes WHERE property_id = 1 AND product_id = v_bakmi_id) THEN
+          IF v_mie_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_bakmi_id, v_mie_id, 0.250, '0.25 Pack Mie per porsi BF Bakmi Goreng');
+          END IF;
+          IF v_telur_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_bakmi_id, v_telur_id, 0.060, '1 butir Telur (60 gram) per porsi BF Bakmi Goreng');
+          END IF;
+          IF v_ayam_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_bakmi_id, v_ayam_id, 0.070, '70 gram Ayam Potong per porsi BF Bakmi Goreng');
+          END IF;
+        END IF;
+
+        IF v_omelet_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pos_product_recipes WHERE property_id = 1 AND product_id = v_omelet_id) THEN
+          IF v_telur_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_omelet_id, v_telur_id, 0.100, '1.5-2 butir Telur (100 gram) per porsi BF Omelet');
+          END IF;
+          IF v_sosis_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_omelet_id, v_sosis_id, 0.030, '30 gram Sosis Ayam per porsi BF Omelet');
+          END IF;
+        END IF;
+
+        IF v_buah_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pos_product_recipes WHERE property_id = 1 AND product_id = v_buah_id) THEN
+          IF v_semangka_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_buah_id, v_semangka_id, 0.050, 'Potongan Semangka (1/20 buah per porsi)');
+          END IF;
+          IF v_melon_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_buah_id, v_melon_id, 0.050, 'Potongan Buah Melon');
+          END IF;
+        END IF;
+
+        IF v_bf_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pos_product_recipes WHERE property_id = 1 AND product_id = v_bf_id) THEN
+          IF v_beras_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_bf_id, v_beras_id, 0.150, '150 gram Beras standar sarapan');
+          END IF;
+          IF v_telur_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_bf_id, v_telur_id, 0.100, 'Telur standar sarapan');
+          END IF;
+          IF v_ayam_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_bf_id, v_ayam_id, 0.070, 'Ayam potong standar sarapan');
+          END IF;
+          IF v_semangka_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_bf_id, v_semangka_id, 0.050, 'Potongan Semangka (1/20 buah per porsi)');
+          END IF;
+        END IF;
+
+        INSERT INTO schema_migrations (version)
+        VALUES ('breakfast_package_bom_seed_v1')
+        ON CONFLICT (version) DO NOTHING;
+      END IF;
+    END $$;
+
+    ALTER TABLE IF EXISTS pos_menu_items
+      ADD COLUMN IF NOT EXISTS is_breakfast_package_option BOOLEAN DEFAULT FALSE;
+    ALTER TABLE IF EXISTS pos_menu_items
+      ADD COLUMN IF NOT EXISTS breakfast_option_role VARCHAR(30) DEFAULT 'MAIN';
+    ALTER TABLE IF EXISTS reservations
+      ADD COLUMN IF NOT EXISTS breakfast_package_meta JSONB DEFAULT NULL;
+
+    DO $$
+    DECLARE
+      v_cat_id INT;
+      v_toast_id INT;
+      v_soup_id INT;
+      v_coffee_id INT;
+      v_tea_id INT;
+      v_telur_id INT;
+      v_ayam_id INT;
+      v_roti_id INT;
+      v_kopi_id INT;
+      v_teh_id INT;
+      v_gula_id INT;
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'breakfast_package_per_pax_v2')
+         AND EXISTS (SELECT 1 FROM properties WHERE id = 1) THEN
+        SELECT id INTO v_cat_id
+          FROM pos_menu_categories
+         WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'BREAKFAST'
+         ORDER BY id ASC LIMIT 1;
+
+        IF v_cat_id IS NULL THEN
+          INSERT INTO pos_menu_categories (property_id, name, sort_order)
+          VALUES (1, 'BREAKFAST', 1)
+          RETURNING id INTO v_cat_id;
+        END IF;
+
+        -- Sync category_id for any BF item
+        UPDATE pos_menu_items
+           SET category_id = v_cat_id
+         WHERE property_id = 1
+           AND (category_id = v_cat_id OR UPPER(BTRIM(name)) LIKE 'BF %');
+
+        -- Ensure BF TOAST (KCH.BF.005)
+        SELECT id INTO v_toast_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) IN ('BF TOAST', 'TOAST') AND category_id = v_cat_id ORDER BY id ASC LIMIT 1;
+        IF v_toast_id IS NULL THEN
+          INSERT INTO pos_menu_items (
+            property_id, category_id, item_code, name, price, base_unit, canonical_base_unit_code,
+            product_type, is_raw_material, is_sellable_pos, track_stock, track_inventory, is_active,
+            average_cost, last_cost, is_breakfast_package_option, breakfast_option_role
+          ) VALUES (
+            1, v_cat_id, 'KCH.BF.005', 'BF TOAST', 0, 'Porsi', 'PORSI',
+            'FINISHED_GOOD', FALSE, FALSE, TRUE, TRUE, TRUE,
+            5500, 5500, TRUE, 'MAIN'
+          ) RETURNING id INTO v_toast_id;
+        END IF;
+
+        -- Ensure BF CREAM SOUP (KCH.BF.006)
+        SELECT id INTO v_soup_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) IN ('BF CREAM SOUP', 'CREAM SOUP') AND category_id = v_cat_id ORDER BY id ASC LIMIT 1;
+        IF v_soup_id IS NULL THEN
+          INSERT INTO pos_menu_items (
+            property_id, category_id, item_code, name, price, base_unit, canonical_base_unit_code,
+            product_type, is_raw_material, is_sellable_pos, track_stock, track_inventory, is_active,
+            average_cost, last_cost, is_breakfast_package_option, breakfast_option_role
+          ) VALUES (
+            1, v_cat_id, 'KCH.BF.006', 'BF CREAM SOUP', 0, 'Porsi', 'PORSI',
+            'FINISHED_GOOD', FALSE, FALSE, TRUE, TRUE, TRUE,
+            6500, 6500, TRUE, 'MAIN'
+          ) RETURNING id INTO v_soup_id;
+        END IF;
+
+        -- Ensure BF COFFEE (KCH.BF.007)
+        SELECT id INTO v_coffee_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) IN ('BF COFFEE', 'BF KOPI') AND category_id = v_cat_id ORDER BY id ASC LIMIT 1;
+        IF v_coffee_id IS NULL THEN
+          INSERT INTO pos_menu_items (
+            property_id, category_id, item_code, name, price, base_unit, canonical_base_unit_code,
+            product_type, is_raw_material, is_sellable_pos, track_stock, track_inventory, is_active,
+            average_cost, last_cost, is_breakfast_package_option, breakfast_option_role
+          ) VALUES (
+            1, v_cat_id, 'KCH.BF.007', 'BF COFFEE', 0, 'Cup', 'PCS',
+            'FINISHED_GOOD', FALSE, FALSE, TRUE, TRUE, TRUE,
+            2500, 2500, TRUE, 'DRINK'
+          ) RETURNING id INTO v_coffee_id;
+        END IF;
+
+        -- Ensure BF TEA (KCH.BF.008)
+        SELECT id INTO v_tea_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) IN ('BF TEA', 'BF TEH') AND category_id = v_cat_id ORDER BY id ASC LIMIT 1;
+        IF v_tea_id IS NULL THEN
+          INSERT INTO pos_menu_items (
+            property_id, category_id, item_code, name, price, base_unit, canonical_base_unit_code,
+            product_type, is_raw_material, is_sellable_pos, track_stock, track_inventory, is_active,
+            average_cost, last_cost, is_breakfast_package_option, breakfast_option_role
+          ) VALUES (
+            1, v_cat_id, 'KCH.BF.008', 'BF TEA', 0, 'Cup', 'PCS',
+            'FINISHED_GOOD', FALSE, FALSE, TRUE, TRUE, TRUE,
+            1500, 1500, TRUE, 'DRINK'
+          ) RETURNING id INTO v_tea_id;
+        END IF;
+
+        -- Configure roles & ON/OFF status for all BREAKFAST items
+        -- 1) BREAKFAST rate card (40k/30k) -> OFF in dish picker, role = RATE_CARD
+        UPDATE pos_menu_items
+           SET is_breakfast_package_option = FALSE,
+               breakfast_option_role = 'RATE_CARD'
+         WHERE property_id = 1
+           AND (UPPER(BTRIM(name)) = 'BREAKFAST' OR UPPER(BTRIM(COALESCE(item_code, ''))) = 'KCH.BF.000');
+
+        -- 2) Main courses -> ON, role = MAIN, price = 0
+        UPDATE pos_menu_items
+           SET is_breakfast_package_option = TRUE,
+               breakfast_option_role = 'MAIN',
+               price = 0,
+               is_sellable_pos = FALSE
+         WHERE property_id = 1
+           AND UPPER(BTRIM(name)) IN ('BF NASI GORENG', 'BF BAKMI GORENG', 'BF TOAST', 'BF CREAM SOUP');
+
+        -- 3) Auto-included sides -> ON, role = AUTO_SIDE, price = 0
+        UPDATE pos_menu_items
+           SET is_breakfast_package_option = TRUE,
+               breakfast_option_role = 'AUTO_SIDE',
+               price = 0,
+               is_sellable_pos = FALSE
+         WHERE property_id = 1
+           AND UPPER(BTRIM(name)) IN ('BF OMELET', 'BF POTONGAN BUAH');
+
+        -- 4) Drinks -> ON, role = DRINK, price = 0
+        UPDATE pos_menu_items
+           SET is_breakfast_package_option = TRUE,
+               breakfast_option_role = 'DRINK',
+               price = 0,
+               is_sellable_pos = FALSE
+         WHERE property_id = 1
+           AND UPPER(BTRIM(name)) IN ('BF COFFEE', 'BF TEA');
+
+        -- 5) Any other custom item in BREAKFAST category (e.g. SOTO) -> default MAIN, ON by default
+        UPDATE pos_menu_items
+           SET breakfast_option_role = COALESCE(NULLIF(breakfast_option_role, ''), 'MAIN'),
+               is_breakfast_package_option = TRUE
+         WHERE property_id = 1
+           AND category_id = v_cat_id
+           AND UPPER(BTRIM(name)) NOT IN (
+             'BREAKFAST', 'BF NASI GORENG', 'BF BAKMI GORENG', 'BF TOAST', 'BF CREAM SOUP',
+             'BF OMELET', 'BF POTONGAN BUAH', 'BF COFFEE', 'BF TEA'
+           );
+
+        -- Seed simple BOM recipes for Toast, Cream Soup, Coffee, Tea if ingredients exist
+        SELECT id INTO v_telur_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'TELUR AYAM' ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_ayam_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) = 'AYAM POTONG' ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_roti_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE '%ROTI%' AND COALESCE(is_raw_material, FALSE) = TRUE ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_kopi_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE '%KOPI%' AND COALESCE(is_raw_material, FALSE) = TRUE ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_teh_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE '%TEH%' AND COALESCE(is_raw_material, FALSE) = TRUE ORDER BY id ASC LIMIT 1;
+        SELECT id INTO v_gula_id FROM pos_menu_items WHERE property_id = 1 AND UPPER(BTRIM(name)) LIKE 'GULA PASIR%' ORDER BY id ASC LIMIT 1;
+
+        IF v_toast_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pos_product_recipes WHERE property_id = 1 AND product_id = v_toast_id) THEN
+          IF v_roti_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_toast_id, v_roti_id, 2, '2 lembar Roti Tawar per porsi BF Toast');
+          ELSIF v_telur_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_toast_id, v_telur_id, 0.060, 'Bahan dasar olesan BF Toast');
+          END IF;
+        END IF;
+
+        IF v_soup_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pos_product_recipes WHERE property_id = 1 AND product_id = v_soup_id) THEN
+          IF v_ayam_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_soup_id, v_ayam_id, 0.060, '60 gram Ayam Potong untuk BF Cream Soup');
+          END IF;
+        END IF;
+
+        IF v_coffee_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pos_product_recipes WHERE property_id = 1 AND product_id = v_coffee_id) THEN
+          IF v_kopi_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_coffee_id, v_kopi_id, 0.015, '15 gram Kopi per cangkir BF Coffee');
+          END IF;
+          IF v_gula_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_coffee_id, v_gula_id, 0.015, '15 gram Gula Pasir per cangkir BF Coffee');
+          END IF;
+        END IF;
+
+        IF v_tea_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pos_product_recipes WHERE property_id = 1 AND product_id = v_tea_id) THEN
+          IF v_teh_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_tea_id, v_teh_id, 1, '1 kantong Teh per cangkir BF Tea');
+          END IF;
+          IF v_gula_id IS NOT NULL THEN
+            INSERT INTO pos_product_recipes (property_id, product_id, ingredient_product_id, quantity, notes)
+            VALUES (1, v_tea_id, v_gula_id, 0.015, '15 gram Gula Pasir per cangkir BF Tea');
+          END IF;
+        END IF;
+
+        INSERT INTO schema_migrations (version)
+        VALUES ('breakfast_package_per_pax_v2')
+        ON CONFLICT (version) DO NOTHING;
+      END IF;
+
+      IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'breakfast_semangka_hpp_fix_v3') THEN
+        -- Fix SEMANGKA recipe quantity on BF POTONGAN BUAH and BREAKFAST (0.050 buah instead of 1 whole watermelon)
+        UPDATE pos_product_recipes r
+           SET quantity = 0.050,
+               notes = 'Potongan Semangka (1/20 buah per porsi)'
+          FROM pos_menu_items pmi_prod,
+               pos_menu_items pmi_ing
+         WHERE r.product_id = pmi_prod.id
+           AND r.ingredient_product_id = pmi_ing.id
+           AND r.property_id = 1
+           AND UPPER(BTRIM(pmi_ing.name)) LIKE 'SEMANGKA%'
+           AND UPPER(BTRIM(pmi_prod.name)) IN ('BF POTONGAN BUAH', 'BREAKFAST')
+           AND r.quantity >= 0.5;
+
+        UPDATE pos_menu_items
+           SET average_cost = 2500,
+               last_cost = 2500
+         WHERE property_id = 1
+           AND UPPER(BTRIM(name)) = 'BF POTONGAN BUAH';
+
+        UPDATE pos_menu_items
+           SET average_cost = 10000,
+               last_cost = 10000
+         WHERE property_id = 1
+           AND (UPPER(BTRIM(name)) = 'BREAKFAST' OR UPPER(BTRIM(COALESCE(item_code, ''))) = 'KCH.BF.000');
+
+        INSERT INTO schema_migrations (version)
+        VALUES ('breakfast_semangka_hpp_fix_v3')
+        ON CONFLICT (version) DO NOTHING;
+      END IF;
+    END $$;
+
+    -- ─────────────────────────────────────────────────────────────────────────
+    -- MIGRATION: Unified Requisition, Direct Purchase & Auto-Routing (Inventory / Asset / Expense)
+    -- ─────────────────────────────────────────────────────────────────────────
+    ALTER TABLE pos_menu_items
+      ADD COLUMN IF NOT EXISTS item_destination VARCHAR(20) NOT NULL DEFAULT 'INVENTORY';
+
+    CREATE TABLE IF NOT EXISTS pos_item_requisitions (
+      id SERIAL PRIMARY KEY,
+      property_id INTEGER NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+      req_number VARCHAR(50) NOT NULL,
+      department VARCHAR(60) NOT NULL DEFAULT 'Housekeeping',
+      request_type VARCHAR(30) NOT NULL DEFAULT 'STOCK_OUT',
+      status VARCHAR(40) NOT NULL DEFAULT 'PENDING_APPROVAL',
+      requested_by VARCHAR(100),
+      approved_by VARCHAR(100),
+      approved_at TIMESTAMPTZ,
+      completed_by VARCHAR(100),
+      completed_at TIMESTAMPTZ,
+      source_location_id INTEGER REFERENCES stock_locations(id) ON DELETE SET NULL,
+      linked_po_id INTEGER REFERENCES pos_purchase_orders(id) ON DELETE SET NULL,
+      notes TEXT,
+      rejection_reason TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT uq_pos_item_requisitions_prop_num UNIQUE (property_id, req_number)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pos_item_req_prop_status
+      ON pos_item_requisitions(property_id, status);
+
+    CREATE TABLE IF NOT EXISTS pos_item_requisition_items (
+      id SERIAL PRIMARY KEY,
+      requisition_id INTEGER NOT NULL REFERENCES pos_item_requisitions(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES pos_menu_items(id),
+      requested_qty NUMERIC(12,4) NOT NULL CHECK (requested_qty > 0),
+      issued_qty NUMERIC(12,4) NOT NULL DEFAULT 0,
+      unit_code VARCHAR(30) NOT NULL DEFAULT 'PCS',
+      estimated_unit_cost NUMERIC(14,2) NOT NULL DEFAULT 0,
+      item_destination_snapshot VARCHAR(20) NOT NULL DEFAULT 'INVENTORY',
+      notes VARCHAR(255),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pos_item_req_items_req
+      ON pos_item_requisition_items(requisition_id);
+
+    ALTER TABLE pos_item_requisitions
+      ADD COLUMN IF NOT EXISTS target_location_id INTEGER REFERENCES stock_locations(id) ON DELETE SET NULL;
+
+    ALTER TABLE pos_item_requisition_items
+      ADD COLUMN IF NOT EXISTS linked_po_id INTEGER REFERENCES pos_purchase_orders(id) ON DELETE SET NULL;
+
+    ALTER TABLE pos_purchase_orders
+      ADD COLUMN IF NOT EXISTS requisition_id INTEGER REFERENCES pos_item_requisitions(id) ON DELETE SET NULL,
+      ADD COLUMN IF NOT EXISTS department VARCHAR(60),
+      ADD COLUMN IF NOT EXISTS is_direct_purchase BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS handover_status VARCHAR(30) NOT NULL DEFAULT 'OPEN',
+      ADD COLUMN IF NOT EXISTS handover_by VARCHAR(100),
+      ADD COLUMN IF NOT EXISTS handover_at TIMESTAMPTZ;
+
+    ALTER TABLE pos_goods_receipt_items
+      ADD COLUMN IF NOT EXISTS accounting_routed_to VARCHAR(20) NOT NULL DEFAULT 'INVENTORY';
+
+    CREATE TABLE IF NOT EXISTS pos_asset_register (
+      id SERIAL PRIMARY KEY,
+      property_id INTEGER NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+      asset_code VARCHAR(50) NOT NULL,
+      product_id INTEGER REFERENCES pos_menu_items(id) ON DELETE SET NULL,
+      asset_name VARCHAR(150) NOT NULL,
+      category_name VARCHAR(100),
+      department VARCHAR(60) NOT NULL DEFAULT 'Housekeeping',
+      placement_location VARCHAR(120),
+      quantity NUMERIC(12,2) NOT NULL DEFAULT 1,
+      unit_code VARCHAR(30) NOT NULL DEFAULT 'PCS',
+      unit_cost NUMERIC(14,2) NOT NULL DEFAULT 0,
+      total_value NUMERIC(14,2) NOT NULL DEFAULT 0,
+      condition_status VARCHAR(30) NOT NULL DEFAULT 'BAIK',
+      source_po_id INTEGER REFERENCES pos_purchase_orders(id) ON DELETE SET NULL,
+      source_grn_id INTEGER REFERENCES pos_goods_receipts(id) ON DELETE SET NULL,
+      received_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      notes TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pos_asset_register_prop
+      ON pos_asset_register(property_id, received_date DESC);
+
+    INSERT INTO schema_migrations (version)
+    VALUES ('pos_unified_requisition_asset_v1')
+    ON CONFLICT (version) DO NOTHING;
+  `);
+
+  const _resDiscountAndBfFix = await pool.query(
+    "SELECT 1 FROM schema_migrations WHERE version = 'reservation_discount_and_bf_sync_v1'"
+  );
+  if ((_resDiscountAndBfFix.rowCount ?? 0) === 0) {
+    try {
+      // 1. Backfill discount_percent on child reservations where booking has global_discount_type = 'PERCENTAGE'
+      await pool.query(`
+        UPDATE reservations r
+           SET discount_percent = b.global_discount_value
+          FROM bookings b
+         WHERE b.id = r.booking_id
+           AND UPPER(COALESCE(b.global_discount_type, '')) IN ('PERCENTAGE', 'PERCENT')
+           AND COALESCE(b.global_discount_value, 0) > 0
+           AND COALESCE(r.discount_amount, 0) > 0
+           AND COALESCE(r.discount_percent, 0) = 0
+      `);
+
+      // 2. Align reservations.subtotal_amount with ROOM_CHARGE posted in folio_entries when DISCOUNT credit exists
+      await pool.query(`
+        UPDATE reservations r
+           SET subtotal_amount = fe_rc.rc_amount
+          FROM (
+            SELECT reservation_id, SUM(amount) AS rc_amount
+              FROM folio_entries
+             WHERE direction = 'DEBIT'
+               AND entry_type = 'ROOM_CHARGE'
+               AND COALESCE(is_voided, FALSE) = FALSE
+             GROUP BY reservation_id
+          ) fe_rc
+         WHERE fe_rc.reservation_id = r.id
+           AND COALESCE(r.discount_amount, 0) > 0
+           AND EXISTS (
+             SELECT 1 FROM folio_entries fd
+              WHERE fd.reservation_id = r.id
+                AND fd.direction = 'CREDIT'
+                AND fd.entry_type = 'DISCOUNT'
+                AND COALESCE(fd.is_voided, FALSE) = FALSE
+           )
+           AND ABS(COALESCE(r.subtotal_amount, 0) - fe_rc.rc_amount) > 1
+      `);
+
+      // 3. Repair reservations where EXTRA_BREAKFAST was double-baked into ROOM_CHARGE
+      //    (specifically non-override reservations where ROOM_CHARGE > reservation_nightly_rates sum)
+      await pool.query(`
+        DO $$
+        DECLARE
+          rec RECORD;
+          v_extra_bf NUMERIC;
+          v_meta JSONB;
+          v_bf_exists BOOLEAN;
+        BEGIN
+          FOR rec IN
+            SELECT r.id AS reservation_id,
+                   b.property_id,
+                   r.room_id,
+                   r.guest_name,
+                   r.subtotal_amount,
+                   r.total_price,
+                   r.amount_paid,
+                   r.applied_deposit,
+                   r.discount_amount,
+                   r.breakfast_package_meta,
+                   nr.nightly_sum,
+                   rc.rc_id,
+                   rc.rc_amount
+              FROM reservations r
+              JOIN bookings b ON b.id = r.booking_id
+              JOIN (
+                SELECT reservation_id, SUM(total_amount) AS nightly_sum
+                  FROM reservation_nightly_rates
+                 GROUP BY reservation_id
+              ) nr ON nr.reservation_id = r.id
+              JOIN (
+                SELECT id AS rc_id, reservation_id, amount AS rc_amount
+                  FROM folio_entries
+                 WHERE direction = 'DEBIT'
+                   AND entry_type = 'ROOM_CHARGE'
+                   AND COALESCE(is_voided, FALSE) = FALSE
+              ) rc ON rc.reservation_id = r.id
+             WHERE COALESCE(r.is_manual_override, FALSE) = FALSE
+               AND r.ota_source_id IS NULL
+               AND nr.nightly_sum > 0
+               AND rc.rc_amount > nr.nightly_sum
+               AND (
+                 b.bid = 'LWG-261203-Q37Z1TNE'
+                 OR r.id = 1673
+                 OR r.guest_name ILIKE '%nuning%'
+               )
+          LOOP
+            -- Reset ROOM_CHARGE to pure nightly room rate (e.g. 460,000)
+            UPDATE folio_entries
+               SET amount = rec.nightly_sum,
+                   base_amount = rec.nightly_sum,
+                   unit_price = rec.nightly_sum
+             WHERE id = rec.rc_id;
+
+            -- Ensure 80,000 Extra Breakfast is properly recorded as EXTRA_BREAKFAST if guest paid 540,000 (460k + 80k)
+            v_extra_bf := GREATEST(0, COALESCE(rec.amount_paid, 0) - rec.nightly_sum);
+            IF v_extra_bf > 0 THEN
+              SELECT EXISTS (
+                SELECT 1 FROM folio_entries
+                 WHERE reservation_id = rec.reservation_id
+                   AND entry_type = 'EXTRA_BREAKFAST'
+                   AND direction = 'DEBIT'
+                   AND COALESCE(is_voided, FALSE) = FALSE
+              ) INTO v_bf_exists;
+
+              IF NOT v_bf_exists THEN
+                INSERT INTO folio_entries (
+                  reservation_id, property_id, entry_type, source_type, source_id,
+                  description, amount, direction, base_amount, unit_price, quantity,
+                  tax_amount, service_amount, status, revenue_category, actor_name_snapshot
+                ) VALUES (
+                  rec.reservation_id, rec.property_id, 'EXTRA_BREAKFAST', 'EXTRA_BREAKFAST', 'BREAKFAST_PACKAGE',
+                  'Extra Breakfast (2 Adult @ Rp 40.000)', v_extra_bf, 'DEBIT', v_extra_bf, 40000, 2,
+                  0, 0, 'POSTED', 'POS_SALES', 'SYSTEM_REPAIR'
+                );
+              ELSE
+                UPDATE folio_entries
+                   SET amount = v_extra_bf,
+                       base_amount = v_extra_bf
+                 WHERE reservation_id = rec.reservation_id
+                   AND entry_type = 'EXTRA_BREAKFAST'
+                   AND direction = 'DEBIT'
+                   AND COALESCE(is_voided, FALSE) = FALSE;
+              END IF;
+
+              v_meta := COALESCE(rec.breakfast_package_meta, '{}'::jsonb) || jsonb_build_object(
+                'extra_adults', 2,
+                'extra_children', 0,
+                'adult_rate', 40000,
+                'child_rate', 30000,
+                'extra_charge_total', v_extra_bf
+              );
+
+              UPDATE reservations
+                 SET subtotal_amount = rec.nightly_sum,
+                     total_price = rec.nightly_sum + v_extra_bf - COALESCE(rec.discount_amount, 0),
+                     remaining_balance = GREATEST(0, (rec.nightly_sum + v_extra_bf - COALESCE(rec.discount_amount, 0)) - COALESCE(rec.amount_paid, 0) - COALESCE(rec.applied_deposit, 0)),
+                     payment_status = CASE
+                       WHEN (COALESCE(rec.amount_paid, 0) + COALESCE(rec.applied_deposit, 0)) >= (rec.nightly_sum + v_extra_bf - COALESCE(rec.discount_amount, 0)) THEN 'PAID'
+                       WHEN (COALESCE(rec.amount_paid, 0) + COALESCE(rec.applied_deposit, 0)) > 0 THEN 'PARTIAL'
+                       ELSE 'UNPAID'
+                     END,
+                     breakfast_package_meta = v_meta
+               WHERE id = rec.reservation_id;
+            ELSE
+              UPDATE reservations
+                 SET subtotal_amount = rec.nightly_sum,
+                     total_price = rec.nightly_sum - COALESCE(rec.discount_amount, 0),
+                     remaining_balance = GREATEST(0, (rec.nightly_sum - COALESCE(rec.discount_amount, 0)) - COALESCE(rec.amount_paid, 0) - COALESCE(rec.applied_deposit, 0)),
+                     payment_status = CASE
+                       WHEN (COALESCE(rec.amount_paid, 0) + COALESCE(rec.applied_deposit, 0)) >= (rec.nightly_sum - COALESCE(rec.discount_amount, 0)) THEN 'PAID'
+                       WHEN (COALESCE(rec.amount_paid, 0) + COALESCE(rec.applied_deposit, 0)) > 0 THEN 'PARTIAL'
+                       ELSE 'UNPAID'
+                     END
+               WHERE id = rec.reservation_id;
+            END IF;
+
+            -- Also sync transaction table for ROOM_CHARGE
+            UPDATE transactions
+               SET gross_amount = rec.nightly_sum,
+                   amount = GREATEST(0, rec.nightly_sum - COALESCE(discount_amount, 0))
+             WHERE reservation_id = rec.reservation_id
+               AND folio_entry_id = rec.rc_id;
+          END LOOP;
+        END $$;
+      `);
+
+      // 4. Recalculate total_price and remaining_balance for all discounted reservations where DISCOUNT folio entry exists
+      await pool.query(`
+        UPDATE reservations r
+           SET total_price = GREATEST(0, fe_summary.gross_debits - fe_summary.disc_credits),
+               remaining_balance = GREATEST(0, GREATEST(0, fe_summary.gross_debits - fe_summary.disc_credits) - COALESCE(r.amount_paid, 0) - COALESCE(r.applied_deposit, 0)),
+               payment_status = CASE
+                 WHEN (COALESCE(r.amount_paid, 0) + COALESCE(r.applied_deposit, 0)) >= GREATEST(0, fe_summary.gross_debits - fe_summary.disc_credits) THEN 'PAID'
+                 WHEN (COALESCE(r.amount_paid, 0) + COALESCE(r.applied_deposit, 0)) > 0 THEN 'PARTIAL'
+                 ELSE 'UNPAID'
+               END
+          FROM (
+            SELECT reservation_id,
+                   SUM(CASE WHEN direction = 'DEBIT' AND entry_type NOT IN ('PAYMENT_VOID', 'PAYMENT_REVERSAL', 'REFUND_DEBIT', 'DEPOSIT_UNAPPLY') AND COALESCE(is_voided, FALSE) = FALSE THEN amount ELSE 0 END) AS gross_debits,
+                   SUM(CASE WHEN direction = 'CREDIT' AND entry_type = 'DISCOUNT' AND COALESCE(is_voided, FALSE) = FALSE AND reversal_of_entry_id IS NULL THEN amount ELSE 0 END) AS disc_credits
+              FROM folio_entries
+             GROUP BY reservation_id
+          ) fe_summary
+         WHERE fe_summary.reservation_id = r.id
+           AND fe_summary.disc_credits > 0
+           AND fe_summary.gross_debits > fe_summary.disc_credits
+           AND r.status IN ('BOOKED', 'CHECKED_IN')
+           AND r.total_price <> GREATEST(0, fe_summary.gross_debits - fe_summary.disc_credits)
+      `);
+
+      await pool.query(`
+        INSERT INTO schema_migrations (version)
+        VALUES ('reservation_discount_and_bf_sync_v1')
+        ON CONFLICT (version) DO NOTHING
+      `);
+    } catch (fixErr) {
+      console.warn('[schema_v3] reservation_discount_and_bf_sync_v1 warning:', fixErr);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Backfill missing ROOM_CHARGE folio entries for rooms added via + Tambah Kamar
+  // and align percentage group discounts (including Vannya group LWG-261117-THYVZ84V)
+  // ---------------------------------------------------------------------------
+  const checkAddRoomRcFix = await pool.query(`
+    SELECT 1 FROM schema_migrations WHERE version = 'vannya_group_and_missing_rc_sync_v2'
+  `);
+  if (checkAddRoomRcFix.rowCount === 0) {
+    try {
+      await pool.query(`
+        DO $$
+        DECLARE
+          rec RECORD;
+          v_rc_amount NUMERIC;
+          v_disc_pct NUMERIC;
+          v_disc_amount NUMERIC;
+          v_other_debits NUMERIC;
+          v_new_total NUMERIC;
+          v_new_rem NUMERIC;
+          v_new_status VARCHAR(20);
+          v_disc_exists BOOLEAN;
+        BEGIN
+          -- A. Ensure all active rooms in Vannya group (LWG-261117-THYVZ84V) carry the 20% group discount and exact Invoice 007/01/IN rates
+          UPDATE reservations r
+             SET discount_percent = 20,
+                 discount_reason = COALESCE(NULLIF(BTRIM(r.discount_reason), ''), 'DISKON GROUP')
+            FROM bookings b
+           WHERE b.id = r.booking_id
+             AND b.bid = 'LWG-261117-THYVZ84V'
+             AND r.status IN ('BOOKED', 'CHECKED_IN', 'CHECKED_OUT');
+
+          UPDATE reservation_nightly_rates nr
+             SET base_rate = CASE
+                   WHEN rm.room_number IN ('104', '105', '106') THEN 485000
+                   WHEN rm.room_number IN ('203', '205', '206', '301', '302', '304', '305') THEN 583000
+                   WHEN rm.room_number IN ('204', '303') THEN 660000
+                   WHEN rm.room_number IN ('110', '109', '112') THEN 690000
+                   ELSE nr.base_rate
+                 END,
+                 final_room_rate = CASE
+                   WHEN rm.room_number IN ('104', '105', '106') THEN 485000
+                   WHEN rm.room_number IN ('203', '205', '206', '301', '302', '304', '305') THEN 583000
+                   WHEN rm.room_number IN ('204', '303') THEN 660000
+                   WHEN rm.room_number IN ('110', '109', '112') THEN 690000
+                   ELSE nr.final_room_rate
+                 END,
+                 total_amount = CASE
+                   WHEN rm.room_number IN ('104', '105', '106') THEN 485000
+                   WHEN rm.room_number IN ('203', '205', '206', '301', '302', '304', '305') THEN 583000
+                   WHEN rm.room_number IN ('204', '303') THEN 660000
+                   WHEN rm.room_number IN ('110', '109', '112') THEN 690000
+                   ELSE nr.total_amount
+                 END
+            FROM reservations r
+            JOIN bookings b ON b.id = r.booking_id
+            JOIN rooms rm ON rm.id = r.room_id
+           WHERE nr.reservation_id = r.id
+             AND b.bid = 'LWG-261117-THYVZ84V'
+             AND r.status IN ('BOOKED', 'CHECKED_IN', 'CHECKED_OUT');
+
+          -- Ensure Extra Bed entries on LWG-261117-THYVZ84V are exactly 100,000 net per room (matching Invoice 007/01/IN)
+          UPDATE folio_entries fe
+             SET amount = 100000,
+                 base_amount = 100000,
+                 unit_price = 100000,
+                 tax_amount = 0,
+                 service_amount = 0
+            FROM reservations r
+            JOIN bookings b ON b.id = r.booking_id
+           WHERE fe.reservation_id = r.id
+             AND b.bid = 'LWG-261117-THYVZ84V'
+             AND fe.entry_type = 'EXTRA_BED'
+             AND fe.direction = 'DEBIT'
+             AND COALESCE(fe.is_voided, FALSE) = FALSE
+             AND fe.amount <> 100000;
+
+          -- B. Backfill missing ROOM_CHARGE folio entries and align ROOM_CHARGE + DISCOUNT on percentage-discounted rooms
+          FOR rec IN
+            SELECT r.id AS reservation_id,
+                   r.booking_id,
+                   b.bid,
+                   b.property_id,
+                   rm.room_number,
+                   r.subtotal_amount,
+                   r.discount_percent,
+                   r.discount_amount,
+                   r.discount_reason,
+                   r.amount_paid,
+                   r.applied_deposit,
+                   COALESCE(
+                     CASE
+                       WHEN b.bid = 'LWG-261117-THYVZ84V' AND rm.room_number IN ('104', '105', '106') THEN 485000
+                       WHEN b.bid = 'LWG-261117-THYVZ84V' AND rm.room_number IN ('203', '205', '206', '301', '302', '304', '305') THEN 583000
+                       WHEN b.bid = 'LWG-261117-THYVZ84V' AND rm.room_number IN ('204', '303') THEN 660000
+                       WHEN b.bid = 'LWG-261117-THYVZ84V' AND rm.room_number IN ('110', '109', '112') THEN 690000
+                       ELSE NULL
+                     END,
+                     NULLIF(nr.nightly_sum, 0),
+                     NULLIF(r.subtotal_amount, 0),
+                     0
+                   ) AS nightly_sum
+              FROM reservations r
+              JOIN bookings b ON b.id = r.booking_id
+              LEFT JOIN rooms rm ON rm.id = r.room_id
+              LEFT JOIN (
+                SELECT reservation_id, SUM(total_amount) AS nightly_sum
+                  FROM reservation_nightly_rates
+                 GROUP BY reservation_id
+              ) nr ON nr.reservation_id = r.id
+             WHERE r.status IN ('BOOKED', 'CHECKED_IN', 'CHECKED_OUT')
+               AND (
+                 b.bid = 'LWG-261117-THYVZ84V'
+                 OR COALESCE(nr.nightly_sum, r.subtotal_amount, 0) > 0
+               )
+               AND (
+                 b.bid = 'LWG-261117-THYVZ84V'
+                 OR COALESCE(r.discount_percent, 0) > 0
+                 OR NOT EXISTS (
+                   SELECT 1 FROM folio_entries fe_rc
+                    WHERE fe_rc.reservation_id = r.id
+                      AND fe_rc.entry_type = 'ROOM_CHARGE'
+                      AND fe_rc.direction = 'DEBIT'
+                      AND COALESCE(fe_rc.is_voided, FALSE) = FALSE
+                 )
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM reservation_complimentary_requests cr
+                  WHERE cr.reservation_id = r.id
+                    AND cr.status = 'APPROVED'
+               )
+          LOOP
+            IF rec.nightly_sum <= 0 THEN
+              CONTINUE;
+            END IF;
+            v_rc_amount := rec.nightly_sum;
+            v_disc_pct := COALESCE(rec.discount_percent, 0);
+            IF v_disc_pct > 0 THEN
+              v_disc_amount := ROUND((v_rc_amount * v_disc_pct) / 100.0);
+            ELSE
+              v_disc_amount := COALESCE(rec.discount_amount, 0);
+            END IF;
+
+            -- Ensure ROOM_CHARGE folio entry exists and equals pure room gross (v_rc_amount)
+            IF EXISTS (
+              SELECT 1 FROM folio_entries
+               WHERE reservation_id = rec.reservation_id
+                 AND entry_type = 'ROOM_CHARGE'
+                 AND direction = 'DEBIT'
+                 AND COALESCE(is_voided, FALSE) = FALSE
+            ) THEN
+              UPDATE folio_entries
+                 SET amount = v_rc_amount,
+                     base_amount = v_rc_amount,
+                     unit_price = v_rc_amount
+               WHERE reservation_id = rec.reservation_id
+                 AND entry_type = 'ROOM_CHARGE'
+                 AND direction = 'DEBIT'
+                 AND COALESCE(is_voided, FALSE) = FALSE;
+            ELSE
+              INSERT INTO folio_entries (
+                reservation_id, property_id, entry_type, source_type, description,
+                amount, direction, base_amount, unit_price, quantity, status
+              ) VALUES (
+                rec.reservation_id, rec.property_id, 'ROOM_CHARGE', 'ROOM_CHARGE', 'Reservasi kamar',
+                v_rc_amount, 'DEBIT', v_rc_amount, v_rc_amount, 1, 'POSTED'
+              );
+            END IF;
+
+            -- Ensure DISCOUNT credit entry matches v_disc_amount when v_disc_amount > 0
+            IF v_disc_amount > 0 THEN
+              SELECT EXISTS (
+                SELECT 1 FROM folio_entries
+                 WHERE reservation_id = rec.reservation_id
+                   AND entry_type = 'DISCOUNT'
+                   AND direction = 'CREDIT'
+                   AND COALESCE(is_voided, FALSE) = FALSE
+              ) INTO v_disc_exists;
+
+              IF v_disc_exists THEN
+                UPDATE folio_entries
+                   SET amount = v_disc_amount
+                 WHERE reservation_id = rec.reservation_id
+                   AND entry_type = 'DISCOUNT'
+                   AND direction = 'CREDIT'
+                   AND COALESCE(is_voided, FALSE) = FALSE;
+              ELSE
+                INSERT INTO folio_entries (
+                  reservation_id, property_id, entry_type, source_type, source_id,
+                  description, amount, direction
+                ) VALUES (
+                  rec.reservation_id, rec.property_id, 'DISCOUNT', 'GLOBAL_DISCOUNT', rec.booking_id::text,
+                  'Diskon Keseluruhan: ' || COALESCE(NULLIF(BTRIM(rec.discount_reason), ''), 'DISKON GROUP'),
+                  v_disc_amount, 'CREDIT'
+                );
+              END IF;
+            END IF;
+
+            -- Sum non-room DEBIT entries (e.g. EXTRA_BED, EXTRA_BREAKFAST, POS, MINIBAR)
+            SELECT COALESCE(SUM(amount), 0)
+              INTO v_other_debits
+              FROM folio_entries
+             WHERE reservation_id = rec.reservation_id
+               AND direction = 'DEBIT'
+               AND entry_type NOT IN ('ROOM_CHARGE', 'PAYMENT_VOID', 'PAYMENT_REVERSAL', 'REFUND_DEBIT', 'DEPOSIT_UNAPPLY')
+               AND COALESCE(is_voided, FALSE) = FALSE;
+
+            v_new_total := GREATEST(0, v_rc_amount + v_other_debits - v_disc_amount);
+            v_new_rem := GREATEST(0, v_new_total - COALESCE(rec.amount_paid, 0) - COALESCE(rec.applied_deposit, 0));
+            v_new_status := CASE
+              WHEN v_new_rem <= 0.01 THEN 'PAID'
+              WHEN (COALESCE(rec.amount_paid, 0) + COALESCE(rec.applied_deposit, 0)) > 0 THEN 'PARTIAL'
+              ELSE 'UNPAID'
+            END;
+
+            UPDATE reservations
+               SET subtotal_amount = v_rc_amount,
+                   discount_amount = v_disc_amount,
+                   total_price = v_new_total,
+                   remaining_balance = v_new_rem,
+                   payment_status = v_new_status
+             WHERE id = rec.reservation_id;
+          END LOOP;
+        END $$;
+      `);
+
+      await pool.query(`
+        INSERT INTO schema_migrations (version)
+        VALUES ('vannya_group_and_missing_rc_sync_v2')
+        ON CONFLICT (version) DO NOTHING
+      `);
+    } catch (rcFixErr) {
+      console.warn('[schema_v3] vannya_group_and_missing_rc_sync_v2 warning:', rcFixErr);
+    }
+  }
+
+  // ═══ Guest Communication Logs & Templates Constraints Fix ═══
+  try {
+    const commMigrationRes = await pool.query(`
+      SELECT 1 FROM schema_migrations WHERE version = 'guest_comm_checkin_welcome_constraint_v1'
+    `);
+    if ((commMigrationRes.rowCount ?? 0) === 0) {
+      await pool.query(`
+        DO $$
+        BEGIN
+          -- 1. guest_communication_logs category check constraint
+          IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'gcl_category_chk') THEN
+            ALTER TABLE guest_communication_logs DROP CONSTRAINT gcl_category_chk;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'guest_communication_logs') THEN
+            ALTER TABLE guest_communication_logs
+              ADD CONSTRAINT gcl_category_chk
+              CHECK (category IN (
+                'CHECKOUT_REMINDER', 'DINNER_PROMO', 'BREAKFAST_INFO',
+                'LAUNDRY_PROMO', 'LATE_CHECKOUT', 'BIRTHDAY',
+                'PROMOTION', 'POST_STAY', 'CHECKIN_WELCOME', 'CUSTOM'
+              ));
+          END IF;
+
+          -- 2. guest_communication_logs scope check constraint
+          IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'gcl_scope_chk') THEN
+            ALTER TABLE guest_communication_logs DROP CONSTRAINT gcl_scope_chk;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'guest_communication_logs') THEN
+            ALTER TABLE guest_communication_logs
+              ADD CONSTRAINT gcl_scope_chk
+              CHECK (scope IN (
+                'STAY_OPERATIONAL', 'CRM_CAMPAIGN', 'BIRTHDAY',
+                'POST_STAY', 'PROMOTION', 'CHECKIN_WELCOME'
+              ));
+          END IF;
+
+          -- 3. guest_communication_templates category & scope check constraints
+          IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'gct_category_chk') THEN
+            ALTER TABLE guest_communication_templates DROP CONSTRAINT gct_category_chk;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'guest_communication_templates') THEN
+            ALTER TABLE guest_communication_templates
+              ADD CONSTRAINT gct_category_chk
+              CHECK (category IN (
+                'CHECKOUT_REMINDER', 'DINNER_PROMO', 'BREAKFAST_INFO',
+                'LAUNDRY_PROMO', 'LATE_CHECKOUT', 'BIRTHDAY',
+                'PROMOTION', 'POST_STAY', 'CHECKIN_WELCOME', 'CUSTOM'
+              ));
+          END IF;
+
+          IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'gct_scope_chk') THEN
+            ALTER TABLE guest_communication_templates DROP CONSTRAINT gct_scope_chk;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'guest_communication_templates') THEN
+            ALTER TABLE guest_communication_templates
+              ADD CONSTRAINT gct_scope_chk
+              CHECK (scope IN (
+                'STAY_OPERATIONAL', 'CRM_CAMPAIGN', 'BIRTHDAY',
+                'POST_STAY', 'PROMOTION', 'CHECKIN_WELCOME'
+              ));
+          END IF;
+        END $$;
+      `);
+
+      await pool.query(`
+        INSERT INTO schema_migrations (version)
+        VALUES ('guest_comm_checkin_welcome_constraint_v1')
+        ON CONFLICT (version) DO NOTHING
+      `);
+      console.log('[schema_v3] guest_comm_checkin_welcome_constraint_v1 successfully applied');
+    }
+  } catch (commErr) {
+    console.warn('[schema_v3] guest_comm_checkin_welcome_constraint_v1 warning:', commErr);
+  }
+
+  // Migration: reservation_no_show_v1 — No-Show lifecycle & penalty revenue tracking
+  try {
+    const noShowVigCheck = await pool.query(
+      `SELECT 1 FROM schema_migrations WHERE version = 'reservation_no_show_v1'`
+    );
+    if ((noShowVigCheck.rowCount ?? 0) === 0) {
+      await pool.query(`
+        ALTER TABLE reservations
+          ADD COLUMN IF NOT EXISTS no_show_at TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS no_show_reason TEXT,
+          ADD COLUMN IF NOT EXISTS no_show_penalty_mode VARCHAR(30),
+          ADD COLUMN IF NOT EXISTS no_show_penalty_amount NUMERIC(14,2) DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS no_show_by VARCHAR(150),
+          ADD COLUMN IF NOT EXISTS no_show_tx_id INTEGER;
+      `);
+      await pool.query(`
+        INSERT INTO schema_migrations (version)
+        VALUES ('reservation_no_show_v1')
+        ON CONFLICT (version) DO NOTHING
+      `);
+      console.log('[schema_v3] reservation_no_show_v1 successfully applied');
+    }
+  } catch (noShowErr) {
+    console.warn('[schema_v3] reservation_no_show_v1 warning:', noShowErr);
+  }
 }

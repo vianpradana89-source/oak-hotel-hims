@@ -1,10 +1,12 @@
 import React from 'react';
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Modal } from '../../../design-system/Modal';
 import type { PropertyInfoDto, PropertyBrandingDto } from '../../documents/GuestDocumentContent';
 import { REGISTRATION_FORM_DEFAULT_TERM_ITEMS } from './registrationFormDraft';
 import type { RegistrationFormClause } from './registrationFormDraft';
 import RegistrationFormPrint from './RegistrationFormPrint';
+import '../../documents/guestDocumentPrint.css';
 import './registrationForm.css';
 
 export interface RegistrationFormModalProps {
@@ -338,6 +340,24 @@ export default function RegistrationFormModal({
           </div>
         )}
       </Modal>
+      {isOpen &&
+        !loading &&
+        !error &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div id="reg-form-print-portal" className="reg-form-print-portal">
+            <RegistrationFormPrint
+              reservation={reservation}
+              propertyInfo={propertyInfo}
+              propertyBranding={propertyBranding}
+              deposits={deposits}
+              identityRecord={identityRecord}
+              terms={terms}
+              siblingReservations={reservation?.sibling_reservations ?? null}
+            />
+          </div>,
+          document.body
+        )}
     </>
   );
 }

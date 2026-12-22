@@ -11,10 +11,17 @@
     "dev:frontend": "npm --prefix frontend run dev",
     "build": "npm --prefix backend run build && npm --prefix frontend run build",
     "start:backend": "npm --prefix backend run start",
-    "start:frontend": "npm --prefix frontend run preview"
+    "start:frontend": "npm --prefix frontend run preview",
+    "pdf:panduan": "node scripts/build-panduan-pdf.js"
   },
   "overrides": {
     "@types/express": "^4.17.21",
     "@types/express-serve-static-core": "^4.19.0"
+  },
+  "devDependencies": {
+    "katex": "^0.19.1",
+    "marked": "^18.2.1",
+    "pdf-lib": "^1.17.1",
+    "puppeteer-core": "^25.18.1"
   }
 }

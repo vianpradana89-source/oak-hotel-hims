@@ -6,6 +6,7 @@ export type HkTaskCategory =
 export type HkTaskType =
   | 'ROOM_CLEANING'
   | 'STAYOVER_CLEANING'
+  | 'MAKEUP'
   | 'CHECKOUT_ROOM_CHECK'
   | 'FINAL_INSPECTION'
   | 'DEEP_CLEAN'
@@ -125,6 +126,12 @@ export interface HousekeepingTaskRecord {
   // Enriched operational fields
   room_status?: string | null;
   room_type_name?: string | null;
+  active_stayover?: {
+    reservation_id: number;
+    guest_name: string;
+    check_in: string;
+    check_out: string;
+  } | null;
   next_arrival?: {
     reservation_id: number;
     guest_name: string;
@@ -218,6 +225,7 @@ export interface ChecklistTemplateItem {
   requires_photo: boolean;
   is_active: boolean;
   is_archived?: boolean;
+  applicable_room_type_ids?: number[] | null;
   created_at: string;
   updated_at?: string;
 }
@@ -252,6 +260,7 @@ export interface PropertyHousekeepingSettings {
   default_checkout_inspection_template_code?: string;
   default_final_inspection_template_code?: string;
   housekeeping_category_bulk_check_enabled?: boolean;
+  alarm_repeat_mode?: string;
   created_at: string;
   updated_at: string;
 }
@@ -374,6 +383,7 @@ export interface CreateChecklistTemplateItemPayload {
   requires_note?: boolean;
   requires_photo?: boolean;
   is_active?: boolean;
+  applicable_room_type_ids?: number[] | null;
 }
 
 export interface UpdateChecklistTemplateItemPayload {
@@ -387,4 +397,5 @@ export interface UpdateChecklistTemplateItemPayload {
   requires_photo?: boolean;
   is_active?: boolean;
   is_archived?: boolean;
+  applicable_room_type_ids?: number[] | null;
 }

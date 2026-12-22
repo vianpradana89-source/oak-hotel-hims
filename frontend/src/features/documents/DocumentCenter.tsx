@@ -40,10 +40,12 @@ function generateDocumentPdfFilename({
   folioNumber,
   quotationNumber,
   revisionLabel,
+  docType,
   propertyInfo,
   propertyBranding,
 }: {
   kind: 'confirmation' | 'quotation' | 'folio';
+  docType?: 'quotation' | 'proforma';
   quotationMode?: 'reservation' | 'manual';
   bid?: string | null;
   reference?: string | null;
@@ -56,6 +58,7 @@ function generateDocumentPdfFilename({
   const rawHotelName = propertyBranding?.displayName || propertyInfo?.name || 'OAK-Hotel';
   const hotelPrefix = sanitizeFilenameSegment(rawHotelName) || 'OAK-Hotel';
   const today = new Date().toISOString().slice(0, 10);
+  const qDocPrefix = docType === 'proforma' ? 'ProForma-Invoice' : 'Quotation';
 
   if (kind === 'folio') {
     const cleanFolio = (folioNumber || bid || reference || '').trim();
@@ -74,7 +77,7 @@ function generateDocumentPdfFilename({
   if (kind === 'quotation' && quotationNumber && quotationNumber.trim()) {
     const qNum = sanitizeFilenameSegment(quotationNumber);
     const rev = sanitizeFilenameSegment(revisionLabel || 'R1');
-    return `${hotelPrefix}-Quotation-${qNum}-${rev}.pdf`;
+    return `${hotelPrefix}-${qDocPrefix}-${qNum}-${rev}.pdf`;
   }
 
   if (quotationMode === 'reservation') {
@@ -82,12 +85,12 @@ function generateDocumentPdfFilename({
     const refSuffix = rawRef
       ? (rawRef.toUpperCase().startsWith('BID-') ? rawRef : `BID-${rawRef}`)
       : today;
-    return `${hotelPrefix}-Quotation-${sanitizeFilenameSegment(refSuffix)}.pdf`;
+    return `${hotelPrefix}-${qDocPrefix}-${sanitizeFilenameSegment(refSuffix)}.pdf`;
   }
 
   const cleanRef = (reference || '').trim();
   const refSuffix = cleanRef ? sanitizeFilenameSegment(cleanRef) : today;
-  return `${hotelPrefix}-Quotation-${refSuffix}.pdf`;
+  return `${hotelPrefix}-${qDocPrefix}-${refSuffix}.pdf`;
 }
 
 /* ---------------------------------------------------------------- */
@@ -782,6 +785,16 @@ export default function DocumentCenter({
 
       const payload: any = {
         property_id: propertyId,
+        doc_type: quotationDraft.docType || 'quotation',
+        show_financial_summary: quotationDraft.showFinancialSummary,
+        show_payment_instructions: quotationDraft.showPaymentInstructions,
+        room_number: quotationDraft.roomNumber?.trim() || null,
+        room_type: quotationDraft.roomType?.trim() || null,
+        guest_count: quotationDraft.guestCount,
+        subject: quotationDraft.subject?.trim() || null,
+        reference: quotationDraft.reference?.trim() || null,
+        valid_until: quotationDraft.validUntil?.trim() || null,
+        contact_person: quotationDraft.contactPerson?.trim() || null,
         customer_name: customerName,
         customer_email: quotationDraft.email?.trim() || null,
         customer_phone: quotationDraft.phone?.trim() || null,
@@ -1203,6 +1216,7 @@ export default function DocumentCenter({
     setSavePdfError(null);
     const filename = generateDocumentPdfFilename({
       kind,
+      docType: quotationDraft.docType,
       quotationMode,
       bid: folioDoc?.bid || docRes?.bid || pickerRow?.bid,
       reference: quotationDraft.reference,
@@ -1734,9 +1748,9 @@ export default function DocumentCenter({
               }`}
               onClick={() => handleSwitchKind('quotation')}
             >
-              <div className="text-xs font-bold leading-tight">Quotation / Penawaran</div>
+              <div className="text-xs font-bold leading-tight">Quotation &amp; Pro Forma</div>
               <div className={`text-[10px] truncate ${kind === 'quotation' ? 'text-emerald-100' : 'text-stone-400'}`}>
-                Penawaran tarif &amp; paket
+                Penawaran tarif &amp; pro forma
               </div>
             </button>
             <button
@@ -2131,7 +2145,12 @@ export default function DocumentCenter({
         {kind === 'quotation' && (
           <div className="document-center-block">
             <div className="document-center-block-label">Editor Penawaran</div>
-            <QuotationEditor draft={quotationDraft} onChange={setQuotationDraft} />
+            <QuotationEditor
+              draft={quotationDraft}
+              onChange={setQuotationDraft}
+              propertyId={propertyId}
+              authFetch={authFetch}
+            />
           </div>
         )}
       </div>

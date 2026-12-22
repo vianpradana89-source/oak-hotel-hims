@@ -402,24 +402,60 @@
 }
 
 /* ================================================================
-   PRINT - Hide modal chrome, show only A4 content
+   PRINT - Dedicated body portal so A4 content prints cleanly
+   without being clipped by Modal overflow/max-height
    ================================================================ */
+.reg-form-print-portal {
+  display: none;
+}
+
 @media print {
-  /* Hide only the editor panel, NOT the parent or preview */
-  .reg-form-editor-panel {
+  /* Hide modal editor & screen preview panel so it doesn't duplicate the portal */
+  .reg-form-editor-panel,
+  .reg-form-preview-panel {
     display: none !important;
   }
 
-  /* Preview panel takes full width */
-  .reg-form-preview-panel {
-    width: 100% !important;
-    padding: 0 !important;
-    background: white !important;
-    overflow: visible !important;
+  #reg-form-print-portal,
+  #reg-form-print-portal * {
+    visibility: visible !important;
   }
 
-  /* Show only the OakLetterhead content */
-  .print-only {
+  #reg-form-print-portal {
     display: block !important;
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: white !important;
+    z-index: 999999 !important;
+  }
+
+  #reg-form-print-portal .oak-letterhead {
+    page: oak-a4-doc;
+    position: static !important;
+    display: block !important;
+    width: 100% !important;
+    min-height: 0 !important;
+    height: auto !important;
+    padding: 0 !important;
+    background: white !important;
+  }
+
+  #reg-form-print-portal .oak-letterhead-frame {
+    display: flex !important;
+    flex-direction: column !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-height: 272mm !important;
+    height: auto !important;
+    box-shadow: none !important;
+    border: 1.5px solid var(--doc-accent-color, #c5a880) !important;
+    padding: 12mm 14mm 16mm 14mm !important;
+    margin: 0 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 }

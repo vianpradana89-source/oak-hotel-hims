@@ -1,9 +1,33 @@
-require('dotenv').config();
 const { Pool } = require('pg');
+const {
+  assertSafeTestDatabase,
+  captureBaselineGuestFloor,
+  resolveSuperAdminActor,
+  isSellableReadyRoomStatus,
+  settleCollectibleFolioForCheckout,
+  captureBaselineCustodyFloor,
+  prepareReservationForPositiveCheckin,
+  prepareReservationForPositiveCheckout,
+  recordCleanupRollback,
+  cleanupCommittedAndOrphanTrackedFiles,
+  deleteTrackedEvidenceFiles,
+  cleanupReservationDependencyTree,
+  restorePendingAvailabilityBaseline
+} = require('./legacy_integration_fixture_support');
 
 const baseUrl = (process.argv[2] || 'http://localhost:5000').replace(/\/$/, '');
 const runId = `STAY-DATES-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
 const createdReservationIds = new Set();
+let superAdminActor = null;
+let baselineMaxGuestId = 0;
+let baselineMaxCustodyId = 0;
+const paymentTracker = {
+  evidenceFilePaths: [],
+  evidenceIds: [],
+  paymentTransactionIds: [],
+  folioEntryIds: [],
+  auditRecordIds: []
+};
 
 let fetchFn = globalThis.fetch;
 if (!fetchFn) {
@@ -74,12 +98,16 @@ function enumerateDates(startStr, endStr) {
 
 async function request(method, path, body, suffix = '') {
   const correlationId = `${runId}${suffix ? `-${suffix}` : ''}`;
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Correlation-Id': correlationId
+  };
+  if (superAdminActor?.token) {
+    headers['Authorization'] = `Bearer ${superAdminActor.token}`;
+  }
   const resp = await fetchFn(`${baseUrl}${path}`, {
     method,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Correlation-Id': correlationId
-    },
+    headers,
     body: body ? JSON.stringify(body) : undefined
   });
   const text = await resp.text();
@@ -94,7 +122,7 @@ async function request(method, path, body, suffix = '') {
 
 async function getRooms() {
   const result = await pool.query(`
-    SELECT r.id, r.room_number, r.property_id, COALESCE(rt.name, r.name) AS room_type, r.status
+    SELECT r.id, r.room_number, r.property_id, r.room_type_id, COALESCE(rt.name, r.name) AS room_type, r.status
     FROM rooms r
     LEFT JOIN room_types rt ON rt.id = r.room_type_id
     ORDER BY r.id ASC
@@ -104,6 +132,7 @@ async function getRooms() {
     id: Number(row.id),
     roomNumber: String(row.room_number || ''),
     propertyId: Number(row.property_id || 0),
+    roomTypeId: Number(row.room_type_id || 0),
     roomType: String(row.room_type || ''),
     status: String(row.status || '')
   }));
@@ -170,7 +199,7 @@ async function findSafeWindow(roomId, roomType, nights, minOffset, extraBufferNi
 async function findSafeReservationContext(nights, minOffset, extraBufferNights = 0) {
   const rooms = await getRooms();
   for (const room of rooms) {
-    if (room.status !== 'VACANT_CLEAN' && room.status !== 'CLEAN' && room.status !== 'READY' && room.status !== 'AVAILABLE') {
+    if (!isSellableReadyRoomStatus(room.status)) {
       continue;
     }
     const inHouse = await pool.query(
@@ -248,48 +277,67 @@ async function cleanupReservation(reservationId, roomStatusBaseline) {
   try {
     await client.query('BEGIN');
     const reservationResult = await client.query('SELECT * FROM reservations WHERE id = $1 FOR UPDATE', [reservationId]);
+    let cleanupPlan = null;
     if (reservationResult.rows.length === 1) {
       const reservation = reservationResult.rows[0];
       const currentStatus = String(reservation.status || '').toUpperCase();
       if (currentStatus === 'BOOKED' || currentStatus === 'CHECKED_IN') {
         const roomTypeResult = await client.query(
-          `SELECT COALESCE(rt.name, r.name) AS room_type
+          `SELECT COALESCE(rt.name, r.name) AS room_type, r.room_type_id
            FROM rooms r
            LEFT JOIN room_types rt ON rt.id = r.room_type_id
            WHERE r.id = $1`,
           [reservation.room_id]
         );
         const roomType = String(roomTypeResult.rows[0]?.room_type || '');
+        const roomTypeId = roomTypeResult.rows[0]?.room_type_id !== null && roomTypeResult.rows[0]?.room_type_id !== undefined
+          ? Number(roomTypeResult.rows[0].room_type_id)
+          : null;
         const dates = enumerateDates(
           toJakartaDateKey(reservation.check_in),
           toJakartaDateKey(reservation.check_out)
         );
         for (const date of dates) {
-          await client.query(
-            `UPDATE availability_dates
-             SET reserved_qty = reserved_qty - 1
-             WHERE room_type = $1 AND date = $2`,
-            [roomType, date]
-          );
+          if (roomTypeId !== null) {
+            await client.query(
+              `UPDATE availability_dates
+               SET reserved_qty = reserved_qty - 1
+               WHERE room_type_id = $1 AND date = $2`,
+              [roomTypeId, date]
+            );
+          } else {
+            await client.query(
+              `UPDATE availability_dates
+               SET reserved_qty = reserved_qty - 1
+               WHERE room_type = $1 AND room_type_id IS NULL AND date = $2`,
+              [roomType, date]
+            );
+          }
         }
       }
 
-      await client.query('DELETE FROM audit_logs WHERE entity = $1 AND record_id = $2::text', ['RESERVATION', String(reservationId)]);
-      await client.query(`
-        DELETE FROM housekeeping_tasks 
-        WHERE reservation_id = $1
-           OR (source_type = 'CHECKOUT_EVENT' AND source_entity_id = $2::text)
-      `, [reservationId, String(reservationId)]);
-      await client.query('DELETE FROM folio_entries WHERE reservation_id = $1', [reservationId]);
-      await client.query('DELETE FROM payment_transactions WHERE reservation_id = $1', [reservationId]);
-      await client.query('DELETE FROM reservations WHERE id = $1', [reservationId]);
+      const orphanBookingIds = [];
       if (reservation.booking_id) {
-        const siblings = await client.query('SELECT 1 FROM reservations WHERE booking_id = $1 LIMIT 1', [reservation.booking_id]);
+        const siblings = await client.query(
+          'SELECT 1 FROM reservations WHERE booking_id = $1 AND id <> $2 LIMIT 1',
+          [reservation.booking_id, reservationId]
+        );
         if (!hasRows(siblings)) {
-          await client.query('DELETE FROM audit_logs WHERE entity = $1 AND record_id = $2::text', ['BOOKING', String(reservation.booking_id)]);
-          await client.query('DELETE FROM bookings WHERE id = $1', [reservation.booking_id]);
+          orphanBookingIds.push(Number(reservation.booking_id));
         }
       }
+
+      cleanupPlan = await cleanupReservationDependencyTree(client, {
+        reservationIds: [Number(reservationId)],
+        bookingIds: orphanBookingIds,
+        correlationPrefixes: [],
+        ownedGuestNamePrefixes: [runId],
+        paymentTracker,
+        baselineMaxGuestId,
+        baselineMaxCustodyId,
+        runId,
+        evidenceFilePaths: []
+      });
     }
 
     for (const [roomId, status] of roomStatusBaseline.entries()) {
@@ -297,8 +345,13 @@ async function cleanupReservation(reservationId, roomStatusBaseline) {
     }
 
     await client.query('COMMIT');
+    if (cleanupPlan) {
+      await cleanupPlan.flushEvidenceFiles();
+    }
+    createdReservationIds.delete(Number(reservationId));
   } catch (error) {
     await client.query('ROLLBACK');
+    recordCleanupRollback(paymentTracker, [Number(reservationId)]);
     throw error;
   } finally {
     client.release();
@@ -317,7 +370,17 @@ async function expectReservationUnchanged(reservationId, baselineRow) {
 
 async function main() {
   const roomStatusBaseline = new Map();
+  let mainError = null;
+  let pendingAvailabilityRestore = null;
   try {
+    await assertSafeTestDatabase(pool);
+    baselineMaxGuestId = await captureBaselineGuestFloor(pool);
+    baselineMaxCustodyId = await captureBaselineCustodyFloor(pool);
+    const rooms = await getRooms();
+    superAdminActor = await resolveSuperAdminActor(pool, {
+      propertyId: rooms[0].propertyId
+    });
+
     // EXTEND one-night success
     {
       const context = await findSafeReservationContext(3, 0, 1);
@@ -403,6 +466,15 @@ async function main() {
       await ensureRoomStatusBaseline(checkedInContext.room.id, roomStatusBaseline);
       const checkedInWindow = checkedInContext.window;
       const checkedIn = await createReservation(checkedInContext.room.id, checkedInWindow.start, checkedInWindow.end, 'extend-checkedin');
+      await prepareReservationForPositiveCheckin(pool, {
+        reservationId: checkedIn.id,
+        propertyId: checkedInContext.room.propertyId,
+        actor: superAdminActor,
+        paymentTracker,
+        baselineMaxGuestId,
+        baselineMaxCustodyId,
+        runId
+      });
       const checkinResponse = await request('POST', `/api/reservations/${checkedIn.id}/checkin`, { property_id: checkedInContext.room.propertyId, force: true, override_guest_identity: true, override_housekeeping: true }, 'extend-checkedin-checkin');
       expect(checkinResponse.status === 200, `checkin setup failed: ${checkinResponse.status} ${checkinResponse.text}`);
       const before = await getAvailabilityMap(checkedInContext.room.roomType, enumerateDates(checkedInWindow.start, addDays(checkedInWindow.end, 1)));
@@ -489,6 +561,15 @@ async function main() {
       await ensureRoomStatusBaseline(checkedInContext.room.id, roomStatusBaseline);
       const checkedInWindow = checkedInContext.window;
       const checkedIn = await createReservation(checkedInContext.room.id, checkedInWindow.start, checkedInWindow.end, 'shorten-checkedin');
+      await prepareReservationForPositiveCheckin(pool, {
+        reservationId: checkedIn.id,
+        propertyId: checkedInContext.room.propertyId,
+        actor: superAdminActor,
+        paymentTracker,
+        baselineMaxGuestId,
+        baselineMaxCustodyId,
+        runId
+      });
       const checkinResponse = await request('POST', `/api/reservations/${checkedIn.id}/checkin`, { property_id: checkedInContext.room.propertyId, force: true, override_guest_identity: true, override_housekeeping: true }, 'shorten-checkedin-checkin');
       expect(checkinResponse.status === 200, `checkin setup failed: ${checkinResponse.status} ${checkinResponse.text}`);
       const rejected = await request('POST', `/api/reservations/${checkedIn.id}/shorten`, { property_id: checkedInContext.room.propertyId, new_check_out: addDays(checkedInWindow.end, -1) }, 'shorten-checkedin');
@@ -507,6 +588,15 @@ async function main() {
       // The adjacent conflict reservation must be created while the physical
       // room is still sellable (the check-in below flips it to OCCUPIED_CLEAN).
       const overlapConflict = await createReservation(checkedInContext.room.id, checkedInWindow.end, addDays(checkedInWindow.end, 1), 'checkedin-overlap-conflict');
+      await prepareReservationForPositiveCheckin(pool, {
+        reservationId: checkedInReservation.id,
+        propertyId: checkedInContext.room.propertyId,
+        actor: superAdminActor,
+        paymentTracker,
+        baselineMaxGuestId,
+        baselineMaxCustodyId,
+        runId
+      });
       const checkinResponse = await request('POST', `/api/reservations/${checkedInReservation.id}/checkin`, { property_id: checkedInContext.room.propertyId, force: true, override_guest_identity: true, override_housekeeping: true }, 'checkedin-guards-checkin');
       expect(checkinResponse.status === 200, `checked-in setup failed: ${checkinResponse.status} ${checkinResponse.text}`);
       const checkedInBaseline = await fetchReservationRow(checkedInReservation.id);
@@ -520,79 +610,227 @@ async function main() {
       expect(await countReservationAudits(checkedInReservation.id) === overlapAuditBefore, 'checked-in overlap request wrote an audit unexpectedly');
       await expectReservationUnchanged(checkedInReservation.id, checkedInBaseline);
       await cleanupReservation(overlapConflict.id, roomStatusBaseline);
+      await cleanupReservation(checkedInReservation.id, roomStatusBaseline);
 
       // capacity rollback
       const capacityContext = await findSafeReservationContext(2, 100, 1);
       await ensureRoomStatusBaseline(capacityContext.room.id, roomStatusBaseline);
       const capacityWindow = capacityContext.window;
       const capacityReservation = await createReservation(capacityContext.room.id, capacityWindow.start, capacityWindow.end, 'checkedin-capacity');
+      await prepareReservationForPositiveCheckin(pool, {
+        reservationId: capacityReservation.id,
+        propertyId: capacityContext.room.propertyId,
+        actor: superAdminActor,
+        paymentTracker,
+        baselineMaxGuestId,
+        baselineMaxCustodyId,
+        runId
+      });
       const capacityCheckin = await request('POST', `/api/reservations/${capacityReservation.id}/checkin`, { property_id: capacityContext.room.propertyId, force: true, override_guest_identity: true, override_housekeeping: true }, 'checkedin-capacity-checkin');
       expect(capacityCheckin.status === 200, `checked-in capacity setup failed: ${capacityCheckin.status} ${capacityCheckin.text}`);
       const capacityBaseline = await fetchReservationRow(capacityReservation.id);
       const capacityAddedDate = capacityWindow.end;
-      const capacityBefore = await getAvailabilityMap(capacityContext.room.roomType, enumerateDates(capacityWindow.start, addDays(capacityWindow.end, 1)));
       const capacityRow = await pool.query(
-        `SELECT room_type, date, total_rooms, reserved_qty
+        `SELECT id, room_type, room_type_id, date, total_rooms, reserved_qty
          FROM availability_dates
-         WHERE room_type = $1 AND date = $2
+         WHERE room_type_id = $1 AND date = $2
          FOR UPDATE`,
-        [capacityContext.room.roomType, capacityAddedDate]
+        [capacityContext.room.roomTypeId, capacityAddedDate]
       );
       expect(capacityRow.rows.length === 1, `availability row missing before capacity test for ${capacityContext.room.roomType} on ${capacityAddedDate}`);
       const capacitySnapshot = capacityRow.rows[0];
+      pendingAvailabilityRestore = {
+        mode: 'UPDATE',
+        id: Number(capacitySnapshot.id),
+        room_type: String(capacitySnapshot.room_type),
+        room_type_id: Number(capacitySnapshot.room_type_id),
+        property_id: Number(capacityContext.room.propertyId),
+        date: capacityAddedDate,
+        total_rooms: Number(capacitySnapshot.total_rooms),
+        reserved_qty: Number(capacitySnapshot.reserved_qty || 0),
+        injected_reserved_qty: Number(capacitySnapshot.total_rooms),
+        reservationId: Number(capacityReservation.id)
+      };
       await pool.query(
-        'UPDATE availability_dates SET reserved_qty = total_rooms WHERE room_type = $1 AND date = $2',
-        [capacityContext.room.roomType, capacityAddedDate]
+        'UPDATE availability_dates SET reserved_qty = total_rooms WHERE id = $1 AND room_type_id = $2 AND date = $3',
+        [Number(capacitySnapshot.id), Number(capacitySnapshot.room_type_id), capacityAddedDate]
       );
+      const capacityBefore = await getAvailabilityMap(capacityContext.room.roomType, enumerateDates(capacityWindow.start, addDays(capacityWindow.end, 1)));
       const capacityResponse = await request('POST', `/api/reservations/${capacityReservation.id}/extend`, { property_id: capacityContext.room.propertyId, new_check_out: addDays(capacityWindow.end, 1) }, 'checkedin-capacity');
       expect(capacityResponse.status === 409, `checked-in capacity should fail 409: ${capacityResponse.status} ${capacityResponse.text}`);
-      await pool.query(
-        'UPDATE availability_dates SET reserved_qty = $1 WHERE room_type = $2 AND date = $3',
-        [Number(capacitySnapshot.reserved_qty || 0), capacityContext.room.roomType, capacityAddedDate]
-      );
       const capacityAfter = await getAvailabilityMap(capacityContext.room.roomType, enumerateDates(capacityWindow.start, addDays(capacityWindow.end, 1)));
       expect(JSON.stringify([...capacityBefore.entries()]) === JSON.stringify([...capacityAfter.entries()]), 'checked-in capacity request mutated inventory');
       await expectReservationUnchanged(capacityReservation.id, capacityBaseline);
       await cleanupReservation(capacityReservation.id, roomStatusBaseline);
+      await restorePendingAvailabilityBaseline(pool, pendingAvailabilityRestore, {
+        createdReservationIds,
+        paymentTracker,
+        requireReservationDeleted: true
+      });
+      pendingAvailabilityRestore = null;
 
-      // missing availability rollback
+      // missing availability auto-seed on extend
       const missingContext = await findSafeReservationContext(2, 110, 1);
       await ensureRoomStatusBaseline(missingContext.room.id, roomStatusBaseline);
       const missingWindow = missingContext.window;
       const missingReservation = await createReservation(missingContext.room.id, missingWindow.start, missingWindow.end, 'checkedin-missing-row');
+      await prepareReservationForPositiveCheckin(pool, {
+        reservationId: missingReservation.id,
+        propertyId: missingContext.room.propertyId,
+        actor: superAdminActor,
+        paymentTracker,
+        baselineMaxGuestId,
+        baselineMaxCustodyId,
+        runId
+      });
       const missingCheckin = await request('POST', `/api/reservations/${missingReservation.id}/checkin`, { property_id: missingContext.room.propertyId, force: true, override_guest_identity: true, override_housekeeping: true }, 'checkedin-missing-row-checkin');
       expect(missingCheckin.status === 200, `checked-in missing-row setup failed: ${missingCheckin.status} ${missingCheckin.text}`);
       const missingBaseline = await fetchReservationRow(missingReservation.id);
       const missingAddedDate = missingWindow.end;
-      const missingBefore = await getAvailabilityMap(missingContext.room.roomType, enumerateDates(missingWindow.start, addDays(missingWindow.end, 1)));
-      const missingRow = await pool.query(
-        `SELECT room_type, room_type_id, date, total_rooms, reserved_qty
+      const missingExtendedCheckOut = addDays(missingWindow.end, 1);
+      const missingAllDates = enumerateDates(missingWindow.start, missingExtendedCheckOut);
+      const missingRetainedDates = enumerateDates(missingWindow.start, missingWindow.end);
+      const missingBeforeRes = await pool.query(
+        `SELECT to_char(date::date, 'YYYY-MM-DD') AS date_key, total_rooms, reserved_qty
          FROM availability_dates
-         WHERE room_type = $1 AND date = $2`,
-        [missingContext.room.roomType, missingAddedDate]
+         WHERE room_type_id = $1
+           AND date = ANY($2::date[])
+         ORDER BY date ASC`,
+        [missingContext.room.roomTypeId, missingAllDates]
+      );
+      const missingBeforeByDate = new Map(
+        missingBeforeRes.rows.map((r) => [
+          String(r.date_key),
+          { total_rooms: Number(r.total_rooms), reserved_qty: Number(r.reserved_qty || 0) }
+        ])
+      );
+      const missingPhysicalCapRes = await pool.query(
+        `SELECT COUNT(*)::int AS physical_rooms
+         FROM rooms
+         WHERE property_id = $1
+           AND room_type_id = $2
+           AND COALESCE(is_active, TRUE) = TRUE
+           AND COALESCE(UPPER(status), '') NOT IN ('OUT_OF_ORDER', 'MAINTENANCE')`,
+        [missingContext.room.propertyId, missingContext.room.roomTypeId]
+      );
+      const missingPhysicalCapacity = Number(missingPhysicalCapRes.rows[0]?.physical_rooms || 0);
+      const missingRow = await pool.query(
+        `SELECT id, room_type, room_type_id, to_char(date::date, 'YYYY-MM-DD') AS date_key, total_rooms, reserved_qty
+         FROM availability_dates
+         WHERE room_type_id = $1 AND date = $2`,
+        [missingContext.room.roomTypeId, missingAddedDate]
       );
       expect(missingRow.rows.length === 1, `availability row missing before delete test for ${missingContext.room.roomType} on ${missingAddedDate}`);
       const missingSnapshot = missingRow.rows[0];
+      pendingAvailabilityRestore = {
+        mode: 'INSERT',
+        id: Number(missingSnapshot.id),
+        room_type: String(missingSnapshot.room_type),
+        room_type_id: Number(missingSnapshot.room_type_id),
+        property_id: Number(missingContext.room.propertyId),
+        date: missingAddedDate,
+        total_rooms: Number(missingSnapshot.total_rooms),
+        reserved_qty: Number(missingSnapshot.reserved_qty || 0),
+        reservationId: Number(missingReservation.id)
+      };
       await pool.query(
-        'DELETE FROM availability_dates WHERE room_type = $1 AND date = $2',
-        [missingContext.room.roomType, missingAddedDate]
+        'DELETE FROM availability_dates WHERE id = $1 AND room_type_id = $2 AND date = $3',
+        [Number(missingSnapshot.id), Number(missingSnapshot.room_type_id), missingAddedDate]
       );
-      const missingResponse = await request('POST', `/api/reservations/${missingReservation.id}/extend`, { property_id: missingContext.room.propertyId, new_check_out: addDays(missingWindow.end, 1) }, 'checkedin-missing-row');
-      expect(missingResponse.status === 409, `checked-in missing row should fail 409: ${missingResponse.status} ${missingResponse.text}`);
-      await pool.query(
-        'INSERT INTO availability_dates (room_type, room_type_id, date, total_rooms, reserved_qty) VALUES ($1, $2, $3, $4, $5)',
-        [missingSnapshot.room_type, missingSnapshot.room_type_id, missingSnapshot.date, missingSnapshot.total_rooms, missingSnapshot.reserved_qty]
+      const missingAfterDelete = await pool.query(
+        'SELECT id FROM availability_dates WHERE room_type_id = $1 AND date = $2',
+        [Number(missingSnapshot.room_type_id), missingAddedDate]
       );
-      const missingAfter = await getAvailabilityMap(missingContext.room.roomType, enumerateDates(missingWindow.start, addDays(missingWindow.end, 1)));
-      expect(JSON.stringify([...missingBefore.entries()]) === JSON.stringify([...missingAfter.entries()]), 'checked-in missing-row request mutated inventory');
-      await expectReservationUnchanged(missingReservation.id, missingBaseline);
+      expect(missingAfterDelete.rows.length === 0, `availability row still present after DELETE for room_type_id=${missingSnapshot.room_type_id} on ${missingAddedDate}`);
+      const missingAuditBefore = await countReservationAudits(missingReservation.id);
+      const missingResponse = await request('POST', `/api/reservations/${missingReservation.id}/extend`, { property_id: missingContext.room.propertyId, new_check_out: missingExtendedCheckOut }, 'checkedin-missing-row');
+      expect(missingResponse.status === 200, `checked-in missing-row auto-seed extend failed: ${missingResponse.status} ${missingResponse.text}`);
+      expect(String(missingResponse.json?.meta?.operation) === 'EXTEND', 'checked-in missing-row extend meta missing');
+      const missingUpdatedCheck = await pool.query(
+        `SELECT r.*, b.property_id AS booking_property_id
+         FROM reservations r
+         JOIN bookings b ON b.id = r.booking_id
+         WHERE r.id = $1`,
+        [missingReservation.id]
+      );
+      expect(missingUpdatedCheck.rows.length === 1, 'checked-in missing-row reservation missing after extend');
+      const missingUpdated = missingUpdatedCheck.rows[0];
+      expect(toJakartaDateKey(missingUpdated.check_in) === toJakartaDateKey(missingBaseline.check_in), 'checked-in missing-row extend changed check_in unexpectedly');
+      expect(toJakartaDateKey(missingUpdated.check_out) === missingExtendedCheckOut, `checked-in missing-row extend did not advance check_out by one day (expected ${missingExtendedCheckOut}, got ${toJakartaDateKey(missingUpdated.check_out)})`);
+      expect(String(missingUpdated.status) === 'CHECKED_IN' && String(missingUpdated.stay_status) === 'IN_HOUSE', 'checked-in missing-row extend changed status or stay_status unexpectedly');
+      expect(
+        Number(missingUpdated.room_id) === Number(missingBaseline.room_id) &&
+        Number(missingUpdated.booking_id) === Number(missingBaseline.booking_id) &&
+        Number(missingUpdated.booking_property_id) === Number(missingContext.room.propertyId),
+        'checked-in missing-row extend altered room_id, booking_id, or property binding'
+      );
+      const missingAfterRes = await pool.query(
+        `SELECT id, room_type, room_type_id, to_char(date::date, 'YYYY-MM-DD') AS date_key, total_rooms, reserved_qty
+         FROM availability_dates
+         WHERE room_type_id = $1
+           AND date = ANY($2::date[])
+         ORDER BY date ASC`,
+        [missingContext.room.roomTypeId, missingAllDates]
+      );
+      const missingAfterByDate = new Map(
+        missingAfterRes.rows.map((r) => [
+          String(r.date_key),
+          {
+            id: Number(r.id),
+            room_type_id: Number(r.room_type_id),
+            total_rooms: Number(r.total_rooms),
+            reserved_qty: Number(r.reserved_qty || 0)
+          }
+        ])
+      );
+      const autoSeededTarget = missingAfterByDate.get(missingAddedDate);
+      expect(
+        Boolean(autoSeededTarget) &&
+        Number(autoSeededTarget.room_type_id) === Number(missingContext.room.roomTypeId) &&
+        Number(autoSeededTarget.total_rooms) === missingPhysicalCapacity &&
+        Number(autoSeededTarget.reserved_qty) === Number(missingSnapshot.reserved_qty || 0) + 1,
+        `checked-in missing-row auto-seeded ledger mismatch on ${missingAddedDate}: ${JSON.stringify(autoSeededTarget)}`
+      );
+      for (const date of missingRetainedDates) {
+        const beforeEntry = missingBeforeByDate.get(date);
+        const afterEntry = missingAfterByDate.get(date);
+        expect(
+          Boolean(beforeEntry && afterEntry) &&
+          afterEntry.total_rooms === beforeEntry.total_rooms &&
+          afterEntry.reserved_qty === beforeEntry.reserved_qty,
+          `checked-in missing-row retained night ${date} changed unexpectedly`
+        );
+      }
+      expect(await countReservationAudits(missingReservation.id) === missingAuditBefore + 1, 'checked-in missing-row extend audit was not written');
       await cleanupReservation(missingReservation.id, roomStatusBaseline);
+      await restorePendingAvailabilityBaseline(pool, pendingAvailabilityRestore, {
+        createdReservationIds,
+        paymentTracker,
+        requireReservationDeleted: true
+      });
+      pendingAvailabilityRestore = null;
 
       // CHECKED_OUT extend guard
       const checkedOutContext = await findSafeReservationContext(2, 120, 1);
       await ensureRoomStatusBaseline(checkedOutContext.room.id, roomStatusBaseline);
       const checkedOutReservation = await createReservation(checkedOutContext.room.id, checkedOutContext.window.start, checkedOutContext.window.end, 'checkedout-guard');
+      await prepareReservationForPositiveCheckin(pool, {
+        reservationId: checkedOutReservation.id,
+        propertyId: checkedOutContext.room.propertyId,
+        actor: superAdminActor,
+        paymentTracker,
+        baselineMaxGuestId,
+        baselineMaxCustodyId,
+        runId
+      });
       expect((await request('POST', `/api/reservations/${checkedOutReservation.id}/checkin`, { property_id: checkedOutContext.room.propertyId, force: true, override_guest_identity: true, override_housekeeping: true }, 'checkedout-guard-checkin')).status === 200, 'checked-out guard setup check-in failed');
+      await prepareReservationForPositiveCheckout(pool, {
+        reservationId: checkedOutReservation.id,
+        propertyId: checkedOutContext.room.propertyId,
+        actor: superAdminActor,
+        paymentTracker,
+        baselineMaxCustodyId
+      });
       expect((await request('POST', `/api/reservations/${checkedOutReservation.id}/checkout`, { property_id: checkedOutContext.room.propertyId, skip_inspection: true }, 'checkedout-guard-checkout')).status === 200, 'checked-out guard checkout failed');
       const checkedOutResponse = await request('POST', `/api/reservations/${checkedOutReservation.id}/extend`, { property_id: checkedOutContext.room.propertyId, new_check_out: addDays(checkedOutContext.window.end, 1) }, 'checkedout-guard');
       expect(checkedOutResponse.status === 409, `checked-out extend should fail 409: ${checkedOutResponse.status} ${checkedOutResponse.text}`);
@@ -658,6 +896,15 @@ async function main() {
       createdReservationIds.add(siblingTargetId);
       createdReservationIds.add(siblingOtherId);
       const siblingBaseline = await fetchReservationRow(siblingOtherId);
+      await prepareReservationForPositiveCheckin(pool, {
+        reservationId: siblingTargetId,
+        propertyId: siblingPrimary.room.propertyId,
+        actor: superAdminActor,
+        paymentTracker,
+        baselineMaxGuestId,
+        baselineMaxCustodyId,
+        runId
+      });
       expect((await request('POST', `/api/reservations/${siblingTargetId}/checkin`, { property_id: siblingPrimary.room.propertyId, force: true, override_guest_identity: true, override_housekeeping: true }, 'sibling-target-checkin')).status === 200, 'sibling target check-in failed');
       const siblingExtendResponse = await request('POST', `/api/reservations/${siblingTargetId}/extend`, { property_id: siblingPrimary.room.propertyId, new_check_out: addDays(siblingPrimary.window.end, 1) }, 'sibling-target-extend');
       expect(siblingExtendResponse.status === 200, `sibling target extend failed: ${siblingExtendResponse.status} ${siblingExtendResponse.text}`);
@@ -673,15 +920,45 @@ async function main() {
     console.log('Reservation stay-date workflows');
     console.log('PASS | extend success, no-op, overlap guard, status guard');
     console.log('PASS | shorten success, no-op, direction guard, status guard');
+  } catch (err) {
+    mainError = err;
   } finally {
+    let cleanupFailure = null;
     for (const reservationId of Array.from(createdReservationIds).sort((a, b) => b - a)) {
       try {
         await cleanupReservation(reservationId, roomStatusBaseline);
       } catch (cleanupError) {
+        cleanupFailure = cleanupFailure || cleanupError;
         console.error(`Cleanup failed for reservation ${reservationId}: ${cleanupError.message}`);
       }
     }
+    if (pendingAvailabilityRestore) {
+      try {
+        await restorePendingAvailabilityBaseline(pool, pendingAvailabilityRestore, {
+          createdReservationIds,
+          paymentTracker,
+          cleanupFailure,
+          requireReservationDeleted: true
+        });
+        pendingAvailabilityRestore = null;
+      } catch (restoreErr) {
+        cleanupFailure = cleanupFailure || restoreErr;
+      }
+    }
+    try {
+      await cleanupCommittedAndOrphanTrackedFiles(pool, paymentTracker);
+    } catch (fileCleanupError) {
+      cleanupFailure = cleanupFailure || fileCleanupError;
+    }
     await pool.end();
+    if (mainError && cleanupFailure) {
+      mainError.cleanupError = cleanupFailure;
+      mainError.message = `${mainError.message} | Cleanup also failed: ${cleanupFailure.message}`;
+      throw mainError;
+    }
+    if (mainError || cleanupFailure) {
+      throw mainError || cleanupFailure;
+    }
   }
 }
 

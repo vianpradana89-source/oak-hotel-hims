@@ -7,6 +7,7 @@
 import { depositApi, identityCustodyApi } from '../deposits/depositApi';
 import type {
   FolioFinancials,
+  ThermalChargeLineItem,
   ThermalDeposit,
   ThermalIdentityRecord,
   ThermalReceiptReservation,
@@ -27,12 +28,83 @@ export async function fetchFolioFinancials(
   }
   const json = await res.json();
   const fin = json?.data?.authoritative_financials;
+  const resDto = json?.data?.reservation;
+  const rawEntries: any[] = Array.isArray(json?.data?.entries)
+    ? json.data.entries
+    : Array.isArray(json?.data?.folio)
+      ? json.data.folio
+      : [];
+
+  const activeEntries = [...rawEntries]
+    .filter((ent) => {
+      if (!ent || ent.is_voided) return false;
+      const statusUpper = String(ent.status || 'POSTED').toUpperCase();
+      if (statusUpper === 'VOIDED' || statusUpper === 'REVERSED') return false;
+      const entryTypeUpper = String(ent.entry_type || '').toUpperCase();
+      if (entryTypeUpper === 'REVERSAL') return false;
+      return true;
+    })
+    .sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+
+  let roomChargeSum = 0;
+  let creditDiscountSum = 0;
+  const additionalCharges: ThermalChargeLineItem[] = [];
+  const systemDebitTypes = new Set(['PAYMENT_VOID', 'PAYMENT_REVERSAL', 'REFUND_DEBIT', 'DEPOSIT_UNAPPLY']);
+
+  for (const ent of activeEntries) {
+    const dir = String(ent.direction || ent.amount_type || 'DEBIT').toUpperCase();
+    const entryTypeUpper = String(ent.entry_type || ent.source_type || '').toUpperCase();
+    const sourceTypeUpper = String(ent.source_type || '').toUpperCase();
+    const amt = Math.max(0, Math.round(Number(ent.amount || 0)));
+    if (amt <= 0) continue;
+
+    if (dir === 'CREDIT') {
+      if (entryTypeUpper === 'DISCOUNT' || sourceTypeUpper === 'GLOBAL_DISCOUNT') {
+        creditDiscountSum += amt;
+      }
+      continue;
+    }
+
+    if (systemDebitTypes.has(entryTypeUpper)) {
+      continue;
+    }
+
+    const isRoomCharge = entryTypeUpper === 'ROOM_CHARGE' || sourceTypeUpper === 'ROOM_CHARGE';
+    if (isRoomCharge) {
+      roomChargeSum += amt;
+    } else {
+      const qty = Math.max(1, Number(ent.quantity || 1));
+      const baseName = String(ent.description || ent.rule_name_snapshot || ent.entry_type || 'Layanan Tambahan').trim();
+      const label = qty > 1 && !baseName.includes(`${qty}`) ? `${baseName} (${qty}x)` : baseName;
+      additionalCharges.push({
+        id: Number(ent.id) || undefined,
+        label,
+        amount: amt,
+      });
+    }
+  }
+
+  const totalPrice = Math.round(Number(fin?.total_price ?? 0));
+  const additionalTotal = additionalCharges.reduce((s, item) => s + item.amount, 0);
+  const resDiscount = Math.max(
+    creditDiscountSum,
+    Math.round(Number(resDto?.discount_amount || resDto?.global_discount_amount || 0))
+  );
+  const effectiveRoomCharge =
+    roomChargeSum > 0
+      ? roomChargeSum
+      : Math.max(0, totalPrice + resDiscount - additionalTotal);
+
   return {
     total_price: fin?.total_price ?? 0,
     amount_paid: fin?.amount_paid ?? 0,
     applied_deposit: fin?.applied_deposit ?? 0,
     remaining_balance: fin?.remaining_balance ?? 0,
     payment_status: (fin?.payment_status ?? 'UNPAID') as FolioFinancials['payment_status'],
+    room_charge: effectiveRoomCharge,
+    additional_charges: additionalCharges,
+    discount_amount: resDiscount,
+    stay_type: resDto?.stay_type ?? null,
   };
 }
 

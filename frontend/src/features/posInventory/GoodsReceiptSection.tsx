@@ -53,8 +53,10 @@ function formatQty(value: number | string | null | undefined): string {
 function isPoEligibleForReceipt(p: PosPurchaseOrder): boolean {
   const st = String(p.status || '').toUpperCase();
   const app = String(p.approval_status || '').toUpperCase();
+  const rec = String((p as any).receiving_status || '').toUpperCase();
   if (['CANCELLED', 'REJECTED', 'DRAFT', 'PENDING_APPROVAL', 'COMPLETED'].includes(st)) return false;
   if (['REJECTED', 'DRAFT', 'PENDING_APPROVAL'].includes(app)) return false;
+  if (['RECEIVED', 'DITERIMA', 'DITERIMA_LENGKAP', 'COMPLETED'].includes(rec)) return false;
   return app === 'APPROVED' || (!app && ['APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED'].includes(st));
 }
 
@@ -743,7 +745,13 @@ export default function GoodsReceiptSection({
         setErrorMsg('Belum ada lokasi gudang fisik aktif yang dikonfigurasi.');
       }
 
-      setApprovedPurchases(purchasesRes);
+      const postedTxIds = new Set(
+        receipts
+          .filter((r) => String(r.status || '').toUpperCase() === 'POSTED' && r.transaction_id)
+          .map((r) => Number(r.transaction_id))
+      );
+      const filteredPurchases = purchasesRes.filter((tx) => !postedTxIds.has(Number(tx.id)));
+      setApprovedPurchases(filteredPurchases);
 
       // Filter POs that can be received (APPROVED and not pending re-approval)
       const receivablePos = poRes.orders.filter((p) => isPoEligibleForReceipt(p));
@@ -755,10 +763,10 @@ export default function GoodsReceiptSection({
         setReceiptType('FROM_PO');
         setSelectedPoId(String(receivablePos[0].id));
         void handleSelectPoChange(String(receivablePos[0].id));
-      } else if (purchasesRes.length > 0) {
+      } else if (filteredPurchases.length > 0) {
         setReceiptType('FROM_PURCHASE');
-        setSelectedPurchaseTxId(String(purchasesRes[0].id));
-        void handleSelectPurchaseTxChange(String(purchasesRes[0].id));
+        setSelectedPurchaseTxId(String(filteredPurchases[0].id));
+        void handleSelectPurchaseTxChange(String(filteredPurchases[0].id));
       } else {
         setReceiptType('FROM_PO');
         setFormItems([]);
@@ -1377,19 +1385,19 @@ export default function GoodsReceiptSection({
   return (
     <div className="space-y-5">
       {/* Context Header Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-2xl border border-gray-200/80 shadow-xs">
-        <div>
-          <div className="flex items-center gap-2 mb-1">
-            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-wider bg-emerald-50 text-emerald-800 border border-emerald-200/60 uppercase">
-              Manajemen Persediaan
-            </span>
-            <span className="text-xs text-gray-400">•</span>
-            <span className="text-xs text-gray-500">Property #{propertyId || 1}</span>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-gray-200/80 shadow-xs">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
+            </svg>
           </div>
-          <h1 className="text-2xl font-black text-gray-900 tracking-tight">Penerimaan Barang (GRN)</h1>
-          <p className="text-xs sm:text-sm text-gray-500 mt-1">
-            Pencatatan fisik barang datang ke lokasi gudang (dari PO, Faktur Pembelian, atau Pembelian Langsung), pengelolaan draft, serta posting saldo stok &amp; biaya rata-rata (Moving Average Cost).
-          </p>
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 leading-tight">Penerimaan Barang</h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Pencatatan fisik barang datang ke lokasi gudang (dari PO, Faktur Pembelian, atau Pembelian Langsung) serta posting saldo stok.
+            </p>
+          </div>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <button

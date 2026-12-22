@@ -1,9 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { EmptyState, formatIdr, formatNumber, LaporanDropdown } from './laporanUi';
+import {
+  EmptyState,
+  formatIdr,
+  formatNumber,
+  LaporanDropdown,
+  paginateRows,
+  TablePaginationFooter,
+  type ReportPageSize,
+} from './laporanUi';
 import { downloadExportXml } from './exportLaporan';
 import {
-  IconChevronLeft,
-  IconChevronRight,
   IconEye,
   IconFileSpreadsheet,
   IconFileText,
@@ -263,6 +269,7 @@ export interface BuktiBayarModalInfo {
   reservationId?: number | null;
   attachmentId?: number | null;
   paymentEvidenceId?: number | null;
+  otaVoucherId?: number | null;
   buktiBayarPath?: string | null;
 }
 
@@ -270,12 +277,14 @@ export function buildSalesProofUrl(params: {
   propertyId?: number | null;
   paymentEvidenceId?: number | null;
   attachmentId?: number | null;
+  otaVoucherId?: number | null;
   reservationId?: number | null;
   buktiBayarPath?: string | null;
 }): string | null {
   const hasEvidence =
     (params.paymentEvidenceId && Number(params.paymentEvidenceId) > 0) ||
     (params.attachmentId && Number(params.attachmentId) > 0) ||
+    (params.otaVoucherId && Number(params.otaVoucherId) > 0) ||
     Boolean(params.buktiBayarPath && String(params.buktiBayarPath).trim());
   if (!hasEvidence) return null;
 
@@ -286,6 +295,9 @@ export function buildSalesProofUrl(params: {
   }
   if (params.attachmentId && Number(params.attachmentId) > 0) {
     qs.set('attachment_id', String(params.attachmentId));
+  }
+  if (params.otaVoucherId && Number(params.otaVoucherId) > 0) {
+    qs.set('booking_evidence_id', String(params.otaVoucherId));
   }
   if (params.reservationId && Number(params.reservationId) > 0) {
     qs.set('reservation_id', String(params.reservationId));
@@ -334,6 +346,7 @@ export const BuktiBayarThumbnailCell: React.FC<{
     propertyId: info.propertyId,
     paymentEvidenceId: info.paymentEvidenceId,
     attachmentId: info.attachmentId,
+    otaVoucherId: info.otaVoucherId,
     reservationId: info.reservationId,
     buktiBayarPath: info.buktiBayarPath,
   });
@@ -428,6 +441,7 @@ export const BuktiBayarModal: React.FC<{
         propertyId: info.propertyId,
         paymentEvidenceId: info.paymentEvidenceId,
         attachmentId: info.attachmentId,
+        otaVoucherId: info.otaVoucherId,
         reservationId: info.reservationId,
         buktiBayarPath: info.buktiBayarPath,
       })
@@ -971,7 +985,7 @@ export const SubViewSumberTransaksi: React.FC<{
 }> = ({ roomSales, posItems }) => {
   const [originFilter, setOriginFilter] = useState<TxOriginFilter>('ALL');
   const [page, setPage] = useState(1);
-  const pageSize = 10;
+  const [pageSize, setPageSize] = useState<ReportPageSize>(20);
 
   const allItems = useMemo(() => {
     const roomMapped = roomSales.map((r) => {
@@ -1019,9 +1033,7 @@ export const SubViewSumberTransaksi: React.FC<{
   const filtered =
     originFilter === 'ALL' ? allItems : allItems.filter((i) => i.origin === originFilter);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const pageSlice = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const { paginatedRows: pageSlice, safePage } = paginateRows(filtered, page, pageSize);
 
   return (
     <div className="space-y-4">
@@ -1166,33 +1178,14 @@ export const SubViewSumberTransaksi: React.FC<{
             </tbody>
           </table>
         </div>
-        <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500">
-          <span>
-            Menampilkan {filtered.length === 0 ? 0 : (safePage - 1) * pageSize + 1}–
-            {Math.min(safePage * pageSize, filtered.length)} dari {filtered.length}
-          </span>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              disabled={safePage <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="p-1.5 rounded border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
-            >
-              <IconChevronLeft className="w-3.5 h-3.5" />
-            </button>
-            <span className="px-2.5 py-1 rounded bg-emerald-800 text-white font-bold text-xs">
-              {safePage}
-            </span>
-            <button
-              type="button"
-              disabled={safePage >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              className="p-1.5 rounded border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
-            >
-              <IconChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
+        <TablePaginationFooter
+          totalFiltered={filtered.length}
+          totalAll={allItems.length}
+          page={safePage}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={setPageSize}
+        />
       </div>
     </div>
   );
@@ -1307,54 +1300,195 @@ export const SubViewPenjualanLabaRugi: React.FC<{
 export const SubViewDibatalkan: React.FC<{ cancelled: CancelledBookingRow[] }> = ({
   cancelled,
 }) => {
-  const totalLost = cancelled.reduce((s, c) => s + (Number(c.lost_revenue) || 0), 0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<ReportPageSize>(20);
+  const [filterType, setFilterType] = useState<'ALL' | 'NO_SHOW' | 'CANCELLED'>('ALL');
+
+  const isRowNoShow = (c: CancelledBookingRow) =>
+    Boolean(c.is_no_show) ||
+    String(c.stay_status || '').toUpperCase() === 'NO_SHOW' ||
+    String(c.cancel_reason || '').toUpperCase().includes('[NO-SHOW]');
+
+  const noShowRows = cancelled.filter(isRowNoShow);
+  const regularCancelledRows = cancelled.filter((c) => !isRowNoShow(c));
+
+  const filteredList =
+    filterType === 'NO_SHOW'
+      ? noShowRows
+      : filterType === 'CANCELLED'
+      ? regularCancelledRows
+      : cancelled;
+
+  const totalLostCancel = regularCancelledRows.reduce(
+    (s, c) => s + (Number(c.lost_revenue) || 0),
+    0
+  );
+  const totalLostNoShow = noShowRows.reduce((s, c) => s + (Number(c.lost_revenue) || 0), 0);
+  const totalPenaltyIncome = cancelled.reduce(
+    (s, c) => s + (Number(c.penalty_amount) || 0),
+    0
+  );
+
+  const { paginatedRows, safePage } = paginateRows(filteredList, page, pageSize);
 
   return (
     <div className="space-y-4">
-      <div className="bg-rose-50/70 border border-rose-200 rounded-xl p-4">
-        <div className="text-xs text-slate-600 font-semibold">Total Dibatalkan</div>
-        <div className="text-2xl font-extrabold text-rose-600 mt-1">{cancelled.length} booking</div>
-        <div className="text-xs text-slate-500 mt-1">
-          Potensi pendapatan hilang:{' '}
-          <strong className="text-slate-800">{formatIdr(totalLost)}</strong>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="bg-rose-50/70 border border-rose-200 rounded-xl p-4">
+          <div className="text-xs text-slate-600 font-semibold">Booking Dibatalkan (Cancelled)</div>
+          <div className="text-2xl font-extrabold text-rose-600 mt-1">
+            {regularCancelledRows.length} kamar
+          </div>
+          <div className="text-xs text-slate-500 mt-1">
+            Potensi batal:{' '}
+            <strong className="text-slate-800">{formatIdr(totalLostCancel)}</strong>
+          </div>
+        </div>
+
+        <div className="bg-amber-50/80 border border-amber-200 rounded-xl p-4">
+          <div className="text-xs text-amber-900 font-semibold">Tamu No-Show (Tidak Hadir)</div>
+          <div className="text-2xl font-extrabold text-amber-700 mt-1">
+            {noShowRows.length} kamar
+          </div>
+          <div className="text-xs text-amber-800/80 mt-1">
+            Nilai booking awal:{' '}
+            <strong className="text-amber-950">{formatIdr(totalLostNoShow)}</strong>
+          </div>
+        </div>
+
+        <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-4">
+          <div className="text-xs text-emerald-900 font-semibold">
+            Pemasukan Penalti No-Show (Masuk Kas)
+          </div>
+          <div className="text-2xl font-extrabold text-emerald-700 mt-1">
+            {formatIdr(totalPenaltyIncome)}
+          </div>
+          <div className="text-xs text-emerald-800/80 mt-1">
+            Otomatis tercatat di Laporan Pemasukan &amp; Laba Rugi
+          </div>
         </div>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs space-y-2.5">
-        <div className="text-xs font-bold text-slate-800">Daftar Booking Dibatalkan</div>
-        {cancelled.length === 0 ? (
-          <EmptyState
-            title="Tidak ada booking dibatalkan"
-            message="Tidak ditemukan reservasi berstatus BATAL pada periode ini."
-          />
-        ) : (
-          <div className="space-y-2">
-            {cancelled.map((c) => (
-              <div
-                key={c.reservation_id}
-                className="flex items-center justify-between px-4 py-3 rounded-xl bg-rose-50/40 border border-rose-200/70 text-xs"
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="px-2 py-0.5 rounded bg-rose-200/80 text-rose-800 font-extrabold text-[10px]">
-                      BATAL
-                    </span>
-                    <span className="font-bold text-slate-900">{c.guest_name}</span>
-                  </div>
-                  <div className="text-[11px] text-slate-500 font-mono">
-                    {c.booking_code} • {c.room_number} {c.room_type_name} ({c.room_number}) •{' '}
-                    {c.nights} malam
-                  </div>
-                </div>
-                <div className="text-right">
-                  <div className="text-[11px] text-slate-500">{c.cancelled_date || c.check_in}</div>
-                  <div className="font-extrabold text-rose-600 mt-0.5 tabular-nums">
-                    {formatIdr(c.lost_revenue)}
-                  </div>
-                </div>
-              </div>
-            ))}
+      <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+        <div className="p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold text-slate-800">
+              Daftar Reservasi Dibatalkan &amp; Tamu No-Show
+            </div>
+            <div className="flex items-center gap-1.5">
+              {(
+                [
+                  { key: 'ALL', label: `Semua (${cancelled.length})` },
+                  { key: 'NO_SHOW', label: `Khusus No-Show (${noShowRows.length})` },
+                  { key: 'CANCELLED', label: `Khusus Batal (${regularCancelledRows.length})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => {
+                    setFilterType(tab.key);
+                    setPage(1);
+                  }}
+                  className={`px-3 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                    filterType === tab.key
+                      ? 'bg-emerald-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
           </div>
+
+          {filteredList.length === 0 ? (
+            <EmptyState
+              title={
+                filterType === 'NO_SHOW'
+                  ? 'Tidak ada tamu No-Show'
+                  : 'Tidak ada booking dibatalkan / No-Show'
+              }
+              message="Tidak ditemukan data pada kategori dan periode yang dipilih."
+            />
+          ) : (
+            <div className="space-y-2">
+              {paginatedRows.map((c) => {
+                const noShow = isRowNoShow(c);
+                const penaltyAmt = Number(c.penalty_amount) || 0;
+                return (
+                  <div
+                    key={c.reservation_id}
+                    className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs ${
+                      noShow
+                        ? 'bg-amber-50/50 border-amber-200/80'
+                        : 'bg-rose-50/40 border-rose-200/70'
+                    }`}
+                  >
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`px-2 py-0.5 rounded font-extrabold text-[10px] ${
+                            noShow
+                              ? 'bg-amber-200/90 text-amber-950'
+                              : 'bg-rose-200/80 text-rose-800'
+                          }`}
+                        >
+                          {noShow ? 'NO-SHOW' : 'BATAL'}
+                        </span>
+                        <span className="font-bold text-slate-900">{c.guest_name}</span>
+                        {c.booking_channel && (
+                          <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-[10px] font-semibold text-slate-600">
+                            {c.booking_channel}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-mono">
+                        {c.booking_code} • {c.room_number} {c.room_type_name} • Check-in:{' '}
+                        {c.check_in} ({c.nights} malam)
+                      </div>
+                      {c.cancel_reason && (
+                        <div className="text-[11px] text-slate-600">
+                          Keterangan: <span className="font-medium">{c.cancel_reason}</span>
+                          {c.actor_name ? ` • Petugas: ${c.actor_name}` : ''}
+                        </div>
+                      )}
+                    </div>
+                    <div className="text-right space-y-1">
+                      <div className="text-[11px] text-slate-500">
+                        Tanggal: {c.cancelled_date || c.check_in}
+                      </div>
+                      <div className="font-bold text-slate-700 tabular-nums">
+                        Nilai Booking: {formatIdr(c.lost_revenue)}
+                      </div>
+                      {noShow && (
+                        <div>
+                          {penaltyAmt > 0 ? (
+                            <span className="inline-block px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-900 font-extrabold text-[11px] tabular-nums">
+                              + Pemasukan Penalti: {formatIdr(penaltyAmt)}
+                            </span>
+                          ) : (
+                            <span className="inline-block px-2 py-0.5 rounded-md bg-stone-200/80 text-stone-700 font-semibold text-[10px]">
+                              Tanpa Penalti (Rp 0)
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        {filteredList.length > 0 && (
+          <TablePaginationFooter
+            totalFiltered={filteredList.length}
+            page={safePage}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+          />
         )}
       </div>
     </div>
@@ -1569,6 +1703,8 @@ export const SubViewTipePelanggan: React.FC<{
 }> = ({ roomSales, posItems }) => {
   const [selectedSegment, setSelectedSegment] = useState<string>('ALL');
   const [innerTab, setInnerTab] = useState<'ringkasan' | 'grafik' | 'detail'>('grafik');
+  const [detailPage, setDetailPage] = useState(1);
+  const [detailPageSize, setDetailPageSize] = useState<ReportPageSize>(20);
 
   const records = useMemo(() => {
     const rList = roomSales.map((r) => ({
@@ -1855,44 +1991,59 @@ export const SubViewTipePelanggan: React.FC<{
         </div>
       )}
 
-      {innerTab === 'detail' && (
-        <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
-          <div className="max-h-96 overflow-y-auto">
-            <table className="min-w-full text-xs divide-y divide-slate-200">
-              <thead className="bg-slate-50 text-slate-600 font-semibold text-[11px] sticky top-0">
-                <tr>
-                  <th className="py-2.5 px-3.5 text-left">No. Booking</th>
-                  <th className="py-2.5 px-3.5 text-left">Tanggal</th>
-                  <th className="py-2.5 px-3.5 text-left">Pelanggan</th>
-                  <th className="py-2.5 px-3.5 text-left">Tipe Pelanggan</th>
-                  <th className="py-2.5 px-3.5 text-left">Item / Kamar</th>
-                  <th className="py-2.5 px-3.5 text-right">Nominal</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filtered.map((r) => (
-                  <tr key={r.id} className="hover:bg-slate-50/80">
-                    <td className="py-2.5 px-3.5 font-mono text-[11px] font-semibold text-blue-700">
-                      {r.bid}
-                    </td>
-                    <td className="py-2.5 px-3.5 text-slate-600">{r.date}</td>
-                    <td className="py-2.5 px-3.5 font-semibold text-slate-800">{r.customer}</td>
-                    <td className="py-2.5 px-3.5">
-                      <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 text-[10px] font-bold">
-                        {r.segment}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3.5 text-slate-700">{r.item}</td>
-                    <td className="py-2.5 px-3.5 text-right font-bold text-emerald-700 tabular-nums">
-                      {formatIdr(r.amount)}
-                    </td>
+      {innerTab === 'detail' && (() => {
+        const { paginatedRows: pagedDetail, safePage: safeDetailPage } = paginateRows(
+          filtered,
+          detailPage,
+          detailPageSize
+        );
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+            <div className="max-h-96 overflow-y-auto">
+              <table className="min-w-full text-xs divide-y divide-slate-200">
+                <thead className="bg-slate-50 text-slate-600 font-semibold text-[11px] sticky top-0">
+                  <tr>
+                    <th className="py-2.5 px-3.5 text-left">No. Booking</th>
+                    <th className="py-2.5 px-3.5 text-left">Tanggal</th>
+                    <th className="py-2.5 px-3.5 text-left">Pelanggan</th>
+                    <th className="py-2.5 px-3.5 text-left">Tipe Pelanggan</th>
+                    <th className="py-2.5 px-3.5 text-left">Item / Kamar</th>
+                    <th className="py-2.5 px-3.5 text-right">Nominal</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {pagedDetail.map((r) => (
+                    <tr key={r.id} className="hover:bg-slate-50/80">
+                      <td className="py-2.5 px-3.5 font-mono text-[11px] font-semibold text-blue-700">
+                        {r.bid}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-slate-600">{r.date}</td>
+                      <td className="py-2.5 px-3.5 font-semibold text-slate-800">{r.customer}</td>
+                      <td className="py-2.5 px-3.5">
+                        <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 text-[10px] font-bold">
+                          {r.segment}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3.5 text-slate-700">{r.item}</td>
+                      <td className="py-2.5 px-3.5 text-right font-bold text-emerald-700 tabular-nums">
+                        {formatIdr(r.amount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <TablePaginationFooter
+              totalFiltered={filtered.length}
+              totalAll={records.length}
+              page={safeDetailPage}
+              pageSize={detailPageSize}
+              onPageChange={setDetailPage}
+              onPageSizeChange={setDetailPageSize}
+            />
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };
@@ -1903,6 +2054,8 @@ export const SubViewTipePelanggan: React.FC<{
 
 export const SubViewLaporanPpn: React.FC<{ data: AnalyticsHubData }> = ({ data }) => {
   const [ppnMode, setPpnMode] = useState<'ALL' | 'INCLUDE' | 'EXCLUDE'>('ALL');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<ReportPageSize>(20);
   const includeTaxByDefault = Boolean(data.pricing_settings?.prices_include_tax);
 
   const taxRows = useMemo(() => {
@@ -1977,6 +2130,11 @@ export const SubViewLaporanPpn: React.FC<{ data: AnalyticsHubData }> = ({ data }
 
   const visibleRows =
     ppnMode === 'ALL' ? taxRows : taxRows.filter((r) => r.kind === ppnMode);
+  const { paginatedRows: pagedPpnRows, safePage: safePpnPage } = paginateRows(
+    visibleRows,
+    page,
+    pageSize
+  );
 
   return (
     <div className="space-y-4">
@@ -2043,45 +2201,55 @@ export const SubViewLaporanPpn: React.FC<{ data: AnalyticsHubData }> = ({ data }
             Tidak ada transaksi dengan PPN pada periode ini.
           </div>
         ) : (
-          <div className="overflow-auto max-h-[calc(100vh-280px)]">
-            <table className="min-w-full text-xs divide-y divide-slate-200">
-              <thead className="sticky top-0 z-20 bg-slate-50 text-slate-600 font-semibold text-[11px] shadow-2xs">
-                <tr>
-                  <th className="py-2.5 px-3.5 text-left">No. Booking</th>
-                  <th className="py-2.5 px-3.5 text-left">Tanggal</th>
-                  <th className="py-2.5 px-3.5 text-left">Pelanggan</th>
-                  <th className="py-2.5 px-3.5 text-left">Item / Kamar</th>
-                  <th className="py-2.5 px-3.5 text-center">Jenis PPN</th>
-                  <th className="py-2.5 px-3.5 text-right">DPP</th>
-                  <th className="py-2.5 px-3.5 text-right">PPN</th>
-                  <th className="py-2.5 px-3.5 text-right">Total</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {visibleRows.map((r) => (
-                  <tr key={r.key} className="hover:bg-slate-50/80">
-                    <td className="py-2.5 px-3.5 font-mono text-[11px] font-semibold text-blue-700">
-                      {r.bid}
-                    </td>
-                    <td className="py-2.5 px-3.5 text-slate-600">{r.date}</td>
-                    <td className="py-2.5 px-3.5 font-medium text-slate-800">{r.customer}</td>
-                    <td className="py-2.5 px-3.5 text-slate-700">{r.label}</td>
-                    <td className="py-2.5 px-3.5 text-center">
-                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
-                        PPN {r.kind}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3.5 text-right tabular-nums">{formatIdr(r.dpp)}</td>
-                    <td className="py-2.5 px-3.5 text-right font-semibold text-amber-700 tabular-nums">
-                      {formatIdr(r.ppn)}
-                    </td>
-                    <td className="py-2.5 px-3.5 text-right font-bold text-emerald-700 tabular-nums">
-                      {formatIdr(r.total)}
-                    </td>
+          <div className="border border-slate-200 rounded-xl overflow-hidden">
+            <div className="overflow-auto max-h-[calc(100vh-280px)]">
+              <table className="min-w-full text-xs divide-y divide-slate-200">
+                <thead className="sticky top-0 z-20 bg-slate-50 text-slate-600 font-semibold text-[11px] shadow-2xs">
+                  <tr>
+                    <th className="py-2.5 px-3.5 text-left">No. Booking</th>
+                    <th className="py-2.5 px-3.5 text-left">Tanggal</th>
+                    <th className="py-2.5 px-3.5 text-left">Pelanggan</th>
+                    <th className="py-2.5 px-3.5 text-left">Item / Kamar</th>
+                    <th className="py-2.5 px-3.5 text-center">Jenis PPN</th>
+                    <th className="py-2.5 px-3.5 text-right">DPP</th>
+                    <th className="py-2.5 px-3.5 text-right">PPN</th>
+                    <th className="py-2.5 px-3.5 text-right">Total</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {pagedPpnRows.map((r) => (
+                    <tr key={r.key} className="hover:bg-slate-50/80">
+                      <td className="py-2.5 px-3.5 font-mono text-[11px] font-semibold text-blue-700">
+                        {r.bid}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-slate-600">{r.date}</td>
+                      <td className="py-2.5 px-3.5 font-medium text-slate-800">{r.customer}</td>
+                      <td className="py-2.5 px-3.5 text-slate-700">{r.label}</td>
+                      <td className="py-2.5 px-3.5 text-center">
+                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
+                          PPN {r.kind}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right tabular-nums">{formatIdr(r.dpp)}</td>
+                      <td className="py-2.5 px-3.5 text-right font-semibold text-amber-700 tabular-nums">
+                        {formatIdr(r.ppn)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-bold text-emerald-700 tabular-nums">
+                        {formatIdr(r.total)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <TablePaginationFooter
+              totalFiltered={visibleRows.length}
+              totalAll={taxRows.length}
+              page={safePpnPage}
+              pageSize={pageSize}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
+            />
           </div>
         )}
       </div>
@@ -2098,6 +2266,8 @@ export const SubViewOvernightVsDayUse: React.FC<{
 }> = ({ roomSales, showRoomRateCol = false }) => {
   const [stayFilter, setStayFilter] = useState<'ALL' | 'OVERNIGHT' | 'DAY_USE'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<ReportPageSize>(20);
 
   const isDayUseStay = (r: RoomSaleRow): boolean => {
     const st = String(r.stay_type || '').toUpperCase();
@@ -2525,97 +2695,107 @@ export const SubViewOvernightVsDayUse: React.FC<{
           </div>
         </div>
 
-        <div className="overflow-x-auto max-h-[480px] overflow-y-auto border border-slate-200 rounded-xl">
-          <table className="min-w-full text-xs divide-y divide-slate-200">
-            <thead className="sticky top-0 z-10 bg-slate-50 text-slate-600 font-semibold text-[11px]">
-              <tr>
-                <th className="py-2.5 px-3 text-left">No. Booking</th>
-                <th className="py-2.5 px-3 text-center">Kategori</th>
-                <th className="py-2.5 px-3 text-left">Tamu</th>
-                <th className="py-2.5 px-3 text-left">Kamar</th>
-                <th className="py-2.5 px-3 text-left">Check-In</th>
-                <th className="py-2.5 px-3 text-left">Check-Out</th>
-                <th className="py-2.5 px-3 text-center">Durasi</th>
-                <th className="py-2.5 px-3 text-right">Diskon</th>
-                <th className="py-2.5 px-3 text-right">Total Biaya</th>
-                {showRoomRateCol && <th className="py-2.5 px-3 text-right">Room Rate</th>}
-                <th className="py-2.5 px-3 text-left">Metode Bayar</th>
-                <th className="py-2.5 px-3 text-center">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {filteredDetailRows.length === 0 ? (
+        <div className="border border-slate-200 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto max-h-[480px] overflow-y-auto">
+            <table className="min-w-full text-xs divide-y divide-slate-200">
+              <thead className="sticky top-0 z-10 bg-slate-50 text-slate-600 font-semibold text-[11px]">
                 <tr>
-                  <td colSpan={showRoomRateCol ? 12 : 11} className="py-10 text-center text-slate-400">
-                    Tidak ada data reservasi untuk filter ini.
-                  </td>
+                  <th className="py-2.5 px-3 text-left">No. Booking</th>
+                  <th className="py-2.5 px-3 text-center">Kategori</th>
+                  <th className="py-2.5 px-3 text-left">Tamu</th>
+                  <th className="py-2.5 px-3 text-left">Kamar</th>
+                  <th className="py-2.5 px-3 text-left">Check-In</th>
+                  <th className="py-2.5 px-3 text-left">Check-Out</th>
+                  <th className="py-2.5 px-3 text-center">Durasi</th>
+                  <th className="py-2.5 px-3 text-right">Diskon</th>
+                  <th className="py-2.5 px-3 text-right">Total Biaya</th>
+                  {showRoomRateCol && <th className="py-2.5 px-3 text-right">Room Rate</th>}
+                  <th className="py-2.5 px-3 text-left">Metode Bayar</th>
+                  <th className="py-2.5 px-3 text-center">Status</th>
                 </tr>
-              ) : (
-                filteredDetailRows.map((r) => {
-                  const dayUse = isDayUseStay(r);
-                  const totalBiaya = Number(r.total_price) || 0;
-                  const nights = Math.max(1, Number(r.period_nights ?? r.nights) || 1);
-                  const roomRate = dayUse
-                    ? totalBiaya
-                    : Number(r.room_rate) > 0
-                    ? Number(r.room_rate)
-                    : Math.round(totalBiaya / nights);
-                  return (
-                    <tr key={r.reservation_id} className="hover:bg-slate-50/80">
-                      <td className="py-2.5 px-3 font-mono text-[11px] font-semibold text-blue-700 whitespace-nowrap">
-                        {r.booking_code}
-                      </td>
-                      <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                        <span
-                          className={`inline-block text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                            dayUse
-                              ? 'bg-sky-100 text-sky-800'
-                              : 'bg-emerald-100 text-emerald-800'
-                          }`}
-                        >
-                          {dayUse ? 'Day Use' : 'Overnight'}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
-                        {r.guest_name}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
-                        {r.room_number} {r.room_type_name}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
-                        {String(r.check_in || '').slice(0, 10)}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
-                        {String(r.check_out || '').slice(0, 10)}
-                      </td>
-                      <td className="py-2.5 px-3 text-center text-slate-700 whitespace-nowrap">
-                        {dayUse ? '1 sesi' : `${r.nights} malam`}
-                      </td>
-                      <td className="py-2.5 px-3 text-right tabular-nums text-purple-700 whitespace-nowrap">
-                        {Number(r.discount_amount) > 0 ? formatIdr(r.discount_amount) : '-'}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-bold tabular-nums text-emerald-700 whitespace-nowrap">
-                        {r.is_complimentary ? 'Complimentary' : formatIdr(totalBiaya)}
-                      </td>
-                      {showRoomRateCol && (
-                        <td className="py-2.5 px-3 text-right font-semibold tabular-nums text-slate-700 whitespace-nowrap">
-                          {r.is_complimentary ? '-' : formatIdr(roomRate)}
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredDetailRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={showRoomRateCol ? 12 : 11} className="py-10 text-center text-slate-400">
+                      Tidak ada data reservasi untuk filter ini.
+                    </td>
+                  </tr>
+                ) : (
+                  paginateRows(filteredDetailRows, page, pageSize).paginatedRows.map((r) => {
+                    const dayUse = isDayUseStay(r);
+                    const totalBiaya = Number(r.total_price) || 0;
+                    const nights = Math.max(1, Number(r.period_nights ?? r.nights) || 1);
+                    const roomRate = dayUse
+                      ? totalBiaya
+                      : Number(r.room_rate) > 0
+                      ? Number(r.room_rate)
+                      : Math.round(totalBiaya / nights);
+                    return (
+                      <tr key={r.reservation_id} className="hover:bg-slate-50/80">
+                        <td className="py-2.5 px-3 font-mono text-[11px] font-semibold text-blue-700 whitespace-nowrap">
+                          {r.booking_code}
                         </td>
-                      )}
-                      <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
-                        {r.payment_method || '-'}
-                      </td>
-                      <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                        <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-bold">
-                          {r.reservation_status}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                        <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                          <span
+                            className={`inline-block text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                              dayUse
+                                ? 'bg-sky-100 text-sky-800'
+                                : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {dayUse ? 'Day Use' : 'Overnight'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                          {r.guest_name}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                          {r.room_number} {r.room_type_name}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                          {String(r.check_in || '').slice(0, 10)}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                          {String(r.check_out || '').slice(0, 10)}
+                        </td>
+                        <td className="py-2.5 px-3 text-center text-slate-700 whitespace-nowrap">
+                          {dayUse ? '1 sesi' : `${r.nights} malam`}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums text-purple-700 whitespace-nowrap">
+                          {Number(r.discount_amount) > 0 ? formatIdr(r.discount_amount) : '-'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-bold tabular-nums text-emerald-700 whitespace-nowrap">
+                          {r.is_complimentary ? 'Complimentary' : formatIdr(totalBiaya)}
+                        </td>
+                        {showRoomRateCol && (
+                          <td className="py-2.5 px-3 text-right font-semibold tabular-nums text-slate-700 whitespace-nowrap">
+                            {r.is_complimentary ? '-' : formatIdr(roomRate)}
+                          </td>
+                        )}
+                        <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                          {r.payment_method || '-'}
+                        </td>
+                        <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                          <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-bold">
+                            {r.reservation_status}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+          <TablePaginationFooter
+            totalFiltered={filteredDetailRows.length}
+            totalAll={roomSales.length}
+            page={paginateRows(filteredDetailRows, page, pageSize).safePage}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+          />
         </div>
       </div>
     </div>

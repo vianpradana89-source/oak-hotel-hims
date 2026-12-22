@@ -35,11 +35,11 @@ export const VendorSupplierMasterPage: React.FC<VendorSupplierMasterPageProps> =
   currentStaffName = 'Staff',
   onBack
 }) => {
-  const { user } = useAuth();
+  const { user, effectiveAccess } = useAuth();
   const actorName = user?.full_name || user?.username || currentStaffName;
   const capabilities: VendorSupplierCapabilities = useMemo(
-    () => getVendorSupplierCapabilities(user?.role),
-    [user?.role]
+    () => getVendorSupplierCapabilities(user?.role, effectiveAccess),
+    [user?.role, effectiveAccess]
   );
 
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
@@ -353,7 +353,7 @@ export const VendorSupplierMasterPage: React.FC<VendorSupplierMasterPageProps> =
         <div>
           <h3 className="text-sm font-semibold text-stone-800">Akses Terbatas</h3>
           <p className="text-xs text-stone-500 mt-1 max-w-sm mx-auto">
-            Anda tidak memiliki izin untuk melihat Master Vendor & Supplier.
+            Anda tidak memiliki izin untuk melihat Master Supplier.
           </p>
         </div>
         {onBack && (
@@ -425,13 +425,20 @@ export const VendorSupplierMasterPage: React.FC<VendorSupplierMasterPageProps> =
               <span>Kembali</span>
             </button>
           )}
-          <div>
-            <h2 className="text-base font-bold text-stone-900 flex items-center gap-2">
-              <span>🏢</span> Master Rekanan (Vendor & Supplier)
-            </h2>
-            <p className="text-xs text-stone-500 mt-0.5">
-              Kelola direktori rekanan pengadaan barang (Supplier) dan penyedia jasa (Vendor) properti OAK HIMS.
-            </p>
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
+              </svg>
+            </div>
+            <div>
+              <h1 className="text-xl font-extrabold text-slate-900 leading-tight">
+                Supplier
+              </h1>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Kelola direktori rekanan pengadaan barang (Supplier) dan penyedia jasa (Vendor) properti OAK HIMS.
+              </p>
+            </div>
           </div>
         </div>
 

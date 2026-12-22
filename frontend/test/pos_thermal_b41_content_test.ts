@@ -13,6 +13,7 @@
 import assert from 'node:assert/strict';
 import { renderToString } from 'react-dom/server';
 import React from 'react';
+(globalThis as unknown as { React: typeof React }).React = React;
 import PosThermalReceiptContent from '../src/features/thermalReceipt/PosThermalReceiptContent.tsx';
 import type { PosReceiptData } from '../src/features/pos/posReceiptTypes';
 
@@ -222,6 +223,45 @@ console.log('\n--- T5: percent snapshot absent → amount only, no percent suffi
   const svcIdx = html.indexOf('Service Charge');
   const svcLine = html.slice(svcIdx, svcIdx + 200);
   check(!svcLine.includes('(10%)'), 'T5b no percent suffix when percent field absent (defensive)');
+}
+
+// ── T6: room guest receipt shows KAMAR instead of MEJA ──────────────
+console.log('\n--- T6: room guest receipt shows Kamar instead of Meja ---');
+{
+  const roomReceipt: PosReceiptData = {
+    ...baseReceipt,
+    order: {
+      ...baseReceipt.order,
+      room_number: '104',
+      reservation_id: 1614,
+      table_number: 'WALK IN',
+      guest_name: 'ANDREAS YOHANES A J',
+    },
+  };
+  const html = render(roomReceipt);
+  check(html.includes('Kamar'), 'T6a Kamar label shown when room_number is present');
+  check(html.includes('104'), 'T6b room_number value shown');
+  check(!html.includes('WALK IN'), 'T6c WALK IN table_number not shown when room_number is present');
+}
+
+// ── T7: UUID order_number in transaction_no is shortened to POS-XXXXXX ─
+console.log('\n--- T7: long UUID transaction_no is formatted to short POS-XXXXXX ---');
+{
+  const uuidReceipt: PosReceiptData = {
+    ...baseReceipt,
+    order: {
+      ...baseReceipt.order,
+      id: 231,
+      order_number: 'POS-20261126-9a499c08-cac8-4356-9562-4b05ee6178b8',
+    },
+    sale: {
+      ...baseReceipt.sale,
+      transaction_no: 'POS-20261126-9a499c08-cac8-4356-9562-4b05ee6178b8',
+    },
+  };
+  const html = render(uuidReceipt);
+  check(!html.includes('9a499c08-cac8'), 'T7a long UUID never rendered in thermal receipt');
+  check(html.includes('POS-000231'), 'T7b short POS-000231 shown instead');
 }
 
 console.log(`\n=== ${assertions} assertions passed ===`);

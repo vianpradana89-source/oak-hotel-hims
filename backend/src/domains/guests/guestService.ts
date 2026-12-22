@@ -2285,12 +2285,12 @@ export async function getGuestPosMinibarHistory(
             'Cash'
           )::text AS payment_method,
           (CASE
+            WHEN UPPER(COALESCE(po.status, '')) IN ('PAID', 'COMPLETED', 'CLOSED', 'SETTLED') THEN 'PAID'
+            WHEN UPPER(COALESCE(t.payment_status, '')) = 'PAID' THEN 'PAID'
             WHEN po.reservation_id IS NOT NULL AND r.id IS NOT NULL THEN
               CASE
                 WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID'
                   AND COALESCE(r.remaining_balance, GREATEST(0, COALESCE(r.total_price, 0) - COALESCE(r.amount_paid, 0))) <= 0
-                THEN 'PAID'
-                WHEN UPPER(COALESCE(t.payment_status, '')) = 'PAID'
                 THEN 'PAID'
                 ELSE COALESCE(NULLIF(BTRIM(r.payment_status), ''), 'UNPAID')
               END
@@ -2299,9 +2299,9 @@ export async function getGuestPosMinibarHistory(
           (
             (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0)) = 0
             OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
-            OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
-            OR UPPER(COALESCE(po.status, '')) LIKE '%COMP%'
-            OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMP%'
+            OR (UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%' AND UPPER(COALESCE(t.payment_status, '')) != 'COMPLETED')
+            OR UPPER(COALESCE(po.status, '')) IN ('COMP', 'COMPLIMENTARY')
+            OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMPLIMENT%'
           )::boolean AS is_complimentary
         FROM pos_order_items poi
         JOIN pos_orders po ON po.id = poi.order_id
@@ -2409,7 +2409,7 @@ export async function getGuestPosMinibarHistory(
           (
             COALESCE(t.net_amount, 0) <= 0
             OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
-            OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
+            OR (UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%' AND UPPER(COALESCE(t.payment_status, '')) != 'COMPLETED')
           )::boolean AS is_complimentary
         FROM transactions t
         WHERE t.property_id = $1
@@ -2499,7 +2499,7 @@ export async function getGuestPosMinibarHistory(
             COALESCE(mb_item.subtotal, t.net_amount, 0) <= 0
             OR UPPER(COALESCE(mb_item.item_role, '')) = 'COMPLIMENTARY'
             OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
-            OR UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%'
+            OR (UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%' AND UPPER(COALESCE(t.payment_status, '')) != 'COMPLETED')
           )::boolean AS is_complimentary
         FROM transactions t
         LEFT JOIN reservations r ON r.id = t.reservation_id

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import {
   formatReservationStayType,
   formatTransactionBusinessDate,
@@ -19,6 +20,7 @@ import {
   deleteTransactionAttachmentApi,
   settleTransactionPaymentApi,
   updatePurchaseLifecycleApi,
+  updateExpenseLifecycleApi,
   verifyTransactionApi,
 } from './transactionClient';
 import { useSecureDocumentBlob } from '../common/useSecureDocumentBlob';
@@ -102,6 +104,7 @@ interface TransactionDetailDrawerProps {
   onNavigateToFolio?: (reservationId: number) => void;
   onTransactionUpdated?: () => void;
   onNavigateToInventory?: () => void;
+  initialOpenSettle?: boolean;
 }
 
 export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = ({
@@ -118,7 +121,8 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
   onNavigateToReservation,
   onNavigateToFolio,
   onTransactionUpdated,
-  onNavigateToInventory
+  onNavigateToInventory,
+  initialOpenSettle = false,
 }) => {
   const [data, setData] = useState<TransactionRecord | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -129,6 +133,7 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
   const [settleAmount, setSettleAmount] = useState<number | string>('');
   const [settleMethod, setSettleMethod] = useState<string>('TRANSFER');
   const [settleNotes, setSettleNotes] = useState<string>('');
+  const [settleProofFile, setSettleProofFile] = useState<File | null>(null);
   const [isSettling, setIsSettling] = useState(false);
 
   // Verification Form State
@@ -187,6 +192,14 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
     try {
       const res = await fetchTransactionDetailApi(transactionId, propertyId);
       setData(res);
+      if (initialOpenSettle && res.payment_status !== 'PAID') {
+        const rem = Number(res.outstanding_amount ?? res.net_amount ?? 0);
+        if (rem > 0) {
+          setSettleAmount(String(rem));
+          setSettleMethod(res.payment_method || 'TRANSFER');
+          setShowSettleForm(true);
+        }
+      }
     } catch (err: any) {
       setError(err.message || 'Gagal memuat detail transaksi');
     } finally {
@@ -254,9 +267,23 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
         notes: settleNotes.trim() || undefined,
         actor_name: currentStaffName
       });
+      if (settleProofFile) {
+        try {
+          await uploadTransactionAttachmentApi(
+            tx.id,
+            propertyId,
+            settleProofFile,
+            'PAYMENT_PROOF',
+            currentStaffName
+          );
+        } catch (_e) {
+          console.error('Gagal mengunggah bukti pembayaran saat pelunasan:', _e);
+        }
+      }
       setShowSettleForm(false);
       setSettleAmount('');
       setSettleNotes('');
+      setSettleProofFile(null);
       await loadDetail();
       if (onTransactionUpdated) onTransactionUpdated();
     } catch (err: any) {
@@ -314,27 +341,42 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
   };
 
   const handleApprovalChange = async (newApproval: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED') => {
-    if (!tx || isUpdatingApproval || tx.transaction_type !== 'PURCHASE') return;
+    if (!tx || isUpdatingApproval || (tx.transaction_type !== 'PURCHASE' && tx.transaction_type !== 'EXPENSE')) return;
     let reason: string | null = null;
     if (newApproval === 'REJECTED') {
-      const input = window.prompt('Masukkan alasan penolakan persetujuan pembelian:');
-      if (!input || !input.trim()) return;
-      reason = input.trim();
+      const input = window.prompt(
+        tx.transaction_type === 'EXPENSE'
+          ? 'Masukkan alasan penolakan pengajuan pengeluaran:'
+          : 'Masukkan alasan penolakan persetujuan pembelian:'
+      );
+      if (input === null) return;
+      reason = input.trim() || 'Ditolak oleh manajemen';
     }
     setIsUpdatingApproval(true);
     try {
-      await updatePurchaseLifecycleApi(tx.id, {
-        property_id: propertyId,
-        action: 'SET_APPROVAL',
-        approval_status: newApproval,
-        reason,
-        actor_name: currentStaffName,
-        actor_user_id: currentUserId || undefined
-      });
+      if (tx.transaction_type === 'EXPENSE') {
+        await updateExpenseLifecycleApi(tx.id, {
+          property_id: propertyId,
+          action: 'SET_APPROVAL',
+          approval_status: newApproval,
+          reason,
+          actor_name: currentStaffName,
+          actor_user_id: currentUserId || undefined
+        });
+      } else {
+        await updatePurchaseLifecycleApi(tx.id, {
+          property_id: propertyId,
+          action: 'SET_APPROVAL',
+          approval_status: newApproval,
+          reason,
+          actor_name: currentStaffName,
+          actor_user_id: currentUserId || undefined
+        });
+      }
       await loadDetail();
       if (onTransactionUpdated) onTransactionUpdated();
     } catch (err: any) {
-      alert(err.message || 'Gagal memperbarui status persetujuan pembelian');
+      alert(err.message || 'Gagal memperbarui status persetujuan');
     } finally {
       setIsUpdatingApproval(false);
     }
@@ -398,7 +440,11 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
   // Can settle when reservation-linked with remaining collectible, or non-reservation with outstanding.
   // Use canonical displayPaymentStatus (not legacy tx.payment_status) so OTA_COLLECT rooms
   // with hotelCollectibleRemaining=0 don't get blocked from UI by an old UNPAID status.
-  const canSettle = displayPaymentStatus !== 'PAID' && !isSettling
+  const isApprovedForSettlement =
+    tx?.transaction_type === 'EXPENSE' || tx?.transaction_type === 'PURCHASE'
+      ? String(tx?.approval_status || 'APPROVED').toUpperCase() === 'APPROVED'
+      : true;
+  const canSettle = displayPaymentStatus !== 'PAID' && !isSettling && isApprovedForSettlement
     ? (isReservationLinked ? hotelCollectibleRemaining > 0 : outstanding > 0)
     : false;
   // For OTA_COLLECT and HOTEL_COLLECT reservations, settlement ceiling is canonical remaining.
@@ -523,16 +569,49 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
                     {tx.verification_status === 'VERIFIED' ? 'Terverifikasi' :
                      tx.verification_status === 'REJECTED' ? 'Perlu Koreksi' : 'Belum Diperiksa'}
                   </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowVerifyModal(true)}
-                      disabled={!isTransactionVerificationEditable(tx)}
-                      className="text-[10px] text-slate-600 underline hover:text-emerald-800 font-semibold cursor-pointer ml-1 disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline"
-                    >
-                      Ubah
-                    </button>
+                    {tx.transaction_type !== 'EXPENSE' && (
+                      <button
+                        type="button"
+                        onClick={() => setShowVerifyModal(true)}
+                        disabled={!isTransactionVerificationEditable(tx)}
+                        className="text-[10px] text-slate-600 underline hover:text-emerald-800 font-semibold cursor-pointer ml-1 disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline"
+                      >
+                        Ubah
+                      </button>
+                    )}
                   </div>
                 </div>
+
+                {tx.transaction_type === 'EXPENSE' && (
+                  <div>
+                    <span className="text-[10px] text-slate-400 font-bold uppercase block">Persetujuan Pengajuan</span>
+                    {(() => {
+                      const appStatus = tx.approval_status || (tx.payment_status === 'PAID' ? 'APPROVED' : 'PENDING_APPROVAL');
+                      const appClass =
+                        appStatus === 'APPROVED'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : appStatus === 'REJECTED'
+                          ? 'bg-rose-50 border-rose-200 text-rose-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-800';
+                      const appLabel =
+                        appStatus === 'APPROVED'
+                          ? 'Disetujui'
+                          : appStatus === 'REJECTED'
+                          ? 'Ditolak'
+                          : 'Menunggu';
+                      return (
+                        <div className="flex flex-col gap-0.5 mt-1">
+                          <span className={`inline-flex items-center w-fit text-xs font-bold rounded-lg px-2 py-0.5 border ${appClass}`}>
+                            {appLabel}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            Diproses di Akuntansi &rarr; Hutang
+                          </span>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
 
                 {tx.transaction_type === 'PURCHASE' && (
                   <>
@@ -676,7 +755,7 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
               {tx.transaction_type === 'PURCHASE' && tx.has_po_variance && (
                 <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl space-y-1.5 text-amber-900">
                   <div className="text-xs font-bold flex items-center gap-1.5">
-                    <span>⚠</span>
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                     <span>Selisih terhadap PO Terdeteksi ({tx.po_number || `PO #${tx.po_id}`})</span>
                   </div>
                   {typeof tx.po_variance_summary === 'string' && tx.po_variance_summary.trim() !== '' ? (
@@ -832,9 +911,9 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
                   </div>
                 )}
                 {/* EXPENSE-1D: Recipient Bank Snapshot (manual, not from Supplier Master) */}
-                {tx.transaction_type === 'EXPENSE' && (tx.recipient_bank_name || tx.recipient_bank_account || tx.recipient_bank_holder) && (
+                {tx.transaction_type === 'EXPENSE' && (tx.recipient_bank_name || tx.recipient_bank_account || tx.recipient_bank_holder || tx.recipient_email) && (
                   <div className="pt-2 border-t border-slate-100 space-y-1">
-                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">Data Rekening Penerima Dana</span>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">Data Rekening &amp; Kontak Penerima Dana</span>
                     {tx.recipient_bank_name && (
                       <div>
                         <span className="text-slate-500 text-[11px]">Bank: </span>
@@ -859,6 +938,12 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
                       <div>
                         <span className="text-slate-500 text-[11px]">Atas Nama: </span>
                         <span className="text-slate-700 text-xs">{tx.recipient_bank_holder}</span>
+                      </div>
+                    )}
+                    {tx.recipient_email && (
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-500 text-[11px]">Email: </span>
+                        <span className="text-slate-800 font-medium text-xs">{tx.recipient_email}</span>
                       </div>
                     )}
                   </div>
@@ -1137,7 +1222,7 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
                       ? `Pembayaran POS (${payments.length})`
                       : `Pembayaran Sebelumnya (${payments.length})`}
                   </span>
-                  {!showSettleForm && canSettle && !isPosTx && (
+                  {!showSettleForm && canSettle && !isPosTx && tx.transaction_type !== 'EXPENSE' && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1149,6 +1234,11 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
                     >
                       + Catat Pelunasan
                     </button>
+                  )}
+                  {tx.transaction_type === 'EXPENSE' && tx.payment_status !== 'PAID' && (
+                    <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
+                      Persetujuan &amp; pelunasan dilakukan di menu Akuntansi &rarr; Hutang
+                    </span>
                   )}
                 </div>
 
@@ -1203,6 +1293,16 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
                         value={settleNotes}
                         onChange={(e) => setSettleNotes(e.target.value)}
                         className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">Upload Bukti Pembayaran / Transfer (Opsional)</label>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,application/pdf"
+                        onChange={(e) => setSettleProofFile(e.target.files?.[0] || null)}
+                        className="w-full text-xs text-slate-600 file:mr-2.5 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-100 file:text-emerald-800 hover:file:bg-emerald-200 cursor-pointer"
                       />
                     </div>
 

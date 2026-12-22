@@ -3,7 +3,7 @@ import type { PoolClient } from 'pg';
 export interface MenuDefinition {
   key: string;
   label: string;
-  group: 'Front Office' | 'Departemen' | 'Manajemen' | 'Operasional';
+  group: 'Front Office' | 'Departemen' | 'Manajemen' | 'Operasional' | 'Otorisasi Khusus';
   description: string;
 }
 
@@ -13,6 +13,18 @@ export const AVAILABLE_MENUS: MenuDefinition[] = [
     label: 'Kalender & Kamar',
     group: 'Front Office',
     description: 'Visual Tape Chart, ketersediaan kamar harian, dan alur pergerakan tamu.'
+  },
+  {
+    key: 'Pemeriksaan Kamar Pre-Checkout',
+    label: 'Pemeriksaan Kamar Pre-Checkout (FO → HK)',
+    group: 'Front Office',
+    description: 'Permintaan cek kamar sebelum check-out (FO ke Housekeeping) dan konfirmasi tagihan minibar.'
+  },
+  {
+    key: 'Dokumen & Print',
+    label: 'Dokumen & Print',
+    group: 'Front Office',
+    description: 'Manajemen kuitansi, invoice, kwitansi, dan cetak dokumen reservasi/tamu.'
   },
   {
     key: 'Transaksi',
@@ -45,22 +57,70 @@ export const AVAILABLE_MENUS: MenuDefinition[] = [
     description: 'Pemesanan makanan & minuman, kasir restoran, dan integrasi bill-to-room.'
   },
   {
+    key: 'Daftar Purchase Order',
+    label: 'Daftar Purchase Order (PO)',
+    group: 'Manajemen',
+    description: 'Pengadaan barang, penerbitan PO ke vendor/supplier, dan otorisasi pengadaan.'
+  },
+  {
+    key: 'Supplier',
+    label: 'Supplier',
+    group: 'Manajemen',
+    description: 'Manajemen master data supplier, vendor rekanan, kontak, dan syarat pembayaran pengadaan.'
+  },
+  {
+    key: 'Voucher Pembayaran',
+    label: 'Voucher Pembayaran',
+    group: 'Manajemen',
+    description: 'Persetujuan pembayaran PO & pengeluaran, realisasi pencairan dana, upload bukti bayar, dan cetak Payment Voucher.'
+  },
+  {
+    key: 'Penerimaan Barang',
+    label: 'Penerimaan Barang (GRN)',
+    group: 'Manajemen',
+    description: 'Penerimaan fisik barang dari supplier/vendor dan verifikasi surat jalan.'
+  },
+  {
+    key: 'Produk & Inventori',
+    label: 'Stok & Mutasi Persediaan',
+    group: 'Manajemen',
+    description: 'Pencatatan kartu stok, saldo awal, mutasi masuk/keluar, transfer gudang, dan opname.'
+  },
+  {
+    key: 'Master Produk',
+    label: 'Master Barang & Produk',
+    group: 'Manajemen',
+    description: 'Katalog item F&B, harga jual produk restoran, bahan baku, dan kategori menu.'
+  },
+  {
+    key: 'Analisis Food Cost',
+    label: 'Analisis Food Cost',
+    group: 'Manajemen',
+    description: 'Kalkulasi HPP resep F&B, target food cost ratio, dan margin keuntungan menu.'
+  },
+  {
     key: 'Master Kamar',
     label: 'Master Kamar',
     group: 'Manajemen',
     description: 'Konfigurasi 9 tipe kamar, 23 kamar fisik, kapasitas ranjang, dan harga dasar.'
   },
   {
-    key: 'Master Produk',
-    label: 'Master Produk & Menu',
+    key: 'Akuntansi',
+    label: 'Akuntansi & Keuangan',
     group: 'Manajemen',
-    description: 'Katalog item F&B, harga jual produk restoran, dan kategori menu.'
+    description: 'Jurnal umum, buku besar, neraca saldo, laba rugi, dan bagan akun (COA).'
   },
   {
     key: 'Laporan',
     label: 'Laporan & Okupansi',
     group: 'Manajemen',
     description: 'Laporan tingkat hunian (okupansi), statistik revenue, dan audit harian.'
+  },
+  {
+    key: 'Log Aktivitas',
+    label: 'Log Aktivitas',
+    group: 'Manajemen',
+    description: 'Jejak audit terpadu seluruh aktivitas staf di semua modul (Booking, Transaksi, PO, Stok, Akuntansi, HK, HRD, Pengaturan).'
   },
   {
     key: 'Employee Mobile',
@@ -70,59 +130,89 @@ export const AVAILABLE_MENUS: MenuDefinition[] = [
   },
   {
     key: 'Pengaturan',
-    label: 'Pengaturan Properti',
+    label: 'Pengaturan Properti & Sistem',
     group: 'Manajemen',
     description: 'Identitas hotel, branding, konfigurasi durasi day use, dan kebijakan properti.'
   },
   {
-    key: 'Dokumen & Print',
-    label: 'Dokumen & Print',
+    key: 'DOKU',
+    label: 'DOKU',
     group: 'Manajemen',
-    description: 'Manajemen kuitansi, invoice, kwitansi, dan cetak dokumen reservasi/tamu.'
+    description: 'Integrasi payment gateway DOKU, monitoring transaksi online/QRIS, invoice kamar, dan status settlement.'
+  },
+  {
+    key: 'Persetujuan PO',
+    label: 'Izinkan Approve PO',
+    group: 'Otorisasi Khusus',
+    description: 'Otorisasi persetujuan Purchase Order pengadaan barang dan biaya operasional.'
+  },
+  {
+    key: 'Persetujuan Komplimentari',
+    label: 'Izinkan Approve Komplimentari',
+    group: 'Otorisasi Khusus',
+    description: 'Otorisasi persetujuan pemberian kamar komplimentari / house use / diskon 100%.'
   }
 ];
 
 export const SOP_DEFAULT_PERMISSIONS: Record<string, string[]> = {
   'Super Admin': [
     'Kalender',
+    'Pemeriksaan Kamar Pre-Checkout',
     'Transaksi',
     'Pelanggan',
     'Housekeeping',
     'HRD',
     'POS',
+    'Daftar Purchase Order',
+    'Supplier',
+    'Voucher Pembayaran',
     'Master Kamar',
     'Master Produk',
     'Laporan',
+    'Log Aktivitas',
     'Employee Mobile',
-    'Pengaturan'
+    'Pengaturan',
+    'DOKU'
   ],
   'General Manager': [
     'Kalender',
+    'Pemeriksaan Kamar Pre-Checkout',
     'Transaksi',
     'Pelanggan',
     'Housekeeping',
     'HRD',
     'POS',
+    'Daftar Purchase Order',
+    'Supplier',
+    'Voucher Pembayaran',
     'Master Kamar',
     'Master Produk',
     'Laporan',
+    'Log Aktivitas',
     'Employee Mobile',
-    'Pengaturan'
+    'Pengaturan',
+    'DOKU'
   ],
   'Front Office': [
     'Kalender',
+    'Pemeriksaan Kamar Pre-Checkout',
     'Transaksi',
     'Pelanggan',
     'POS',
-    'Employee Mobile'
+    'Employee Mobile',
+    'DOKU'
   ],
   'Housekeeping': [
     'Housekeeping',
+    'Pemeriksaan Kamar Pre-Checkout',
     'Employee Mobile'
   ],
   'Accounting': [
     'Transaksi',
-    'Laporan'
+    'Supplier',
+    'Voucher Pembayaran',
+    'Laporan',
+    'DOKU'
   ],
   'POS / Resto': [
     'POS',

@@ -2,6 +2,7 @@ import { Pool, PoolClient } from 'pg';
 import {
   CanonicalPriceQuoteError,
   CANONICAL_PRICE_QUOTE_FAILED,
+  normalizeQuoteToCommercialRoomGross,
   resolveAuthoritativeRoomGross
 } from '../pricing/bookingPricingAuthority';
 import { calculatePriceQuote, createReservationRateSnapshots, toHotelDateString } from '../pricing/pricingService';
@@ -301,14 +302,14 @@ export async function computeBookedReservationReprice(
 
   let quote: PriceQuoteResult;
   try {
-    quote = await calculatePriceQuote(client, {
+    quote = normalizeQuoteToCommercialRoomGross(await calculatePriceQuote(client, {
       property_id: ctx.propertyId,
       room_type_id: ctx.canonicalRoomTypeId,
       rate_plan_id: Number(ratePlan.id),
       check_in: checkIn,
       check_out: stayType === 'DAY_USE' && checkOut === checkIn ? checkIn : checkOut,
       stay_type: stayType === 'DAY_USE' ? 'DAY_USE' : 'OVERNIGHT'
-    });
+    }));
   } catch (err: any) {
     if (err instanceof CanonicalPriceQuoteError) {
       throwHttp(err.statusCode, err.code, err.message);

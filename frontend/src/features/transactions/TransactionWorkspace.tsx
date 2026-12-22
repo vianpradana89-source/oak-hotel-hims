@@ -28,10 +28,10 @@ import {
   fetchCategoriesApi,
   fetchTransactionDetailApi,
   softDeleteTransactionApi,
+  hardDeleteTransactionApi,
   updatePurchaseLifecycleApi,
-  updateExpenseLifecycleApi,
 } from './transactionClient';
-import type { PurchaseLifecycleAction, ExpenseLifecycleAction } from './transactionDomainTypes';
+import type { PurchaseLifecycleAction } from './transactionDomainTypes';
 import { VoidTransactionModal } from './VoidTransactionModal';
 import { TransactionSourceBadge } from './TransactionSourceBadge';
 import { TransactionDetailDrawer } from './TransactionDetailDrawer';
@@ -45,6 +45,9 @@ import { useAuth } from '../auth/AuthContext';
 import { getPosAccess } from '../pos/posPermissions';
 import POSOrderPanel from '../pos/POSOrderPanel';
 import { formatPosOrderDisplayRef } from '../pos/posFormatUtils';
+import { PaymentProofModal } from './PaymentProofModal';
+import { buildTransactionAttachmentFilePath } from '../common/securePrivateMedia';
+import { Paperclip, TrendingUp, TrendingDown } from 'lucide-react';
 
 interface TransactionWorkspaceProps {
   propertyId: number;
@@ -74,7 +77,7 @@ interface TransactionWorkspaceProps {
   // TransactionUpdated SSE event; the workspace refetches its canonical
   // transaction list without remounting or resetting local filters.
   realtimeRefreshVersion?: number;
-  mode?: 'DEFAULT' | 'STANDALONE_PO';
+  mode?: 'DEFAULT' | 'STANDALONE_PO' | 'STANDALONE_SUPPLIER';
 }
 
 function formatTransactionBusinessDate(value: string | null | undefined): string {
@@ -106,6 +109,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
   mode = 'DEFAULT',
 }) => {
   const isStandalonePo = mode === 'STANDALONE_PO';
+  const isStandaloneSupplier = mode === 'STANDALONE_SUPPLIER';
   // Editor View Mode (null = table view, 'PURCHASE' | 'EXPENSE' | 'INCOME' = dedicated full editors)
   const [activeEditor, setActiveEditor] = useState<'PURCHASE' | 'EXPENSE' | 'INCOME' | null>(null);
   /** EDIT-1B: Store transaction id for edit mode */
@@ -134,7 +138,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
     }
     return 'SALE';
   });
-  const [showVendorSupplierMaster, setShowVendorSupplierMaster] = useState<boolean>(false);
+  const [showVendorSupplierMaster, setShowVendorSupplierMaster] = useState<boolean>(isStandaloneSupplier);
 
   // LEVEL 2 — DATE PERIOD (default: this_month for all 4 categories)
   const [datePreset, setDatePreset] = useState<'today' | 'yesterday' | 'this_month' | 'last_month' | 'all_time' | 'custom'>('this_month');
@@ -244,6 +248,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
   const [isSoftDeleting, setIsSoftDeleting] = useState<boolean>(false);
   const [softDeleteError, setSoftDeleteError] = useState<string | null>(null);
   const [detailDrawerOpen, setDetailDrawerOpen] = useState<boolean>(false);
+  const [detailDrawerOpenSettle, setDetailDrawerOpenSettle] = useState<boolean>(false);
   const [selectedTxIdForDetail, setSelectedTxIdForDetail] = useState<number | string | null>(null);
   const [bookingDetailOpen, setBookingDetailOpen] = useState<boolean>(false);
   const [selectedBookingIdForDetail, setSelectedBookingIdForDetail] = useState<number | string | null>(null);
@@ -258,6 +263,11 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
 
   // EXPENSE-1D: expandable operational detail row (mirrors Purchase pattern)
   const [expandedExpenseIds, setExpandedExpenseIds] = useState<Set<number | string>>(new Set());
+  const [paymentProofModal, setPaymentProofModal] = useState<{
+    filePath: string | null;
+    title: string;
+    uploadId?: string | number | null;
+  } | null>(null);
   const [expenseDetailCache, setExpenseDetailCache] = useState<Map<number | string, TransactionRecord>>(new Map());
   const [expenseLoadingIds, setExpenseLoadingIds] = useState<Set<number | string>>(new Set());
   const [expenseExpandErrors, setExpenseExpandErrors] = useState<Map<number | string, string>>(new Map());
@@ -267,7 +277,8 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
   const [expandedPosResKey, setExpandedPosResKey] = useState<string | null>(null);
 
   // PURCHASE-2A3: inline lifecycle control per-cell loading state
-  const [lifecycleSaving, setLifecycleSaving] = useState<Record<string, boolean>>({});
+  const [_lifecycleSaving, setLifecycleSaving] = useState<Record<string, boolean>>({});
+  const [isFabOpen, setIsFabOpen] = useState<boolean>(false);
 
   // PURCHASE-2C: supplier bank quick-info popover
   const [bankPopoverOpen, setBankPopoverOpen] = useState<boolean>(false);
@@ -556,10 +567,11 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
     setActiveEditor(null);
   };
 
-  const openDetailDrawer = (txId: number | string) => {
+  const openDetailDrawer = (txId: number | string, openSettle = false) => {
     setBookingDetailOpen(false);
     setSelectedBookingIdForDetail(null);
     setSelectedTxIdForDetail(txId);
+    setDetailDrawerOpenSettle(openSettle);
     setDetailDrawerOpen(true);
   };
 
@@ -589,6 +601,106 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
     setDeleteReason('');
     setSoftDeleteError(null);
     setSoftDeleteModalOpen(true);
+  };
+
+  const [hardDeletingId, setHardDeletingId] = useState<string | number | null>(null);
+  const [isBulkHardDeleting, setIsBulkHardDeleting] = useState(false);
+
+  const handleHardDeleteTransaction = async (tx: TransactionRecord, customLabel?: string) => {
+    if (hardDeletingId !== null || isBulkHardDeleting) return;
+    const displayLabel = customLabel || tx.booking_bid || tx.transaction_no || `#${tx.id}`;
+    const confirmed = window.confirm(
+      `Hapus permanen transaksi ${displayLabel}?\n\nTransaksi akan dihapus total (hard delete) termasuk dari Laporan, serta stok dan poin loyalitas yang terkait akan dikembalikan.`
+    );
+    if (!confirmed) return;
+
+    setHardDeletingId(tx.id);
+    try {
+      await hardDeleteTransactionApi(tx.id, {
+        property_id: propertyId,
+        actor_name: currentStaffName || 'Staff',
+        actor_user_id: currentUserId || null,
+      });
+      await loadTransactions();
+      void loadDailyCards();
+    } catch (err: any) {
+      window.alert(err?.message || 'Gagal menghapus transaksi secara permanen');
+    } finally {
+      setHardDeletingId(null);
+    }
+  };
+
+  const handleBulkClearBatalSheet = async () => {
+    if (isBulkHardDeleting || hardDeletingId !== null || (operationalStatus !== 'BATAL' && operationalStatus !== 'HAPUS')) return;
+
+    // Collect unique primary transaction IDs (deduplicated per booking_id, reservation_id, or standalone tx.id)
+    const targetTxIds: Array<string | number> = [];
+    const seenBookingIds = new Set<number>();
+    const seenReservationIds = new Set<number>();
+    const seenTxIds = new Set<string>();
+
+    const sourceList: TransactionRecord[] =
+      activeTab === 'SALE' && operationalStatus !== 'HAPUS'
+        ? penjualanItems.map((it) => (it.kind === 'standalone' ? it.tx : it.group.primary))
+        : workspaceRows;
+
+    for (const tx of sourceList) {
+      const bId = Number(tx.booking_id || 0);
+      if (bId > 0) {
+        if (seenBookingIds.has(bId)) continue;
+        seenBookingIds.add(bId);
+      }
+      const rId = Number(tx.reservation_id || 0);
+      if (rId > 0 && bId <= 0) {
+        if (seenReservationIds.has(rId)) continue;
+        seenReservationIds.add(rId);
+      }
+      const txKey = String(tx.id);
+      if (seenTxIds.has(txKey)) continue;
+      seenTxIds.add(txKey);
+      targetTxIds.push(tx.id);
+    }
+
+    if (targetTxIds.length === 0) return;
+
+    const sheetLabel = operationalStatus === 'HAPUS' ? 'Sheet Hapus' : 'Sheet Batal';
+    const confirmed = window.confirm(
+      `Kosongkan seluruh ${sheetLabel} yang tampil saat ini (${targetTxIds.length} transaksi/booking)?\n\nSeluruh transaksi ini akan dihapus permanen (hard delete) dari database & laporan, serta stok/poin yang belum kembali akan dipulihkan.`
+    );
+    if (!confirmed) return;
+
+    setIsBulkHardDeleting(true);
+    let failedCount = 0;
+    let lastErrorMsg = '';
+    try {
+      for (const txId of targetTxIds) {
+        try {
+          await hardDeleteTransactionApi(txId, {
+            property_id: propertyId,
+            actor_name: currentStaffName || 'Staff',
+            actor_user_id: currentUserId || null,
+          });
+        } catch (err: any) {
+          const msg = String(err?.message || '');
+          if (msg.toLowerCase().includes('tidak ditemukan') || err?.statusCode === 404) {
+            // Already deleted as part of parent booking/reservation hard-delete
+            continue;
+          }
+          console.error(`Bulk hard delete failed for tx ${txId}:`, err);
+          failedCount += 1;
+          lastErrorMsg = msg;
+        }
+      }
+      await loadTransactions();
+      void loadDailyCards();
+      if (failedCount > 0) {
+        window.alert(
+          `Selesai dengan ${failedCount} transaksi gagal dihapus${lastErrorMsg ? ` (${lastErrorMsg})` : ''}. Silakan muat ulang atau cek kembali.`
+        );
+      }
+    } finally {
+      setIsBulkHardDeleting(false);
+    }
   };
 
   /** EDIT-PURCHASE: Open purchase in edit mode */
@@ -626,7 +738,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
   // PURCHASE-2A3: inline lifecycle mutation handler with per-cell loading state
   const [lifecycleError, setLifecycleError] = useState<string | null>(null);
 
-  const handlePurchaseLifecycleMutation = async (
+  const _handlePurchaseLifecycleMutation = async (
     tx: TransactionRecord,
     action: PurchaseLifecycleAction,
     value: string,
@@ -671,43 +783,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
       });
     }
   };
-
-  // EXPENSE-1C: inline lifecycle mutation handler for expense verification & workflow
-  const handleExpenseLifecycleMutation = async (
-    tx: TransactionRecord,
-    action: ExpenseLifecycleAction,
-    value: string
-  ) => {
-    const key = `exp:${String(tx.id)}:${action}`;
-    setLifecycleSaving(prev => ({ ...prev, [key]: true }));
-    setLifecycleError(null);
-    try {
-      const payload: {
-        property_id: number;
-        action: ExpenseLifecycleAction;
-        verification_status?: string | null;
-        workflow_status?: string | null;
-      } = { property_id: propertyId, action };
-      if (action === 'SET_VERIFICATION') {
-        payload.verification_status = value;
-      } else if (action === 'SET_WORKFLOW') {
-        payload.workflow_status = value;
-      }
-      await updateExpenseLifecycleApi(tx.id, payload);
-      await loadTransactions();
-      void loadDailyCards();
-    } catch (err: any) {
-      const msg = err?.response?.data?.message || err?.message || 'Gagal memperbarui status';
-      setLifecycleError(msg);
-      console.error(`EXPENSE-1C: ${action} failed:`, err);
-    } finally {
-      setLifecycleSaving(prev => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-    }
-  };
+  void _handlePurchaseLifecycleMutation;
 
   // PURCHASE-2C: supplier bank quick-info popover
   const clearBankHoverTimer = () => {
@@ -1554,6 +1630,20 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636" />
                       </svg>
                     </button>
+                    {operationalStatus === 'BATAL' && (
+                      <button
+                        type="button"
+                        disabled={hardDeletingId === t.id}
+                        onClick={() => handleHardDeleteTransaction(t, posDisplayNo)}
+                        title={`Hapus Permanen Transaksi (${posDisplayNo})`}
+                        aria-label={`Hapus Permanen Transaksi ${posDisplayNo}`}
+                        className="w-7 h-7 inline-flex items-center justify-center rounded-lg border border-red-200 bg-red-50 text-red-600 hover:bg-red-100 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                        </svg>
+                      </button>
+                    )}
                   </div>
                 );
               })()}
@@ -1734,8 +1824,8 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
           <td className="py-2.5 px-3 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
             {(() => {
               const canVoidGroup =
-                t.transaction_status === 'POSTED' &&
                 group.operational_sheet !== 'BATAL' &&
+                group.operational_sheet !== 'HAPUS' &&
                 !t.deleted_at;
               return (
                 <div className="inline-flex items-center justify-center gap-1">
@@ -1783,6 +1873,20 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636" />
                     </svg>
                   </button>
+                  {operationalStatus === 'BATAL' && (
+                    <button
+                      type="button"
+                      disabled={hardDeletingId === t.id}
+                      onClick={() => handleHardDeleteTransaction(t, group.bid)}
+                      title={`Hapus Permanen Booking (${group.bid})`}
+                      aria-label={`Hapus Permanen Booking ${group.bid}`}
+                      className="w-7 h-7 inline-flex items-center justify-center rounded-lg border border-red-200 bg-red-50 text-red-600 hover:bg-red-100 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                      </svg>
+                    </button>
+                  )}
                 </div>
               );
             })()}
@@ -1809,7 +1913,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                        <th className="py-1.5 px-3 text-right">Sisa</th>
                        <th className="py-1.5 px-3 text-center">Status</th>
                        <th className="py-1.5 px-3 text-center">Penanggung</th>
-                       <th className="py-1.5 px-3 text-center">POS</th>
+                       <th className="py-1.5 px-3 text-center">POS / Minibar</th>
                        <th className="py-1.5 px-3 text-center">Aksi</th>
                     </tr>
                   </thead>
@@ -1824,6 +1928,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                       const posLabel = (child.pos_order_count ?? 0) > 0
                         ? `${child.pos_order_count} POS${(child.pos_open_count ?? 0) > 0 ? ` · ${child.pos_open_count} belum dibayar` : ''}`
                         : null;
+                      const hasMinibar = (child.minibar_count ?? 0) > 0 || (child.minibar_total ?? 0) > 0 || Boolean(child.minibar_summary);
                       return (
                         <React.Fragment key={child.reservation_id || child.primary_transaction_id}>
                           <tr className="border-t border-slate-100">
@@ -1855,24 +1960,36 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                               </div>
                             </td>
                             <td className="py-1.5 px-3 text-center whitespace-nowrap">{renderPaymentResponsibilityBadge(child.payment_responsibility)}</td>
-                            <td className="py-1.5 px-3 text-center whitespace-nowrap">
-                              {showPosIndicator && posLabel ? (
-                                <button
-                                  type="button"
-                                  aria-expanded={posIsExpanded}
-                                  aria-controls={posResKey ? `pos-panel-${posResKey}` : undefined}
-                                  onClick={togglePos}
-                                  className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border transition-colors cursor-pointer ${
-                                    posIsExpanded
-                                      ? 'bg-amber-50 border-amber-300 text-amber-800'
-                                      : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-300'
-                                  }`}
-                                >
-                                  {posLabel}
-                                </button>
-                              ) : (
-                                <span className="text-slate-300 text-[10px]">—</span>
-                              )}
+                            <td className="py-1.5 px-3 text-center">
+                              <div className="flex flex-col items-center justify-center gap-1">
+                                {showPosIndicator && posLabel && (
+                                  <button
+                                    type="button"
+                                    aria-expanded={posIsExpanded}
+                                    aria-controls={posResKey ? `pos-panel-${posResKey}` : undefined}
+                                    onClick={togglePos}
+                                    className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                                      posIsExpanded
+                                        ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                        : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-300'
+                                    }`}
+                                  >
+                                    {posLabel}
+                                  </button>
+                                )}
+                                {hasMinibar && (
+                                  <div
+                                    className="px-2 py-0.5 text-[10px] font-semibold rounded border bg-amber-50 border-amber-300 text-amber-900 max-w-[260px] truncate"
+                                    title={child.minibar_summary || `Minibar: ${formatIdr(child.minibar_total || 0)}`}
+                                  >
+                                    Minibar: {formatIdr(child.minibar_total || 0)}
+                                    {child.minibar_summary ? ` (${child.minibar_summary})` : ''}
+                                  </div>
+                                )}
+                                {!showPosIndicator && !hasMinibar && (
+                                  <span className="text-slate-300 text-[10px]">—</span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-1.5 px-3 text-center whitespace-nowrap">
                               <button
@@ -1884,6 +2001,36 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                               </button>
                             </td>
                           </tr>
+                          {hasMinibar && child.minibar_summary && (
+                            <tr className="bg-amber-50/40 border-t border-amber-100/80">
+                              <td colSpan={13} className="px-3 py-1.5 text-[10px] text-amber-950">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-bold uppercase tracking-wider text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-200">
+                                      Rincian Minibar Kamar {child.room_number || '-'}
+                                    </span>
+                                    <span className="font-medium text-amber-900">
+                                      {child.minibar_summary}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-mono font-bold text-amber-900">
+                                      Total Minibar: {formatIdr(child.minibar_total || 0)}
+                                    </span>
+                                    {Array.isArray(child.minibar_charges) && child.minibar_charges[0]?.id && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openDetailDrawer(child.minibar_charges![0].id!)}
+                                        className="px-2 py-0.5 text-[10px] font-bold text-amber-900 bg-white hover:bg-amber-100 border border-amber-300 rounded cursor-pointer"
+                                      >
+                                        Detail Minibar
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
                           {showPosIndicator && posIsExpanded && posResKey && (
                             <tr id={`pos-panel-${posResKey}`} className="bg-slate-50/50">
                               <td colSpan={13} className="px-3 py-2">
@@ -2023,25 +2170,37 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
     );
   }
 
+  if (isStandaloneSupplier) {
+    return (
+      <div className="space-y-4">
+        <VendorSupplierMasterPage
+          propertyId={propertyId}
+          currentStaffName={currentStaffName}
+        />
+      </div>
+    );
+  }
+
   if (isStandalonePo) {
     return (
       <div className="space-y-4">
         {/* STANDALONE PURCHASE ORDER PAGE HEADER */}
-        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm px-6 py-5">
+        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm px-5 py-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div>
-              <div className="text-[11px] uppercase tracking-wider text-emerald-800 font-bold mb-0.5">
-                Manajemen Pengadaan &amp; Pembelian
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                </svg>
               </div>
-              <div className="flex items-center gap-2.5">
-                <span className="w-2 h-2 rounded-full bg-emerald-600" />
-                <h1 className="text-xl font-bold text-slate-900 tracking-tight">
-                  Daftar Purchase Order (PO) &amp; Otorisasi Pengadaan
+              <div>
+                <h1 className="text-xl font-extrabold text-slate-900 leading-tight">
+                  Pengadaan &amp; Permintaan Barang Terpadu
                 </h1>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Satu alur ringkas dari Permintaan Departemen (Ambil Gudang / Beli Baru) → Purchase Order (PO) → Penerimaan Barang (Otomatis Pisah Stok / Aset / Biaya) → Selesai.
+                </p>
               </div>
-              <p className="text-xs text-slate-500 mt-1">
-                Pengadaan baru wajib dimulai dari PO yang disetujui. Penerimaan barang (GRN) dan pencatatan tagihan/nota berjalan pada batas kuantitas kumulatif yang sama.
-              </p>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
@@ -2051,7 +2210,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                 </svg>
                 <input
                   type="text"
-                  placeholder="Cari No. PO atau Supplier..."
+                  placeholder="Cari No. Req / PO / Supplier..."
                   value={search}
                   onChange={(e) => handleSearchChange(e.target.value)}
                   className="w-56 text-xs bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-7 py-2 text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-medium"
@@ -2068,32 +2227,6 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                   </button>
                 )}
               </div>
-
-              <button
-                type="button"
-                onClick={() => setShowVendorSupplierMaster(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-xl transition-all shadow-sm cursor-pointer"
-                title="Buka direktori master vendor & supplier"
-              >
-                <svg className="w-3.5 h-3.5 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
-                </svg>
-                <span>Vendor &amp; Supplier</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setInitialPoIdForInvoice(null);
-                  setActiveEditor('PURCHASE');
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-xl transition-all shadow-sm cursor-pointer"
-              >
-                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" />
-                </svg>
-                <span>+ Catat Tagihan / Nota PO</span>
-              </button>
             </div>
           </div>
         </div>
@@ -2202,34 +2335,26 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
   return (
     <div className="space-y-4">
       {/* 1. PAGE HEADER */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm px-6 py-5">
+      <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm px-5 py-4">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-600" />
-              <h1 className="text-xl font-bold text-slate-900 tracking-tight">
-                Pusat Transaksi
-              </h1>
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-900/10 text-[#123524] flex items-center justify-center shrink-0 mt-0.5">
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+              </svg>
             </div>
-            <p className="text-xs text-slate-500 mt-1">
-              Kelola transaksi penjualan kamar/POS, pembelian vendor, pengeluaran operasional &amp; verifikasi
-            </p>
+            <div>
+              <h1 className="text-xl font-extrabold text-slate-900 leading-tight">
+                Transaksi &amp; Folio
+              </h1>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Kelola transaksi penjualan kamar/POS, pembelian vendor, pengeluaran operasional &amp; verifikasi.
+              </p>
+            </div>
           </div>
 
           {/* Action Buttons */}
           <div className="flex items-center gap-2 flex-wrap">
-            {/* Global Vendor/Supplier Master Shortcut — clean SVG, no emoji */}
-            <button
-              onClick={() => setShowVendorSupplierMaster(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-xl transition-all shadow-sm cursor-pointer"
-              title="Buka direktori master vendor & supplier"
-            >
-              <svg className="w-3.5 h-3.5 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
-              </svg>
-              <span>Vendor &amp; Supplier</span>
-            </button>
-
             {activeTab === 'SALE' && (
               <button
                 onClick={() => {
@@ -2532,42 +2657,45 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
 
             {/* Contextual create action + Total Nilai Transaksi — right side (above Filter Lengkap) */}
             <div className="flex items-center gap-2 shrink-0 ml-auto">
-              {activeTab === 'PURCHASE' && (
-                <>
-                  {onNavigateToPurchaseOrders && (
-                    <button
-                      onClick={() => onNavigateToPurchaseOrders()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-all shadow-2xs cursor-pointer"
-                    >
-                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                      </svg>
-                      <span>Daftar Purchase Order (PO)</span>
-                    </button>
-                  )}
-                  <button
-                    onClick={() => {
-                      setInitialPoIdForInvoice(null);
-                      setActiveEditor('PURCHASE');
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-all shadow-sm cursor-pointer"
-                  >
-                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" />
-                    </svg>
-                    <span>+ Catat Tagihan / Nota PO</span>
-                  </button>
-                </>
+              {activeTab === 'PURCHASE' && onNavigateToPurchaseOrders && (
+                <button
+                  onClick={() => onNavigateToPurchaseOrders()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-all shadow-2xs cursor-pointer"
+                  title="Buka Daftar Purchase Order untuk membuat PO baru atau menerima barang"
+                >
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                  </svg>
+                  <span>Daftar Purchase Order &amp; Pengajuan</span>
+                </button>
               )}
               {activeTab === 'EXPENSE' && (
                 <button
-                  onClick={() => setActiveEditor('EXPENSE')}
+                  type="button"
+                  onClick={() => {
+                    setEditingExpenseId(null);
+                    setEditingExpenseData(null);
+                    setActiveEditor('EXPENSE');
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-rose-700 hover:bg-rose-800 rounded-lg transition-all shadow-sm cursor-pointer"
+                  title="Ajukan pengeluaran operasional baru (gaji, utilitas, pemeliharaan, belanja, dll.)"
                 >
                   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" />
                   </svg>
-                  <span>+ Catat Pengeluaran</span>
+                  <span>+ Ajukan Pengeluaran</span>
+                </button>
+              )}
+              {activeTab === 'EXPENSE' && onNavigateToPurchaseOrders && (
+                <button
+                  onClick={() => onNavigateToPurchaseOrders()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-all shadow-2xs cursor-pointer"
+                  title="Buka Daftar Purchase Order untuk melihat pengadaan & pesanan barang"
+                >
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                  </svg>
+                  <span>Daftar Purchase Order &amp; Pengajuan</span>
                 </button>
               )}
               {activeTab === 'INCOME' && (
@@ -2724,6 +2852,21 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                 </button>
               ))}
             </div>
+
+            {(operationalStatus === 'BATAL' || operationalStatus === 'HAPUS') && displayedTableStats.rowCount > 0 && (
+              <button
+                type="button"
+                disabled={isBulkHardDeleting || hardDeletingId !== null}
+                onClick={() => void handleBulkClearBatalSheet()}
+                title={`Hapus permanen (hard delete) seluruh transaksi pada ${operationalStatus === 'HAPUS' ? 'Sheet Hapus' : 'Sheet Batal'} yang tampil saat ini`}
+                className="px-3 py-2 text-xs font-bold rounded-xl border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                </svg>
+                <span>{isBulkHardDeleting ? 'Menghapus...' : `Kosongkan ${operationalStatus === 'HAPUS' ? 'Sheet Hapus' : 'Sheet Batal'} (${displayedTableStats.rowCount})`}</span>
+              </button>
+            )}
 
             {/* Toggle Advanced Filters */}
             <button
@@ -2889,13 +3032,15 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                         <th className="py-3 px-2.5 bg-slate-50">Tanggal</th>
                         <th className="py-3 px-2.5 bg-slate-50">No. Transaksi / PO</th>
                         <th className="py-3 px-2.5 bg-slate-50">Supplier / Rekanan</th>
-                        <th className="py-3 px-2.5 bg-slate-50">Keterangan & Faktur</th>
+                        <th className="py-3 px-2.5 bg-slate-50">Keterangan &amp; Faktur</th>
                         <th className="py-3 px-2.5 text-right bg-slate-50">Total Tagihan</th>
-                        <th className="py-3 px-2 text-center bg-slate-50">Otorisasi PO</th>
+                        <th className="py-3 px-2 text-center bg-slate-50">Nota</th>
+                        <th className="py-3 px-2 text-center bg-slate-50">Persetujuan</th>
                         <th className="py-3 px-2 text-center bg-slate-50">Penerimaan Barang</th>
-                        <th className="py-3 px-2 text-center bg-slate-50">Pelunasan</th>
-                        <th className="py-3 px-2 text-center bg-slate-50">Pemeriksaan Tagihan</th>
-                        <th className="py-3 px-3 text-right min-w-[156px] bg-slate-50">Aksi</th>
+                        <th className="py-3 px-2 text-center bg-slate-50">Verifikasi</th>
+                        <th className="py-3 px-2 text-center bg-slate-50">Bukti</th>
+                        <th className="py-3 px-2 text-center bg-slate-50">Status</th>
+                        <th className="py-3 px-3 text-center bg-slate-50">Aksi</th>
                       </tr>
                     )}
 
@@ -2907,8 +3052,10 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                         <th className="py-3 px-3 bg-slate-50">Kategori</th>
                         <th className="py-3 px-4 bg-slate-50">Keterangan</th>
                         <th className="py-3 px-3 text-right bg-slate-50">Nominal</th>
-                        <th className="py-3 px-2 text-center bg-slate-50">Pembayaran</th>
+                        <th className="py-3 px-2 text-center bg-slate-50">Nota</th>
+                        <th className="py-3 px-2 text-center bg-slate-50">Persetujuan</th>
                         <th className="py-3 px-2 text-center bg-slate-50">Verifikasi</th>
+                        <th className="py-3 px-2 text-center bg-slate-50">Bukti</th>
                         <th className="py-3 px-2 text-center bg-slate-50">Status</th>
                         <th className="py-3 px-3 text-center bg-slate-50">Aksi</th>
                       </tr>
@@ -3018,12 +3165,26 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                           "{t.delete_reason || '-'}"
                         </td>
                         <td className="py-3 px-3 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            onClick={() => openDetailDrawer(t.id)}
-                            className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
-                          >
-                            Detail
-                          </button>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              onClick={() => openDetailDrawer(t.id)}
+                              className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                            >
+                              Detail
+                            </button>
+                            <button
+                              type="button"
+                              disabled={hardDeletingId === t.id || isBulkHardDeleting}
+                              onClick={() => void handleHardDeleteTransaction(t)}
+                              title="Hapus permanen transaksi dari sistem (Hard Delete)"
+                              className="px-2 py-1 text-[11px] font-bold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                              </svg>
+                              {hardDeletingId === t.id ? '...' : 'Hapus Permanen'}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -3137,41 +3298,49 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                         <td className="py-3 px-2.5 text-right font-mono font-bold text-slate-800 whitespace-nowrap">
                           {formatIdr(displayTransactionNet(t))}
                         </td>
+                        {/* Nota — lampiran pengajuan/faktur di sebelah kiri Persetujuan */}
                         <td className="py-3 px-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                          {t.invoice_attachment ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const attach = t.invoice_attachment;
+                                if (attach) {
+                                  setPaymentProofModal({
+                                    filePath: buildTransactionAttachmentFilePath(t.id, attach.id),
+                                    title: `Nota / Faktur Pembelian — ${t.transaction_no}`,
+                                    uploadId: null,
+                                  });
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 cursor-pointer"
+                              title="Lihat Lampiran Nota / Faktur Pembelian"
+                            >
+                              <Paperclip className="w-3 h-3 text-amber-700" />
+                              <span>Nota</span>
+                            </button>
+                          ) : (
+                            <span className="text-slate-400 text-xs">—</span>
+                          )}
+                        </td>
+                        {/* Persetujuan — read-only informasi (diproses di Akuntansi -> Hutang) */}
+                        <td className="py-3 px-2 text-center whitespace-nowrap">
                           {(() => {
-                            if (t.po_id) {
-                              return (
-                                <span
-                                  className="inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200"
-                                  title="Tagihan terhubung ke PO yang sudah disetujui — mewarisi otorisasi PO"
-                                >
-                                  Disetujui via PO
-                                </span>
-                              );
-                            }
-                            const appStatus = t.approval_status || 'PENDING_APPROVAL';
+                            const appStatus = t.payment_status === 'PAID' ? 'APPROVED' : (t.approval_status || 'PENDING_APPROVAL');
                             const ac = getPurchaseApprovalClass(appStatus);
+                            const label =
+                              appStatus === 'APPROVED'
+                                ? 'Disetujui'
+                                : appStatus === 'REJECTED'
+                                ? 'Ditolak'
+                                : 'Menunggu';
                             return (
-                              <select
-                                value={appStatus}
-                                onChange={async (e) => {
-                                  e.stopPropagation();
-                                  const nextVal = e.target.value;
-                                  let reason: string | undefined;
-                                  if (nextVal === 'REJECTED') {
-                                    const promptRes = window.prompt('Masukkan alasan penolakan pembelian:');
-                                    if (promptRes === null) return;
-                                    reason = promptRes;
-                                  }
-                                  await handlePurchaseLifecycleMutation(t, 'SET_APPROVAL', nextVal, reason);
-                                }}
-                                disabled={lifecycleSaving[`${String(t.id)}:SET_APPROVAL`] || !isTransactionEditable(t)}
-                                className={`text-[11px] font-semibold px-2 py-0.5 rounded-lg border cursor-pointer focus:outline-none focus:ring-1 focus:ring-emerald-400 disabled:opacity-60 ${ac.bg} ${ac.border} ${ac.text} hover:bg-opacity-80`}
+                              <span
+                                className={`inline-flex items-center text-[10px] font-bold px-2.5 py-0.5 rounded-md border ${ac.bg} ${ac.border} ${ac.text} cursor-default`}
+                                title="Status persetujuan diatur melalui menu Akuntansi → Hutang"
                               >
-                                <option value="PENDING_APPROVAL">Menunggu</option>
-                                <option value="APPROVED">Disetujui</option>
-                                <option value="REJECTED">Ditolak</option>
-                              </select>
+                                {label}
+                              </span>
                             );
                           })()}
                         </td>
@@ -3187,7 +3356,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                               : 'Belum Diterima';
                             return (
                               <span
-                                className={`inline-flex items-center text-[11px] font-semibold px-2.5 py-0.5 rounded-lg border ${rc.bg} ${rc.border} ${rc.text}`}
+                                className={`inline-flex items-center text-[10px] font-bold px-2.5 py-0.5 rounded-md border ${rc.bg} ${rc.border} ${rc.text}`}
                                 title="Status penerimaan barang stok mengikuti dokumen Penerimaan Barang (GRN) yang di-Post"
                               >
                                 {label}
@@ -3195,93 +3364,125 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                             );
                           })()}
                         </td>
-                        <td className="py-3 px-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        {/* Verifikasi — read-only informasi */}
+                        <td className="py-3 px-2 text-center whitespace-nowrap">
                           {(() => {
-                            const ps = String(t.payment_status || 'UNPAID').toUpperCase();
-                            const isPartial = ps === 'PARTIAL' || ps === 'PARTIALLY_PAID';
-                            const label = ps === 'PAID' ? 'Lunas' : isPartial ? 'Dibayar Sebagian' : 'Belum Dibayar';
-                            const cls =
-                              ps === 'PAID'
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : isPartial
-                                ? 'bg-blue-50 text-blue-700 border-blue-200'
-                                : 'bg-amber-50 text-amber-700 border-amber-200';
+                            const verStatus = t.verification_status || (t.payment_status === 'PAID' ? 'VERIFIED' : 'UNVERIFIED');
+                            const vc = getPurchaseVerificationClass(verStatus);
+                            const verLabel =
+                              verStatus === 'VERIFIED'
+                                ? 'Terverifikasi'
+                                : verStatus === 'REJECTED'
+                                ? 'Perlu Koreksi'
+                                : 'Belum Diperiksa';
                             return (
-                              <div className="inline-flex flex-col items-center gap-0.5">
-                                <span className={`inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-md border ${cls}`}>
-                                  {label}
-                                </span>
-                                {Number(t.outstanding_amount ?? t.balance_amount ?? 0) > 0 && (
-                                  <span className="text-[9px] font-mono text-slate-500">
-                                    Sisa {formatIdr(Number(t.outstanding_amount ?? t.balance_amount ?? 0))}
-                                  </span>
-                                )}
-                              </div>
+                              <span
+                                className={`inline-flex items-center text-[10px] font-bold px-2.5 py-0.5 rounded-md border ${vc.bg} ${vc.border} ${vc.text} cursor-default`}
+                              >
+                                {verLabel}
+                              </span>
                             );
                           })()}
                         </td>
+                        {/* Bukti — sebelah kanan Verifikasi (dari Akuntansi Hutang) */}
                         <td className="py-3 px-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                          {renderVerificationBadge(t.verification_status || 'UNVERIFIED')}
+                          {t.payment_proof_attachment ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const attach = t.payment_proof_attachment;
+                                if (attach) {
+                                  setPaymentProofModal({
+                                    filePath: buildTransactionAttachmentFilePath(t.id, attach.id),
+                                    title: `Bukti Bayar — ${t.transaction_no}`,
+                                    uploadId: `HIMS-PUR-${t.id}`,
+                                  });
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 cursor-pointer"
+                              title="Lihat Bukti Bayar dari Akuntansi Hutang"
+                            >
+                              <Paperclip className="w-3 h-3 text-emerald-600" />
+                              <span>Bukti</span>
+                            </button>
+                          ) : (
+                            <span className="text-slate-400 text-xs">—</span>
+                          )}
                         </td>
-                        <td className="py-3 px-3 text-right whitespace-nowrap min-w-[156px]" onClick={(e) => e.stopPropagation()}>
+                        {/* Status — read-only informasi */}
+                        <td className="py-3 px-2 text-center whitespace-nowrap">
+                          {(() => {
+                            const ws = t.operational_sheet || (t.verification_status === 'VERIFIED' ? 'SELESAI' : 'PROSES');
+                            const wc = getPurchaseWorkflowClass(ws);
+                            const wsLabel =
+                              ws === 'BATAL'
+                                ? 'Batal'
+                                : ws === 'HAPUS'
+                                ? 'Dihapus'
+                                : ws === 'SELESAI'
+                                ? 'Selesai'
+                                : 'Proses';
+                            return (
+                              <span
+                                className={`inline-flex items-center text-[10px] font-bold px-2.5 py-0.5 rounded-md border ${wc.bg} ${wc.border} ${wc.text} cursor-default`}
+                              >
+                                {wsLabel}
+                              </span>
+                            );
+                          })()}
+                        </td>
+                        <td className="py-3 px-3 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                           {(() => {
                             const actionState = getPurchaseRowActionState(t);
-                            const isMenuOpen = purchaseActionMenuTx?.id === t.id;
+                            const rowSheet = t.operational_sheet || (t.verification_status === 'VERIFIED' ? 'SELESAI' : 'PROSES');
                             return (
-                              <div className="inline-flex items-center justify-end gap-1.5">
-                                {actionState.primaryAction === 'PAYMENT' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => openDetailDrawer(t.id)}
-                                    className="px-2.5 py-1 text-[10px] font-bold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
-                                    title="Catat Pembayaran atas Tagihan"
-                                  >
-                                    Catat Pembayaran
-                                  </button>
-                                )}
+                              <div className="flex items-center justify-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openDetailDrawer(t.id)}
+                                  className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                                >
+                                  Detail
+                                </button>
                                 {actionState.primaryAction === 'RECEIVE' && (
                                   <button
                                     type="button"
                                     onClick={() => handleTriggerPurchaseReceiveGoods(t)}
-                                    className="px-2.5 py-1 text-[10px] font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
+                                    className="px-2.5 py-1 text-[10px] font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                                     title="Terima barang fisik di modul Stok & Mutasi (GRN)"
                                   >
                                     Terima Barang
                                   </button>
                                 )}
-                                <button
-                                  type="button"
-                                  aria-label={`Aksi ${t.transaction_no}`}
-                                  aria-haspopup="menu"
-                                  aria-expanded={isMenuOpen}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (isMenuOpen) {
-                                      closePurchaseActionMenu();
-                                    } else {
-                                      const trigger = e.currentTarget;
-                                      setPurchaseActionMenuPos(computePurchaseActionMenuPosition(trigger, null));
-                                      setPurchaseActionMenuTrigger(trigger);
-                                      setPurchaseActionMenuTx(t);
-                                    }
-                                  }}
-                                  className={`w-7 h-7 inline-flex items-center justify-center rounded-lg border text-slate-600 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 ${
-                                    isMenuOpen
-                                      ? 'bg-slate-200 border-slate-300 text-slate-900'
-                                      : 'bg-white hover:bg-slate-100 border-slate-200 hover:text-slate-900'
-                                  }`}
-                                  title={`Menu aksi ${t.transaction_no}`}
-                                >
-                                  <span className="text-sm font-bold leading-none select-none" aria-hidden="true">⋮</span>
-                                </button>
+                                {rowSheet === 'BATAL' || operationalStatus === 'BATAL' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => openSoftDeleteModal(t)}
+                                    className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                    title="Pindahkan ke Sheet Hapus"
+                                  >
+                                    Hapus
+                                  </button>
+                                ) : (
+                                  actionState.canVoid && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openVoidModal(t)}
+                                      className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                      title="Batalkan transaksi (pindah ke Sheet Batal)"
+                                    >
+                                      Batal
+                                    </button>
+                                  )
+                                )}
                               </div>
                             );
                           })()}
-                         </td>
+                        </td>
                         </tr>
                         {isExpanded && (
                           <tr className="bg-slate-50/60">
-                            <td colSpan={10} className="px-4 py-3">
+                            <td colSpan={12} className="px-4 py-3">
                               <div className="rounded-lg border border-slate-200 bg-white/90 overflow-hidden">
                                 <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 bg-slate-50/50">
                                   Rincian Item Pembelian
@@ -3388,7 +3589,15 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                       const isLoading = expenseLoadingIds.has(t.id);
                       const error = expenseExpandErrors.get(t.id);
                       const party = t.party_name || ' -';
-                      const hasRecipientBank = !!(t.recipient_bank_name || t.recipient_bank_account || t.recipient_bank_holder);
+                      const hasRecipientBank = !!(
+                        t.recipient_bank_name ||
+                        t.recipient_bank_account ||
+                        t.recipient_bank_holder ||
+                        t.recipient_email ||
+                        t.supplier_bank_name ||
+                        t.supplier_bank_account ||
+                        t.supplier_email
+                      );
 
                       return (
                         <React.Fragment key={t.id}>
@@ -3455,69 +3664,116 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                             <td className="py-3 px-3 text-right font-mono font-bold text-rose-800 whitespace-nowrap">
                               {formatIdr(displayTransactionNet(t))}
                             </td>
-                            {/* Pembayaran — read-only badge */}
-                            <td className="py-3 px-2 text-center whitespace-nowrap">
-                              <span className={`inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-md border ${
-                                t.payment_status === 'PAID'
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                  : 'bg-amber-50 text-amber-700 border-amber-200'
-                              }`}>
-                                {t.payment_status === 'PAID' ? 'Sudah Bayar' : 'Belum Bayar'}
-                              </span>
-                            </td>
-                            {/* Verifikasi — inline dropdown */}
+                            {/* Nota — lampiran pengajuan di sebelah kiri Persetujuan */}
                             <td className="py-3 px-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                              {t.invoice_attachment ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const attach = t.invoice_attachment;
+                                    if (attach) {
+                                      setPaymentProofModal({
+                                        filePath: buildTransactionAttachmentFilePath(t.id, attach.id),
+                                        title: `Nota Pengajuan — ${t.transaction_no}`,
+                                        uploadId: null,
+                                      });
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 cursor-pointer"
+                                  title="Lihat Lampiran Nota Pengajuan"
+                                >
+                                  <Paperclip className="w-3 h-3 text-amber-700" />
+                                  <span>Nota</span>
+                                </button>
+                              ) : (
+                                <span className="text-slate-400 text-xs">—</span>
+                              )}
+                            </td>
+                            {/* Persetujuan — read-only informasi (diproses di Akuntansi -> Hutang) */}
+                            <td className="py-3 px-2 text-center whitespace-nowrap">
                               {(() => {
-                                const vc = getPurchaseVerificationClass(t.verification_status || 'UNVERIFIED');
+                                const appStatus = t.payment_status === 'PAID' ? 'APPROVED' : (t.approval_status || 'PENDING_APPROVAL');
+                                const ac = getPurchaseApprovalClass(appStatus);
+                                const label =
+                                  appStatus === 'APPROVED'
+                                    ? 'Disetujui'
+                                    : appStatus === 'REJECTED'
+                                    ? 'Ditolak'
+                                    : 'Menunggu';
                                 return (
-                                  <select
-                                    value={t.verification_status || 'UNVERIFIED'}
-                                    onChange={async (e) => {
-                                      e.stopPropagation();
-                                      await handleExpenseLifecycleMutation(t, 'SET_VERIFICATION', e.target.value);
-                                    }}
-                                    disabled={lifecycleSaving[`exp:${String(t.id)}:SET_VERIFICATION`] || !isTransactionEditable(t)}
-                                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-lg border cursor-pointer focus:outline-none focus:ring-1 focus:ring-emerald-400 disabled:opacity-60 ${vc.bg} ${vc.border} ${vc.text} hover:bg-opacity-80`}
+                                  <span
+                                    className={`inline-flex items-center text-[10px] font-bold px-2.5 py-0.5 rounded-md border ${ac.bg} ${ac.border} ${ac.text} cursor-default`}
+                                    title="Status persetujuan diatur melalui menu Akuntansi → Hutang"
                                   >
-                                    <option value="UNVERIFIED">Belum Diperiksa</option>
-                                    <option value="VERIFIED">Terverifikasi</option>
-                                    <option value="REJECTED">Perlu Koreksi</option>
-                                  </select>
+                                    {label}
+                                  </span>
                                 );
                               })()}
                             </td>
-                            {/* Status — inline dropdown */}
+                            {/* Verifikasi — read-only informasi */}
+                            <td className="py-3 px-2 text-center whitespace-nowrap">
+                              {(() => {
+                                const verStatus = t.verification_status || (t.payment_status === 'PAID' ? 'VERIFIED' : 'UNVERIFIED');
+                                const vc = getPurchaseVerificationClass(verStatus);
+                                const verLabel =
+                                  verStatus === 'VERIFIED'
+                                    ? 'Terverifikasi'
+                                    : verStatus === 'REJECTED'
+                                    ? 'Perlu Koreksi'
+                                    : 'Belum Diperiksa';
+                                return (
+                                  <span
+                                    className={`inline-flex items-center text-[10px] font-bold px-2.5 py-0.5 rounded-md border ${vc.bg} ${vc.border} ${vc.text} cursor-default`}
+                                  >
+                                    {verLabel}
+                                  </span>
+                                );
+                              })()}
+                            </td>
+                            {/* Bukti — sebelah kanan Verifikasi (hanya berisi gambar upload dari Akuntansi Hutang) */}
                             <td className="py-3 px-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                              {t.payment_proof_attachment ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const attach = t.payment_proof_attachment;
+                                    if (attach) {
+                                      setPaymentProofModal({
+                                        filePath: buildTransactionAttachmentFilePath(t.id, attach.id),
+                                        title: `Bukti Bayar — ${t.transaction_no}`,
+                                        uploadId: `HIMS-PUR-${t.id}`,
+                                      });
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 cursor-pointer"
+                                  title="Lihat Bukti Bayar dari Akuntansi Hutang"
+                                >
+                                  <Paperclip className="w-3 h-3 text-emerald-600" />
+                                  <span>Bukti</span>
+                                </button>
+                              ) : (
+                                <span className="text-slate-400 text-xs">—</span>
+                              )}
+                            </td>
+                            {/* Status — read-only informasi */}
+                            <td className="py-3 px-2 text-center whitespace-nowrap">
                               {(() => {
                                 const ws = t.operational_sheet || 'PROSES';
                                 const wc = getPurchaseWorkflowClass(ws);
-                                if (ws === 'BATAL') {
-                                  return (
-                                    <span className={`inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-md ${wc.bg} ${wc.border} ${wc.text} cursor-default`}>
-                                      Batal
-                                    </span>
-                                  );
-                                }
-                                if (ws === 'HAPUS') {
-                                  return (
-                                    <span className={`inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-md ${wc.bg} ${wc.border} ${wc.text} cursor-default`}>
-                                      Dihapus
-                                    </span>
-                                  );
-                                }
+                                const wsLabel =
+                                  ws === 'BATAL'
+                                    ? 'Batal'
+                                    : ws === 'HAPUS'
+                                    ? 'Dihapus'
+                                    : ws === 'SELESAI'
+                                    ? 'Selesai'
+                                    : 'Proses';
                                 return (
-                                  <select
-                                    value={ws}
-                                    onChange={async (e) => {
-                                      e.stopPropagation();
-                                      await handleExpenseLifecycleMutation(t, 'SET_WORKFLOW', e.target.value);
-                                    }}
-                                    disabled={lifecycleSaving[`exp:${String(t.id)}:SET_WORKFLOW`]}
-                                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-lg border cursor-pointer focus:outline-none focus:ring-1 focus:ring-emerald-400 disabled:opacity-60 ${wc.bg} ${wc.border} ${wc.text} hover:bg-opacity-80`}
+                                  <span
+                                    className={`inline-flex items-center text-[10px] font-bold px-2.5 py-0.5 rounded-md border ${wc.bg} ${wc.border} ${wc.text} cursor-default`}
                                   >
-                                    <option value="PROSES">Proses</option>
-                                    <option value="SELESAI">Selesai</option>
-                                  </select>
+                                    {wsLabel}
+                                  </span>
                                 );
                               })()}
                             </td>
@@ -3537,28 +3793,33 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                                     Edit/Revisi
                                   </button>
                                 )}
-                                {isEligibleForSoftDelete(t) && (
+                                {operationalStatus === 'BATAL' || t.operational_sheet === 'BATAL' ? (
                                   <button
+                                    type="button"
                                     onClick={() => openSoftDeleteModal(t)}
                                     className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                    title="Pindahkan ke Sheet Hapus"
                                   >
                                     Hapus
                                   </button>
-                                )}
-                                {t.transaction_status === 'POSTED' && (
-                                  <button
-                                    onClick={() => openVoidModal(t)}
-                                    className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                                  >
-                                    Void
-                                  </button>
+                                ) : (
+                                  t.transaction_status === 'POSTED' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openVoidModal(t)}
+                                      className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                      title="Batalkan transaksi (pindah ke Sheet Batal)"
+                                    >
+                                      Batal
+                                    </button>
+                                  )
                                 )}
                               </div>
                             </td>
                           </tr>
                           {isExpanded && (
                             <tr className="bg-slate-50/60">
-                              <td colSpan={10} className="px-4 py-3">
+                              <td colSpan={12} className="px-4 py-3">
                                 <div className="rounded-lg border border-slate-200 bg-white/90 overflow-hidden">
                                   <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 bg-slate-50/50">
                                     Rincian Operasional Pengeluaran
@@ -3763,21 +4024,26 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                             >
                               Detail
                             </button>
-                            {isEligibleForSoftDelete(t) && (
+                            {operationalStatus === 'BATAL' || t.operational_sheet === 'BATAL' ? (
                               <button
+                                type="button"
                                 onClick={() => openSoftDeleteModal(t)}
                                 className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                title="Pindahkan ke Sheet Hapus"
                               >
                                 Hapus
                               </button>
-                            )}
-                            {t.transaction_status === 'POSTED' && (
-                              <button
-                                onClick={() => openVoidModal(t)}
-                                className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                              >
-                                Void
-                              </button>
+                            ) : (
+                              t.transaction_status === 'POSTED' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openVoidModal(t)}
+                                  className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                  title="Batalkan transaksi (pindah ke Sheet Batal)"
+                                >
+                                  Batal
+                                </button>
+                              )
                             )}
                           </div>
                         </td>
@@ -3843,12 +4109,27 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                           )}
                         </td>
                         <td className="py-3 px-3 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            onClick={() => openWorkspaceRowDetail(t)}
-                            className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
-                          >
-                            Detail
-                          </button>
+                          <div className="inline-flex items-center justify-center gap-1">
+                            <button
+                              onClick={() => openWorkspaceRowDetail(t)}
+                              className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                            >
+                              Detail
+                            </button>
+                            {operationalStatus === 'BATAL' && (
+                              <button
+                                type="button"
+                                disabled={hardDeletingId === t.id}
+                                onClick={() => handleHardDeleteTransaction(t, group.bid)}
+                                title={`Hapus Permanen Booking (${group.bid})`}
+                                className="w-7 h-7 inline-flex items-center justify-center rounded-lg border border-red-200 bg-red-50 text-red-600 hover:bg-red-100 transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                </svg>
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -3932,21 +4213,26 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                           >
                             Detail
                           </button>
-                          {isEligibleForSoftDelete(t) && (
+                          {operationalStatus === 'BATAL' || t.operational_sheet === 'BATAL' ? (
                             <button
+                              type="button"
                               onClick={() => openSoftDeleteModal(t)}
                               className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                              title="Pindahkan ke Sheet Hapus"
                             >
                               Hapus
                             </button>
-                          )}
-                          {t.transaction_status === 'POSTED' && (
-                            <button
-                              onClick={() => openVoidModal(t)}
-                              className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                            >
-                              Void
-                            </button>
+                          ) : (
+                            t.transaction_status === 'POSTED' && (
+                              <button
+                                type="button"
+                                onClick={() => openVoidModal(t)}
+                                className="px-2 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                title="Batalkan transaksi (pindah ke Sheet Batal)"
+                              >
+                                Batal
+                              </button>
+                            )
                           )}
                         </div>
                       </td>
@@ -4074,7 +4360,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                 <svg className="w-5 h-5 text-rose-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                 </svg>
-                Hapus Draft Transaksi
+                Hapus Transaksi
               </div>
               <button
                 onClick={() => {
@@ -4093,7 +4379,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
               <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 space-y-1">
                 <p className="font-semibold">Perhatian:</p>
                 <p>
-                  Draft transaksi <strong className="font-mono">{selectedTxForSoftDelete.transaction_no}</strong> ({formatIdr(selectedTxForSoftDelete.net_amount)}) akan dipindahkan ke sheet <strong>Hapus</strong> dan tidak lagi dihitung dalam total finansial.
+                  Transaksi <strong className="font-mono">{selectedTxForSoftDelete.transaction_no}</strong> ({formatIdr(displayTransactionNet(selectedTxForSoftDelete))}) akan dipindahkan ke sheet <strong>Hapus</strong> dan tidak lagi dihitung dalam total finansial.
                 </p>
               </div>
 
@@ -4159,7 +4445,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                     Menghapus...
                   </>
                 ) : (
-                  'Ya, Hapus Draft'
+                  'Ya, Pindahkan ke Hapus'
                 )}
               </button>
             </div>
@@ -4189,8 +4475,10 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
         propertyId={propertyId}
         currentStaffName={currentStaffName}
         currentUserId={currentUserId}
+        initialOpenSettle={detailDrawerOpenSettle}
         onClose={() => {
           setDetailDrawerOpen(false);
+          setDetailDrawerOpenSettle(false);
           setSelectedTxIdForDetail(null);
         }}
         onEditPurchase={(tx) => {
@@ -4278,13 +4566,13 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                   </button>
                 )}
 
-                {state.canRecordPayment && state.primaryAction !== 'PAYMENT' && (
+                {state.canRecordPayment && (
                   <button
                     type="button"
                     role="menuitem"
                     onClick={() => {
                       closePurchaseActionMenu();
-                      openDetailDrawer(tx.id);
+                      openDetailDrawer(tx.id, true);
                     }}
                     className="w-full px-3.5 py-2 text-left font-semibold text-amber-800 hover:bg-amber-50 flex items-center justify-between cursor-pointer"
                   >
@@ -4320,7 +4608,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                   </button>
                 )}
 
-                {state.canSoftDelete && (
+                {operationalStatus === 'BATAL' || tx.operational_sheet === 'BATAL' ? (
                   <>
                     <div className="my-1 border-t border-slate-200" role="separator" />
                     <button
@@ -4332,12 +4620,10 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                       }}
                       className="w-full px-3.5 py-2 text-left font-semibold text-rose-700 hover:bg-rose-50 flex items-center justify-between cursor-pointer"
                     >
-                      <span>Hapus Draft</span>
+                      <span>Hapus Transaksi (Pindah ke Sheet Hapus)</span>
                     </button>
                   </>
-                )}
-
-                {state.canVoid && (
+                ) : operationalStatus === 'HAPUS' || tx.operational_sheet === 'HAPUS' ? (
                   <>
                     <div className="my-1 border-t border-slate-200" role="separator" />
                     <button
@@ -4345,13 +4631,30 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                       role="menuitem"
                       onClick={() => {
                         closePurchaseActionMenu();
-                        openVoidModal(tx);
+                        void handleHardDeleteTransaction(tx);
                       }}
-                      className="w-full px-3.5 py-2 text-left font-semibold text-rose-700 hover:bg-rose-50 flex items-center justify-between cursor-pointer"
+                      className="w-full px-3.5 py-2 text-left font-semibold text-red-700 hover:bg-red-50 flex items-center justify-between cursor-pointer"
                     >
-                      <span>Batalkan Transaksi (Void)</span>
+                      <span>Hapus Permanen (Hard Delete)</span>
                     </button>
                   </>
+                ) : (
+                  state.canVoid && (
+                    <>
+                      <div className="my-1 border-t border-slate-200" role="separator" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          closePurchaseActionMenu();
+                          openVoidModal(tx);
+                        }}
+                        className="w-full px-3.5 py-2 text-left font-semibold text-rose-700 hover:bg-rose-50 flex items-center justify-between cursor-pointer"
+                      >
+                        <span>Batalkan Transaksi (Batal)</span>
+                      </button>
+                    </>
+                  )
                 )}
               </>
             );
@@ -4435,20 +4738,26 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
               {/* EXPENSE: recipient bank snapshot fields */}
               {bankPopoverTx?.transaction_type === 'EXPENSE' && (
                 <>
-                  {bankPopoverTx.recipient_bank_name && (
+                  {(bankPopoverTx.recipient_bank_name || bankPopoverTx.supplier_bank_name) && (
                     <div>
                       <span className="text-[11px] text-stone-500 block font-medium">Nama Bank</span>
-                      <span className="text-sm font-semibold text-stone-800">{bankPopoverTx.recipient_bank_name}</span>
+                      <span className="text-sm font-semibold text-stone-800">{bankPopoverTx.recipient_bank_name || bankPopoverTx.supplier_bank_name}</span>
                     </div>
                   )}
-                  {bankPopoverTx.recipient_bank_account && (
+                  {(bankPopoverTx.recipient_bank_account || bankPopoverTx.supplier_bank_account) && (
                     <div>
                       <span className="text-[11px] text-stone-500 block font-medium">No. Rekening</span>
                       <div className="flex items-center justify-between gap-2 mt-0.5">
-                        <span className="text-sm font-mono font-bold text-stone-900">{bankPopoverTx.recipient_bank_account}</span>
+                        <span className="text-sm font-mono font-bold text-stone-900">{bankPopoverTx.recipient_bank_account || bankPopoverTx.supplier_bank_account}</span>
                         <button
                           type="button"
-                          onClick={(e) => { e.stopPropagation(); handleCopyBankAccount(bankPopoverTx.id, bankPopoverTx.recipient_bank_account!); }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCopyBankAccount(
+                              bankPopoverTx.id,
+                              (bankPopoverTx.recipient_bank_account || bankPopoverTx.supplier_bank_account)!
+                            );
+                          }}
                           className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
                             bankCopied === String(bankPopoverTx.id)
                               ? 'bg-emerald-100 text-emerald-700'
@@ -4460,17 +4769,31 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                       </div>
                     </div>
                   )}
-                  {bankPopoverTx.recipient_bank_holder && (
+                  {(bankPopoverTx.recipient_bank_holder || bankPopoverTx.supplier_bank_holder) && (
                     <div>
                       <span className="text-[11px] text-stone-500 block font-medium">Atas Nama</span>
-                      <span className="text-sm text-stone-700">{bankPopoverTx.recipient_bank_holder}</span>
+                      <span className="text-sm text-stone-700">{bankPopoverTx.recipient_bank_holder || bankPopoverTx.supplier_bank_holder}</span>
+                    </div>
+                  )}
+                  {(bankPopoverTx.recipient_email || bankPopoverTx.supplier_email) && (
+                    <div>
+                      <span className="text-[11px] text-stone-500 block font-medium">Email</span>
+                      <span className="text-sm text-stone-700">{bankPopoverTx.recipient_email || bankPopoverTx.supplier_email}</span>
                     </div>
                   )}
                 </>
               )}
               {bankPopoverTx?.transaction_type === 'EXPENSE' ? (
-                !(bankPopoverTx.recipient_bank_name || bankPopoverTx.recipient_bank_account || bankPopoverTx.recipient_bank_holder) && (
-                  <p className="text-xs text-stone-400 italic">Tidak ada data rekening</p>
+                !(
+                  bankPopoverTx.recipient_bank_name ||
+                  bankPopoverTx.recipient_bank_account ||
+                  bankPopoverTx.recipient_bank_holder ||
+                  bankPopoverTx.recipient_email ||
+                  bankPopoverTx.supplier_bank_name ||
+                  bankPopoverTx.supplier_bank_account ||
+                  bankPopoverTx.supplier_email
+                ) && (
+                  <p className="text-xs text-stone-400 italic">Tidak ada data rekening / email</p>
                 )
               ) : (
                 !(bankPopoverTx.supplier_bank_name || bankPopoverTx.supplier_bank_account || bankPopoverTx.supplier_bank_holder) && (
@@ -4493,6 +4816,93 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
         >
           {bankToastMessage}
         </div>
+      )}
+      {/* Payment Proof Modal */}
+      {paymentProofModal && (
+        <PaymentProofModal
+          filePath={paymentProofModal.filePath}
+          title={paymentProofModal.title}
+          uploadId={paymentProofModal.uploadId}
+          propertyId={propertyId}
+          onUploaded={() => void loadTransactions()}
+          onClose={() => setPaymentProofModal(null)}
+        />
+      )}
+
+      {/* FLOATING ACTION BUTTON (FAB) & SPEED DIAL FOR TRANSACTIONS */}
+      {!isStandalonePo && (
+        <>
+          {isFabOpen && (
+            <div
+              className="fixed inset-0 z-35 bg-black/10 backdrop-blur-[1px]"
+              onClick={() => setIsFabOpen(false)}
+            />
+          )}
+          <div className="fixed bottom-6 right-6 z-40 flex flex-col items-end">
+            {/* Speed Dial Menu Popover */}
+            {isFabOpen && (
+              <div className="mb-3 flex flex-col items-end gap-2 animate-in fade-in slide-in-from-bottom-2 duration-150">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsFabOpen(false);
+                    setEditingExpenseId(null);
+                    setEditingExpenseData(null);
+                    setActiveEditor('EXPENSE');
+                  }}
+                  className="group flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-white text-slate-800 shadow-xl border border-slate-200/90 hover:bg-rose-50 hover:text-rose-900 transition-all cursor-pointer active:scale-95"
+                >
+                  <div className="text-right">
+                    <div className="text-xs font-bold text-slate-900 group-hover:text-rose-900">
+                      + Ajukan Pengeluaran
+                    </div>
+                    <div className="text-[10px] text-slate-400">Biaya operasional, utilitas, perbaikan</div>
+                  </div>
+                  <span className="w-8 h-8 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center font-bold text-base shadow-2xs">
+                    <TrendingDown className="w-4 h-4 text-rose-700" />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsFabOpen(false);
+                    setActiveEditor('INCOME');
+                  }}
+                  className="group flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-white text-slate-800 shadow-xl border border-slate-200/90 hover:bg-teal-50 hover:text-teal-900 transition-all cursor-pointer active:scale-95"
+                >
+                  <div className="text-right">
+                    <div className="text-xs font-bold text-slate-900 group-hover:text-teal-900">
+                      + Catat Pemasukan
+                    </div>
+                    <div className="text-[10px] text-slate-400">Pendapatan lain di luar kamar/resto</div>
+                  </div>
+                  <span className="w-8 h-8 rounded-xl bg-teal-100 text-teal-800 flex items-center justify-center font-bold text-base shadow-2xs">
+                    <TrendingUp className="w-4 h-4 text-teal-800" />
+                  </span>
+                </button>
+              </div>
+            )}
+
+            {/* Main Floating Action Button */}
+            <button
+              type="button"
+              onClick={() => setIsFabOpen((prev) => !prev)}
+              title={isFabOpen ? 'Tutup Menu' : 'Tambah Transaksi Baru'}
+              aria-label="Aksi Transaksi Cepat"
+              data-testid="fab-transaction-actions"
+              className={`w-14 h-14 rounded-full text-white shadow-lg shadow-emerald-950/25 flex items-center justify-center transition-all duration-200 cursor-pointer focus:outline-hidden focus:ring-4 ${
+                isFabOpen
+                  ? 'bg-rose-600 hover:bg-rose-700 rotate-45 focus:ring-rose-500/30'
+                  : 'bg-[#1db954] hover:bg-emerald-600 active:scale-95 focus:ring-emerald-500/30'
+              }`}
+            >
+              <svg className="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M12 5v14m7-7H5" />
+              </svg>
+            </button>
+          </div>
+        </>
       )}
     </div>
   );

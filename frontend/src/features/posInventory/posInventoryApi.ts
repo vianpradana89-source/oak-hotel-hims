@@ -8,6 +8,7 @@ import type {
   InventoryValuationReport,
   StockLedgerCardData,
   StockAdjustmentPayload,
+  StockAdjustmentReasonOption,
   StockOpnamePayload,
   StockTransferPayload,
   StockTrackedProductOption,
@@ -328,6 +329,35 @@ export async function updateStockBalanceSublocation(params: {
     location_id: number;
     storage_sublocation: string | null;
   }>(res, 'Gagal memperbarui tempat penyimpanan produk');
+}
+
+/**
+ * Mengambil daftar alasan penyesuaian stok per properti.
+ */
+export async function fetchStockAdjustmentReasons(
+  propertyId: number
+): Promise<StockAdjustmentReasonOption[]> {
+  const res = await authenticatedFetch(`/api/pos/stock/adjustment-reasons?property_id=${propertyId}`);
+  const data = await handleResponse<any>(res, 'Gagal memuat daftar alasan penyesuaian stok');
+  if (Array.isArray(data)) return data;
+  return [];
+}
+
+/**
+ * Menyimpan daftar alasan penyesuaian stok per properti.
+ */
+export async function saveStockAdjustmentReasons(
+  propertyId: number,
+  reasons: StockAdjustmentReasonOption[]
+): Promise<StockAdjustmentReasonOption[]> {
+  const res = await authenticatedFetch('/api/pos/stock/adjustment-reasons', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ property_id: propertyId, reasons }),
+  });
+  const data = await handleResponse<any>(res, 'Gagal menyimpan daftar alasan penyesuaian stok');
+  if (Array.isArray(data)) return data;
+  return reasons;
 }
 
 

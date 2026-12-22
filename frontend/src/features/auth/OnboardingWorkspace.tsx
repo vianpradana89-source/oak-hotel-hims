@@ -102,7 +102,7 @@ export const OnboardingWorkspace: React.FC = () => {
           </div>
           <div>
             <h1 className="text-sm font-semibold tracking-wide text-stone-900 uppercase">
-              OAK Hotel Management
+              OAK HIMS Management
             </h1>
             <p className="text-[11px] text-stone-500">Aktivasi & Orientasi Akun Karyawan</p>
           </div>
@@ -265,7 +265,7 @@ export const OnboardingWorkspace: React.FC = () => {
 
       {/* Footer */}
       <footer className="py-4 text-center text-[11px] text-stone-400 border-t border-stone-200">
-        OAK Hotel Integrated Management System &copy; {new Date().getFullYear()}
+        OAK HIMS - Integrated Management System &copy; {new Date().getFullYear()}
       </footer>
     </div>
   );

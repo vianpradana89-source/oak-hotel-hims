@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { AlertTriangle, Check, Circle, Clock } from 'lucide-react';
 import type {
   Supplier,
   ReceivingStatus,
@@ -245,15 +246,22 @@ export const PurchaseTransactionEditor: React.FC<PurchaseTransactionEditorProps>
     fetchPurchaseOrders(propertyId)
       .then((res: any) => {
         const list = Array.isArray(res) ? res : Array.isArray(res?.orders) ? res.orders : [];
-        const eligible = list.filter((po: any) =>
-          ['APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED', 'PARTIAL_RECEIVED', 'RECEIVED', 'COMPLETED'].includes(
+        const eligible = list.filter((po: any) => {
+          const statusValid = ['APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED', 'PARTIAL_RECEIVED', 'RECEIVED', 'COMPLETED'].includes(
             String(po.approval_status || po.status || '').toUpperCase()
-          )
-        );
+          );
+          if (!statusValid) return false;
+          // In edit mode or preselected PO, allow current PO
+          const isCurrentPo = (editMode && initialData?.po_id && Number(po.id) === Number(initialData.po_id)) ||
+            (initialPoId && Number(po.id) === Number(initialPoId));
+          if (isCurrentPo) return true;
+          // Exclude POs that already have invoices created to avoid double billing
+          return Number(po.invoice_count || 0) === 0;
+        });
         setApprovedPos(eligible);
       })
       .catch(() => setApprovedPos([]));
-  }, [propertyId]);
+  }, [propertyId, editMode, initialData?.po_id, initialPoId]);
 
   useEffect(() => {
     if (!editMode && initialPoId && Number(initialPoId) > 0) {
@@ -866,7 +874,7 @@ export const PurchaseTransactionEditor: React.FC<PurchaseTransactionEditorProps>
           {livePoVarianceMessages.length > 0 && (
             <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs space-y-1">
               <div className="font-bold flex items-center gap-1.5">
-                <span>⚠</span>
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                 <span>Selisih PO vs Nota Terdeteksi (Akan Dicatat untuk Pemeriksaan Tagihan)</span>
               </div>
               <ul className="list-disc list-inside text-[11px] text-amber-800 space-y-0.5">
@@ -1175,11 +1183,22 @@ export const PurchaseTransactionEditor: React.FC<PurchaseTransactionEditorProps>
                           : 'bg-slate-200/70 border-slate-300 text-slate-700'
                       }`}
                     >
-                      {receivingStatus === 'DITERIMA' || receivingStatus === 'DITERIMA_LENGKAP'
-                        ? '✓ Diterima Lengkap'
-                        : receivingStatus === 'DITERIMA_SEBAGIAN'
-                        ? '◐ Diterima Sebagian'
-                        : '○ Belum Diterima'}
+                      {receivingStatus === 'DITERIMA' || receivingStatus === 'DITERIMA_LENGKAP' ? (
+                        <span className="inline-flex items-center gap-1">
+                          <Check className="w-3 h-3 text-emerald-700" />
+                          <span>Diterima Lengkap</span>
+                        </span>
+                      ) : receivingStatus === 'DITERIMA_SEBAGIAN' ? (
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="w-3 h-3 text-amber-700" />
+                          <span>Diterima Sebagian</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1">
+                          <Circle className="w-2.5 h-2.5 text-slate-500" />
+                          <span>Belum Diterima</span>
+                        </span>
+                      )}
                     </span>
                     <p className="text-[11px] text-slate-500">
                       Status penerimaan barang stok mengikuti dokumen Penerimaan Barang (GRN) yang di-Post.

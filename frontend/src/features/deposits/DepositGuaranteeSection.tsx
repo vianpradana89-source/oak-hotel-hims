@@ -43,7 +43,8 @@ const DOC_TYPES = [
 // DEPOSIT-PURPOSE-PHASE-A: purpose choices + human labels.
 // null/undefined = LEGACY / belum terklasifikasi (baris lama, hanya untuk tampilan).
 const PURPOSE_OPTIONS: Array<{ value: DepositPurpose; label: string; hint: string }> = [
-  { value: 'SECURITY_DEPOSIT', label: 'Jaminan', hint: 'Custody. Dikembalikan setelah check-out, tidak mengurangi tagihan.' },
+  { value: 'ADVANCE_PAYMENT', label: 'Uang Muka / DP', hint: 'Pembayaran uang muka/cicilan yang dapat digunakan untuk memotong tagihan kamar atau grup.' },
+  { value: 'SECURITY_DEPOSIT', label: 'Jaminan (Security Deposit)', hint: 'Titipan jaminan (custody). Dikembalikan setelah check-out.' },
 ];
 
 function purposeLabel(p: DepositPurpose | null | undefined): string {
@@ -127,8 +128,8 @@ export default function DepositGuaranteeSection({
   refreshTrigger,
   onGuaranteeStateChange,
 }: Props) {
-  const { user } = useAuth();
-  const capabilities = useMemo(() => getDepositGuaranteeCapabilities(user?.role), [user?.role]);
+  const { user, effectiveAccess } = useAuth();
+  const capabilities = useMemo(() => getDepositGuaranteeCapabilities(user?.role, effectiveAccess), [user?.role, effectiveAccess]);
   const [deposits, setDeposits] = useState<Deposit[]>([]);
   const [custody, setCustody] = useState<IdentityCustodyRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -434,7 +435,6 @@ export default function DepositGuaranteeSection({
         {!isClosed &&
          capabilities.canApplyDeposit &&
          actionableGroupDeposit &&
-         actionableGroupDeposit.purpose !== 'SECURITY_DEPOSIT' &&
          (actionableGroupDeposit.balance?.remaining ?? 0) > 0 && (
           <button onClick={() => { setError(null); setShowGroupApply(true); }}
             className="px-3 py-1.5 bg-blue-600 text-white text-xs font-semibold rounded-lg hover:bg-blue-700 transition cursor-pointer">
@@ -1100,10 +1100,7 @@ function ApplyGroupDepositModal({
     });
   }, [mode, activeGroupRooms, reservationId, remainingBalance, parsedAmount]);
 
-  const isSecurityDeposit = deposit?.purpose === 'SECURITY_DEPOSIT';
-
   const submit = async () => {
-    if (isSecurityDeposit) { setError('Jaminan tidak dapat diterapkan ke tagihan.'); return; }
     if (!parsedAmount || parsedAmount <= 0) { setError('Nominal harus lebih dari 0'); return; }
     if (parsedAmount > available) { setError('Melebihi saldo deposit grup tersedia'); return; }
     if (parsedAmount > maxApply) {
@@ -1243,7 +1240,7 @@ function ApplyGroupDepositModal({
             Batal
           </button>
           <button
-            disabled={busy || !parsedAmount || isSecurityDeposit}
+            disabled={busy || !parsedAmount}
             onClick={submit}
             className="px-4 py-1.5 bg-blue-600 text-white text-xs font-semibold rounded-lg hover:bg-blue-700 disabled:opacity-50 transition cursor-pointer"
           >

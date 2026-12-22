@@ -1,6 +1,22 @@
 const { Pool } = require('pg');
+const {
+  assertSafeTestDatabase,
+  resolveSuperAdminActor,
+  createCanonicalMultiRoomFixture,
+  cleanupCanonicalMultiRoomFixture,
+  captureBaselineGuestFloor,
+  cleanupReservationDependencyTree,
+  createCorrelationCleanupTracker,
+  executeTrackedMutationRequest,
+  runSuiteCleanupWithFixture
+} = require('./legacy_integration_fixture_support');
 
 const baseUrl = (process.argv[2] || 'http://localhost:5000').replace(/\/$/, '');
+const runId = `BC-${Date.now()}`;
+let authToken = null;
+let roomFixture = null;
+let baselineMaxGuestId = 0;
+const correlationTracker = createCorrelationCleanupTracker();
 
 let fetchFn = globalThis.fetch;
 if (!fetchFn) {
@@ -56,30 +72,41 @@ function enumerateDates(startStr, endStr) {
 }
 
 async function request(path, body, options = {}) {
-  const correlationId = options.correlationId || `BOOKING-CREATE-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-  const headers = {
-    'Content-Type': 'application/json',
-    'X-Correlation-Id': correlationId
-  };
-  if (options.idempotencyKey) {
-    headers['Idempotency-Key'] = options.idempotencyKey;
-  }
+  return executeTrackedMutationRequest({
+    tracker: correlationTracker,
+    correlationId: options.correlationId,
+    idempotencyKey: options.idempotencyKey,
+    roomFixture,
+    defaultPrefix: 'BOOKING-CREATE',
+    sendRequest: async ({ correlationId, idempotencyKey }) => {
+      const headers = {
+        'Content-Type': 'application/json',
+        'X-Correlation-Id': correlationId
+      };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+      if (idempotencyKey) {
+        headers['Idempotency-Key'] = idempotencyKey;
+      }
 
-  const response = await fetchFn(`${baseUrl}${path}`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body)
+      const response = await fetchFn(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body)
+      });
+
+      const text = await response.text();
+      let json = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch (_e) {
+        json = null;
+      }
+
+      return { status: response.status, json, text, correlationId };
+    }
   });
-
-  const text = await response.text();
-  let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch (_e) {
-    json = null;
-  }
-
-  return { status: response.status, json, text, correlationId };
 }
 
 async function cleanupCorrelation(correlationId) {
@@ -87,31 +114,60 @@ async function cleanupCorrelation(correlationId) {
   try {
     await client.query('BEGIN');
     const reservations = await client.query(
-      `SELECT r.id, r.room_id, r.check_in, r.check_out, COALESCE(rt.name, rm.name) AS room_type
+      `SELECT r.id, r.booking_id, r.room_id, r.check_in, r.check_out,
+              rm.room_type_id, COALESCE(rt.name, rm.name) AS room_type
        FROM reservations r
        JOIN rooms rm ON rm.id = r.room_id
        LEFT JOIN room_types rt ON rt.id = rm.room_type_id
        WHERE r.correlation_id = $1`,
       [correlationId]
     );
+    const bookings = await client.query(
+      'SELECT id FROM bookings WHERE correlation_id = $1',
+      [correlationId]
+    );
 
     for (const reservation of reservations.rows) {
       const dates = enumerateDates(reservation.check_in, reservation.check_out);
       for (const date of dates) {
-        await client.query(
-          `UPDATE availability_dates
-           SET reserved_qty = GREATEST(0, reserved_qty - 1)
-           WHERE room_type = $1 AND date = $2`,
-          [reservation.room_type, date]
-        );
+        if (reservation.room_type_id) {
+          await client.query(
+            `UPDATE availability_dates
+             SET reserved_qty = GREATEST(0, reserved_qty - 1)
+             WHERE room_type_id = $1 AND date = $2`,
+            [Number(reservation.room_type_id), date]
+          );
+        } else {
+          await client.query(
+            `UPDATE availability_dates
+             SET reserved_qty = GREATEST(0, reserved_qty - 1)
+             WHERE room_type = $1 AND date = $2`,
+            [reservation.room_type, date]
+          );
+        }
       }
     }
 
-    await client.query('DELETE FROM folio_entries WHERE reservation_id IN (SELECT id FROM reservations WHERE correlation_id = $1)', [correlationId]);
-    await client.query('DELETE FROM audit_logs WHERE correlation_id = $1', [correlationId]);
+    const reservationIds = reservations.rows.map((r) => Number(r.id));
+    const bookingIds = Array.from(
+      new Set([
+        ...reservations.rows.map((r) => Number(r.booking_id)).filter((id) => id > 0),
+        ...bookings.rows.map((b) => Number(b.id)).filter((id) => id > 0)
+      ])
+    );
+
+    const cleanupPlan = await cleanupReservationDependencyTree(client, {
+      reservationIds,
+      bookingIds,
+      correlationIds: [correlationId],
+      propertyId: roomFixture ? roomFixture.propertyId : undefined,
+      baselineMaxGuestId,
+      ownedGuestNamePrefixes: ['BOOKING-', 'Concurrent Guest']
+    });
     await client.query('DELETE FROM reservations WHERE correlation_id = $1', [correlationId]);
     await client.query('DELETE FROM bookings WHERE correlation_id = $1', [correlationId]);
     await client.query('COMMIT');
+    await cleanupPlan.flushEvidenceFiles();
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -130,18 +186,25 @@ async function getInventoryViolationCount() {
 }
 
 async function findScenario() {
-  const rooms = await pool.query(`
-    SELECT r.id, r.property_id, COALESCE(rt.name, r.name) AS room_type
-    FROM rooms r
-    LEFT JOIN room_types rt ON rt.id = r.room_type_id
-    WHERE COALESCE(rt.name, r.name) IS NOT NULL
-    ORDER BY r.property_id, room_type, r.id
-  `);
+  const rooms = await pool.query(
+    `SELECT r.id, r.property_id, r.room_type_id, COALESCE(rt.name, r.name) AS room_type
+     FROM rooms r
+     LEFT JOIN room_types rt ON rt.id = r.room_type_id
+     WHERE COALESCE(rt.name, r.name) IS NOT NULL
+       AND ($1::int IS NULL OR r.property_id = $1::int)
+     ORDER BY r.property_id, room_type, r.id`,
+    [roomFixture ? Number(roomFixture.propertyId) : null]
+  );
 
   const groups = new Map();
   for (const row of rooms.rows) {
     const key = `${row.property_id}::${row.room_type}`;
-    const current = groups.get(key) || { propertyId: Number(row.property_id), roomType: String(row.room_type), roomIds: [] };
+    const current = groups.get(key) || {
+      propertyId: Number(row.property_id),
+      roomTypeId: row.room_type_id ? Number(row.room_type_id) : null,
+      roomType: String(row.room_type),
+      roomIds: []
+    };
     current.roomIds.push(Number(row.id));
     groups.set(key, current);
   }
@@ -155,12 +218,19 @@ async function findScenario() {
     for (let offset = 30; offset < 220; offset += 1) {
       const checkIn = addDays(today, offset);
       const checkOut = addDays(checkIn, 1);
-      const availability = await pool.query(
-        `SELECT total_rooms, reserved_qty
-         FROM availability_dates
-         WHERE room_type = $1 AND date = $2`,
-        [group.roomType, checkIn]
-      );
+      const availability = group.roomTypeId
+        ? await pool.query(
+            `SELECT total_rooms, reserved_qty
+             FROM availability_dates
+             WHERE room_type_id = $1 AND date = $2`,
+            [group.roomTypeId, checkIn]
+          )
+        : await pool.query(
+            `SELECT total_rooms, reserved_qty
+             FROM availability_dates
+             WHERE room_type = $1 AND date = $2`,
+            [group.roomType, checkIn]
+          );
 
       if (availability.rowCount !== 1) {
         continue;
@@ -202,9 +272,10 @@ async function findScenario() {
           currency_code: 'IDR',
           reservations: buildReservations(group.roomIds.slice(0, 3), checkIn, checkOut)
         };
+        correlationTracker.track(trialCorrelationId);
         const trial = await request('/api/bookings', trialPayload, { correlationId: trialCorrelationId });
         if (trial.status === 201) {
-          await cleanupCorrelation(trial.correlationId);
+          await correlationTracker.cleanupOne(trial.correlationId, cleanupCorrelation);
           return {
             propertyId: group.propertyId,
             roomType: group.roomType,
@@ -213,6 +284,7 @@ async function findScenario() {
             checkOut
           };
         }
+        await correlationTracker.cleanupOne(trial.correlationId, cleanupCorrelation);
       }
     }
   }
@@ -234,16 +306,18 @@ async function createSuccessfulBooking(childCount) {
       currency_code: 'IDR',
       reservations: buildReservations(scenario.roomIds.slice(0, childCount), scenario.checkIn, scenario.checkOut)
     };
+    correlationTracker.track(correlationId);
     const result = await request('/api/bookings', payload, { correlationId });
     if (result.status === 201) {
       const data = assertCanonicalResponseShape(result, childCount);
       expect(data.property_id === scenario.propertyId, 'Property mismatch');
       await verifyCounts(result.correlationId, childCount);
-      await cleanupCorrelation(result.correlationId);
+      await correlationTracker.cleanupOne(result.correlationId, cleanupCorrelation);
       return data;
     }
 
     if (result.status === 409 && (String(result.text || '').includes('ROOM_OVERLAP') || String(result.text || '').includes('Not enough availability'))) {
+      await correlationTracker.cleanupOne(result.correlationId, cleanupCorrelation);
       continue;
     }
 
@@ -306,9 +380,23 @@ async function verifyCounts(correlationId, childCount) {
 }
 
 async function main() {
-  const createdCorrelations = [];
+  let mainError = null;
 
   try {
+    await assertSafeTestDatabase(pool);
+    baselineMaxGuestId = await captureBaselineGuestFloor(pool);
+    roomFixture = await createCanonicalMultiRoomFixture(pool, {
+      runId,
+      roomCount: 3,
+      baseRate: 150000,
+      startOffset: 20,
+      endOffset: 300
+    });
+    const superAdmin = await resolveSuperAdminActor(pool, {
+      propertyId: roomFixture.propertyId
+    });
+    authToken = superAdmin.token;
+
     // One-room canonical create
     {
       await createSuccessfulBooking(1);
@@ -339,6 +427,7 @@ async function main() {
         currency_code: 'IDR',
         reservations: buildReservations([scenario.roomIds[0], scenario.roomIds[0]], scenario.checkIn, scenario.checkOut)
       };
+      correlationTracker.track(correlationId);
       const result = await request('/api/bookings', payload, { correlationId });
       expect(result.status === 409, `Expected 409 for duplicate room, got ${result.status}: ${result.text}`);
       const bookingCount = await pool.query('SELECT COUNT(*)::int AS count FROM bookings WHERE correlation_id = $1', [result.correlationId]);
@@ -358,10 +447,12 @@ async function main() {
         currency_code: 'IDR',
         reservations: buildReservations([scenario.roomIds[0]], scenario.checkIn, scenario.checkOut)
       };
+      correlationTracker.track(createCorrelation);
       const createResult = await request('/api/bookings', payload, { correlationId: createCorrelation });
       assertCanonicalResponseShape(createResult, 1);
-      createdCorrelations.push(createResult.correlationId);
 
+      const overlapCorrelation = `${createCorrelation}-OVERLAP`;
+      correlationTracker.track(overlapCorrelation);
       const overlapResult = await request('/api/bookings', {
         property_id: scenario.propertyId,
         guest_name: `${createCorrelation} Overlap`,
@@ -371,7 +462,7 @@ async function main() {
         channel: 'Front Desk',
         currency_code: 'IDR',
         reservations: buildReservations([scenario.roomIds[0]], scenario.checkIn, scenario.checkOut)
-      }, { correlationId: `${createCorrelation}-OVERLAP` });
+      }, { correlationId: overlapCorrelation });
       expect(overlapResult.status === 409, `Expected 409 for overlap, got ${overlapResult.status}: ${overlapResult.text}`);
       const bookingCount = await pool.query('SELECT COUNT(*)::int AS count FROM bookings WHERE correlation_id = $1', [overlapResult.correlationId]);
       expect(Number(bookingCount.rows[0]?.count || 0) === 0, 'Overlap request must not create a booking');
@@ -405,6 +496,7 @@ async function main() {
           }
         ]
       };
+      correlationTracker.track(correlationId);
       const result = await request('/api/bookings', payload, { correlationId });
       expect(result.status === 409, `Expected 409 for child failure, got ${result.status}: ${result.text}`);
       const bookingCount = await pool.query('SELECT COUNT(*)::int AS count FROM bookings WHERE correlation_id = $1', [result.correlationId]);
@@ -413,11 +505,22 @@ async function main() {
       expect(Number(reservationCount.rows[0]?.count || 0) === 0, 'Child failure must not leave reservations');
     }
 
-    // Missing availability row rolls back the whole booking
+    // Future date outside pre-seeded horizon auto-seeds canonical availability ledger and enforces overlap guard
     {
       const correlationId = `BOOKING-MISSING-${Date.now()}`;
       const farCheckIn = addDays(scenario.checkIn, 400);
       const farCheckOut = addDays(farCheckIn, 1);
+      const ledgerBefore = await pool.query(
+        `SELECT id, total_rooms, reserved_qty
+         FROM availability_dates
+         WHERE room_type_id = $1 AND date = $2::date`,
+        [roomFixture.roomTypeId, farCheckIn]
+      );
+      expect(
+        ledgerBefore.rowCount === 0,
+        `Expected no pre-seeded availability_dates row for room_type_id=${roomFixture.roomTypeId} on ${farCheckIn}, found ${ledgerBefore.rowCount}`
+      );
+
       const payload = {
         property_id: scenario.propertyId,
         guest_name: `${correlationId} Guest`,
@@ -428,10 +531,97 @@ async function main() {
         currency_code: 'IDR',
         reservations: buildReservations([scenario.roomIds[0]], farCheckIn, farCheckOut)
       };
-      const result = await request('/api/bookings', payload, { correlationId });
-      expect(result.status === 409, `Expected 409 for missing availability, got ${result.status}: ${result.text}`);
-      const bookingCount = await pool.query('SELECT COUNT(*)::int AS count FROM bookings WHERE correlation_id = $1', [result.correlationId]);
-      expect(Number(bookingCount.rows[0]?.count || 0) === 0, 'Missing availability must not leave a booking');
+      correlationTracker.track(correlationId);
+      const result = await request('/api/bookings', payload, {
+        correlationId,
+        idempotencyKey: `booking-missing-seed-${Date.now()}`
+      });
+      expect(
+        result.status === 201,
+        `Expected 201 for future auto-seeded availability, got ${result.status}: ${result.text}`
+      );
+      assertCanonicalResponseShape(result, 1);
+
+      const bookingRows = await pool.query(
+        'SELECT id, property_id, correlation_id FROM bookings WHERE correlation_id = $1',
+        [result.correlationId]
+      );
+      const reservationRows = await pool.query(
+        `SELECT id, booking_id, room_id, check_in, check_out, correlation_id
+         FROM reservations
+         WHERE correlation_id = $1`,
+        [result.correlationId]
+      );
+      expect(
+        bookingRows.rowCount === 1 && Number(bookingRows.rows[0].property_id) === Number(scenario.propertyId),
+        'Expected exactly one persisted booking bound to fixture property and correlation_id'
+      );
+      expect(
+        reservationRows.rowCount === 1 &&
+          Number(reservationRows.rows[0].booking_id) === Number(bookingRows.rows[0].id) &&
+          Number(reservationRows.rows[0].room_id) === Number(scenario.roomIds[0]) &&
+          toDateKey(reservationRows.rows[0].check_in) === farCheckIn &&
+          toDateKey(reservationRows.rows[0].check_out) === farCheckOut,
+        'Expected exactly one persisted child reservation bound to fixture room, dates, and correlation_id'
+      );
+
+      const ledgerAfterSeed = await pool.query(
+        `SELECT total_rooms, reserved_qty
+         FROM availability_dates
+         WHERE room_type_id = $1 AND date = $2::date`,
+        [roomFixture.roomTypeId, farCheckIn]
+      );
+      expect(
+        ledgerAfterSeed.rowCount === 1 &&
+          Number(ledgerAfterSeed.rows[0].total_rooms) === Number(roomFixture.roomCount) &&
+          Number(ledgerAfterSeed.rows[0].reserved_qty) === 1,
+        `Expected auto-seeded ledger row (total_rooms=${roomFixture.roomCount}, reserved_qty=1) on ${farCheckIn}, got ${JSON.stringify(ledgerAfterSeed.rows)}`
+      );
+      const autoSeedViolations = await getInventoryViolationCount();
+      expect(autoSeedViolations === 0, `Inventory invariant violation after future auto-seed: ${autoSeedViolations}`);
+
+      const overlapCorrelationId = `${correlationId}-OVERLAP`;
+      correlationTracker.track(overlapCorrelationId);
+      const overlapResult = await request(
+        '/api/bookings',
+        {
+          ...payload,
+          guest_name: `${overlapCorrelationId} Guest`
+        },
+        {
+          correlationId: overlapCorrelationId,
+          idempotencyKey: `booking-missing-overlap-${Date.now()}`
+        }
+      );
+      expect(
+        overlapResult.status === 409,
+        `Expected 409 for overlapping booking on auto-seeded future date, got ${overlapResult.status}: ${overlapResult.text}`
+      );
+      const overlapBookingCount = await pool.query(
+        'SELECT COUNT(*)::int AS count FROM bookings WHERE correlation_id = $1',
+        [overlapResult.correlationId]
+      );
+      const overlapReservationCount = await pool.query(
+        'SELECT COUNT(*)::int AS count FROM reservations WHERE correlation_id = $1',
+        [overlapResult.correlationId]
+      );
+      expect(
+        Number(overlapBookingCount.rows[0]?.count || 0) === 0 &&
+          Number(overlapReservationCount.rows[0]?.count || 0) === 0,
+        'Rejected future overlap request must not create any booking or child reservation'
+      );
+      const ledgerAfterOverlap = await pool.query(
+        `SELECT total_rooms, reserved_qty
+         FROM availability_dates
+         WHERE room_type_id = $1 AND date = $2::date`,
+        [roomFixture.roomTypeId, farCheckIn]
+      );
+      expect(
+        ledgerAfterOverlap.rowCount === 1 &&
+          Number(ledgerAfterOverlap.rows[0].total_rooms) === Number(ledgerAfterSeed.rows[0].total_rooms) &&
+          Number(ledgerAfterOverlap.rows[0].reserved_qty) === Number(ledgerAfterSeed.rows[0].reserved_qty),
+        'Rejected future overlap request must not mutate auto-seeded availability_dates ledger'
+      );
     }
 
     // Idempotent retry creates exactly one booking
@@ -451,9 +641,11 @@ async function main() {
           currency_code: 'IDR',
           reservations: buildReservations([idemScenario.roomIds[0]], idemScenario.checkIn, idemScenario.checkOut)
         };
+        correlationTracker.track(correlationId);
         const first = await request('/api/bookings', payload, { correlationId, idempotencyKey });
         if (first.status !== 201) {
           if (first.status === 409 && (String(first.text || '').includes('ROOM_OVERLAP') || String(first.text || '').includes('Not enough availability'))) {
+            await correlationTracker.cleanupOne(first.correlationId, cleanupCorrelation);
             continue;
           }
           throw new Error(`Unexpected idempotent first response: ${first.status} ${first.text}`);
@@ -463,7 +655,6 @@ async function main() {
         expect(JSON.stringify(first.json) === JSON.stringify(second.json), 'Idempotent responses must match');
         const bookingCount = await pool.query('SELECT COUNT(*)::int AS count FROM bookings WHERE correlation_id = $1', [correlationId]);
         expect(Number(bookingCount.rows[0]?.count || 0) === 1, 'Idempotent retry must create only one booking');
-        createdCorrelations.push(correlationId);
         idempotentSucceeded = true;
         break;
       }
@@ -487,12 +678,16 @@ async function main() {
           currency_code: 'IDR',
           reservations: buildReservations([concurrencyScenario.roomIds[0]], concurrencyScenario.checkIn, concurrencyScenario.checkOut)
         };
+        correlationTracker.track(correlationA);
+        correlationTracker.track(correlationB);
         const [a, b] = await Promise.all([
           request('/api/bookings', payload, { correlationId: correlationA, idempotencyKey: `idem-a-${Date.now()}-${attempt}` }),
           request('/api/bookings', payload, { correlationId: correlationB, idempotencyKey: `idem-b-${Date.now()}-${attempt}` })
         ]);
         const successCount = [a, b].filter((item) => item.status === 201 || item.status === 200).length;
         if (successCount < 1) {
+          await correlationTracker.cleanupOne(correlationA, cleanupCorrelation);
+          await correlationTracker.cleanupOne(correlationB, cleanupCorrelation);
           continue;
         }
         expect(successCount <= 1, 'Concurrent create must not create more than one booking');
@@ -501,35 +696,38 @@ async function main() {
           [correlationA, correlationB]
         );
         expect(Number(bookingCount.rows[0]?.count || 0) <= 1, 'Concurrent create must not create more than one booking');
-        if (a.status === 201) {
-          createdCorrelations.push(correlationA);
-        }
-        if (b.status === 201) {
-          createdCorrelations.push(correlationB);
-        }
         concurrencySucceeded = true;
         break;
       }
       expect(concurrencySucceeded, 'Unable to complete concurrency test');
     }
 
-    for (const correlationId of createdCorrelations.reverse()) {
-      await cleanupCorrelation(correlationId);
+    const preCheckCleanup = await correlationTracker.cleanupRemaining(cleanupCorrelation);
+    if (preCheckCleanup.error) {
+      throw preCheckCleanup.error;
     }
 
     const violationCount = await getInventoryViolationCount();
     expect(violationCount === 0, `Inventory drift detected: ${violationCount}`);
 
     console.log('PASS: booking create integration checks passed');
+  } catch (err) {
+    mainError = err;
   } finally {
-    for (const correlationId of createdCorrelations.reverse()) {
-      try {
-        await cleanupCorrelation(correlationId);
-      } catch (_e) {
-        // ignore cleanup failures in test shutdown
-      }
+    try {
+      await runSuiteCleanupWithFixture({
+        tracker: correlationTracker,
+        cleanupCorrelationFn: cleanupCorrelation,
+        roomFixture,
+        cleanupFixtureFn: async (fx) => {
+          await cleanupCanonicalMultiRoomFixture(pool, fx);
+          roomFixture = null;
+        },
+        mainError
+      });
+    } finally {
+      await pool.end();
     }
-    await pool.end();
   }
 }
 

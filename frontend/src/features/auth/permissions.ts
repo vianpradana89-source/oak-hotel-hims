@@ -49,7 +49,7 @@ export interface MenuItemMeta {
 export const SYSTEM_AVAILABLE_MENUS: MenuItemMeta[] = [
   {
     key: 'Kalender',
-    label: 'Kalender & Kamar',
+    label: 'Kalender',
     group: 'Front Office',
     description: 'Visual Tape Chart, ketersediaan kamar harian, dan alur pergerakan tamu.'
   },
@@ -61,7 +61,7 @@ export const SYSTEM_AVAILABLE_MENUS: MenuItemMeta[] = [
   },
   {
     key: 'Pelanggan',
-    label: 'Tamu / CRM',
+    label: 'CRM',
     group: 'Front Office',
     description: 'Database profil tamu, riwayat kunjungan, preferensi khusus, dan status VIP.'
   },
@@ -82,6 +82,18 @@ export const SYSTEM_AVAILABLE_MENUS: MenuItemMeta[] = [
     label: 'Kasir POS & Resto',
     group: 'Departemen',
     description: 'Pemesanan makanan & minuman, kasir restoran, dan integrasi bill-to-room.'
+  },
+  {
+    key: 'Supplier',
+    label: 'Supplier',
+    group: 'Manajemen',
+    description: 'Manajemen master data supplier, vendor rekanan, kontak, dan syarat pembayaran pengadaan.'
+  },
+  {
+    key: 'Voucher Pembayaran',
+    label: 'Voucher Pembayaran',
+    group: 'Manajemen',
+    description: 'Persetujuan pembayaran PO & pengeluaran, realisasi pencairan dana, upload bukti bayar, dan cetak Payment Voucher.'
   },
   {
     key: 'Master Kamar',
@@ -114,8 +126,14 @@ export const SYSTEM_AVAILABLE_MENUS: MenuItemMeta[] = [
     description: 'Identitas hotel, branding, konfigurasi durasi day use, dan kebijakan properti.'
   },
   {
+    key: 'DOKU',
+    label: 'DOKU',
+    group: 'Manajemen',
+    description: 'Integrasi payment gateway DOKU, monitoring transaksi online/QRIS, invoice kamar, dan status settlement.'
+  },
+  {
     key: 'Dokumen & Print',
-    label: 'Dokumen & Print',
+    label: 'Dokumen',
     group: 'Manajemen',
     description: 'Manajemen kuitansi, invoice, kwitansi, dan cetak dokumen reservasi/tamu.'
   }
@@ -129,11 +147,14 @@ export const ROLE_PERMISSIONS: Record<StandardRole, MainNavKey[]> = {
     'Housekeeping',
     'HRD',
     'POS',
+    'Supplier',
+    'Voucher Pembayaran',
     'Master Kamar',
     'Master Produk',
     'Laporan',
     'Employee Mobile',
     'Pengaturan',
+    'DOKU',
     'Dokumen & Print',
   ],
   'General Manager': [
@@ -143,11 +164,14 @@ export const ROLE_PERMISSIONS: Record<StandardRole, MainNavKey[]> = {
     'Housekeeping',
     'HRD',
     'POS',
+    'Supplier',
+    'Voucher Pembayaran',
     'Master Kamar',
     'Master Produk',
     'Laporan',
     'Employee Mobile',
     'Pengaturan',
+    'DOKU',
   ],
   'Front Office': [
     'Kalender',
@@ -162,6 +186,7 @@ export const ROLE_PERMISSIONS: Record<StandardRole, MainNavKey[]> = {
   ],
   'Accounting': [
     'Transaksi',
+    'Voucher Pembayaran',
     'Laporan',
   ],
   'POS / Resto': [

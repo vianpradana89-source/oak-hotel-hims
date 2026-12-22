@@ -57,6 +57,23 @@ export interface ApplyDepositInput extends DepositOperationBase {
   depositId: number;
 }
 
+export interface ApplyGroupDepositAllocation {
+  reservationId: number;
+  amount: number;
+}
+
+export interface ApplyGroupDepositInput {
+  propertyId: number;
+  reservationId: number;
+  depositId: number;
+  amount?: number;
+  mode?: 'AUTO_GROUP' | 'SINGLE';
+  allocations?: ApplyGroupDepositAllocation[];
+  idempotencyKey: string;
+  actor: DepositActor;
+  notes?: string | null;
+}
+
 export interface RefundDepositInput extends DepositOperationBase {
   depositId: number;
   paymentMethod: string;

@@ -1,12 +1,28 @@
-const path = require('path');
-require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 const { Pool } = require('pg');
-const { generateToken } = require('../dist/domains/auth/authService');
+const {
+  assertSafeTestDatabase,
+  captureBaselineGuestFloor,
+  resolveSuperAdminActor,
+  settleCollectibleFolioForCheckout,
+  recordCleanupRollback,
+  cleanupCommittedAndOrphanTrackedFiles,
+  deleteTrackedEvidenceFiles,
+  cleanupReservationDependencyTree
+} = require('./legacy_integration_fixture_support');
 
 const baseUrl = (process.argv[2] || 'http://localhost:5000').replace(/\/$/, '');
 const runId = `BOOKING-COMP-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
 let propertyId = null;
 let authToken = null;
+let superAdminActor = null;
+let baselineMaxGuestId = 0;
+const paymentTracker = {
+  evidenceFilePaths: [],
+  evidenceIds: [],
+  paymentTransactionIds: [],
+  folioEntryIds: [],
+  auditRecordIds: []
+};
 
 let fetchFn = globalThis.fetch;
 if (!fetchFn) {
@@ -18,14 +34,12 @@ if (!fetchFn) {
   }
 }
 
-const targetDbName = process.env.DB_NAME && process.env.DB_NAME !== 'oak_hotel_db'
-  ? process.env.DB_NAME
-  : 'oak_booking_completion_test';
+const targetDbName = process.env.DB_NAME || process.env.PGDATABASE || '';
 
 const pool = new Pool({
   host: process.env.DB_HOST || '127.0.0.1',
   port: Number(process.env.DB_PORT) || 5432,
-  user: process.env.DB_USER || 'postgres',
+  user: process.env.DB_USER || process.env.PGUSER || '',
   password: process.env.DB_PASSWORD || 'secretpassword',
   database: targetDbName
 });
@@ -37,38 +51,17 @@ function expect(condition, message) {
 }
 
 async function discoverProperty() {
+  await assertSafeTestDatabase(pool);
+  baselineMaxGuestId = await captureBaselineGuestFloor(pool);
+
   const result = await pool.query('SELECT id FROM properties ORDER BY id LIMIT 1');
   expect(result.rows.length >= 1, 'No properties found');
   propertyId = Number(result.rows[0].id);
 
-  const saRes = await pool.query(`
-    SELECT u.id, u.email, u.username, u.full_name, r.id AS role_id, r.name AS role, u.access_type, u.account_status, u.must_change_password
-    FROM users u
-    JOIN roles r ON r.id = u.role_id
-    WHERE r.name = 'Super Admin'
-      AND (r.property_id IS NULL OR r.property_id = $1)
-      AND COALESCE(r.is_active, TRUE) = TRUE
-      AND COALESCE(u.is_active, TRUE) = TRUE
-    ORDER BY r.is_system_role DESC NULLS LAST, u.id ASC
-    LIMIT 1
-  `, [propertyId]);
-
+  superAdminActor = await resolveSuperAdminActor(pool, { propertyId });
+  const saRes = { rows: superAdminActor && superAdminActor.user ? [superAdminActor.user] : [] };
   expect(saRes.rows.length >= 1, 'Platform Super Admin not found in DB');
-  const saUser = saRes.rows[0];
-
-  authToken = generateToken({
-    id: Number(saUser.id),
-    email: saUser.email || 'admin@oakhotel.com',
-    username: saUser.username || 'admin',
-    full_name: saUser.full_name || 'Super Admin',
-    role: 'Super Admin',
-    role_id: Number(saUser.role_id),
-    property_id: propertyId,
-    scope: 'FULL',
-    account_status: saUser.account_status || 'READY',
-    must_change_password: Boolean(saUser.must_change_password),
-    access_type: saUser.access_type || 'ADMIN'
-  });
+  authToken = superAdminActor.token;
 }
 
 function toDateKey(value) {
@@ -393,10 +386,12 @@ async function getReservationStatus(reservationId) {
 
 async function cleanupBooking(bookingId, roomStatusBaseline) {
   const client = await pool.connect();
+  let reservationIds = [];
   try {
     await client.query('BEGIN');
     const reservations = await client.query('SELECT * FROM reservations WHERE booking_id = $1 FOR UPDATE', [bookingId]);
     for (const reservation of reservations.rows) {
+      reservationIds.push(Number(reservation.id));
       const status = String(reservation.status || '').toUpperCase();
       // RM-1B semantics: CHECKED_OUT nights were already released by the
       // checkout endpoint. Only stays still holding inventory (BOOKED /
@@ -420,28 +415,28 @@ async function cleanupBooking(bookingId, roomStatusBaseline) {
           );
         }
       }
-
-      await client.query('DELETE FROM audit_logs WHERE entity = $1 AND record_id = $2::text', ['RESERVATION', String(reservation.id)]);
     }
 
-    await client.query('DELETE FROM audit_logs WHERE entity = $1 AND record_id = $2::text', ['BOOKING', String(bookingId)]);
-    await client.query(`
-      DELETE FROM housekeeping_tasks 
-      WHERE reservation_id IN (SELECT id FROM reservations WHERE booking_id = $1)
-         OR (source_type = 'CHECKOUT_EVENT' AND source_entity_id IN (SELECT id::text FROM reservations WHERE booking_id = $1))
-    `, [bookingId]);
-    await client.query('DELETE FROM folio_entries WHERE reservation_id IN (SELECT id FROM reservations WHERE booking_id = $1)', [bookingId]);
-    await client.query('DELETE FROM payment_transactions WHERE reservation_id IN (SELECT id FROM reservations WHERE booking_id = $1)', [bookingId]);
-    await client.query('DELETE FROM reservations WHERE booking_id = $1', [bookingId]);
-    await client.query('DELETE FROM bookings WHERE id = $1', [bookingId]);
+    const cleanupPlan = await cleanupReservationDependencyTree(client, {
+      reservationIds,
+      bookingIds: [Number(bookingId)],
+      correlationPrefixes: [runId],
+      ownedGuestNamePrefixes: [runId],
+      baselineMaxGuestId,
+      propertyId,
+      paymentTracker,
+      evidenceFilePaths: []
+    });
 
     for (const [roomId, status] of roomStatusBaseline.entries()) {
       await client.query('UPDATE rooms SET status = $1 WHERE id = $2', [status, roomId]);
     }
 
     await client.query('COMMIT');
+    await cleanupPlan.flushEvidenceFiles();
   } catch (error) {
     await client.query('ROLLBACK');
+    recordCleanupRollback(paymentTracker, reservationIds);
     throw error;
   } finally {
     client.release();
@@ -450,6 +445,7 @@ async function cleanupBooking(bookingId, roomStatusBaseline) {
 
 async function main() {
   const roomStatusBaseline = new Map();
+  let mainError = null;
 
   try {
     await discoverProperty();
@@ -460,6 +456,12 @@ async function main() {
       await ensureRoomBaseline(context.room.id, roomStatusBaseline);
       const reservation = await createBaseReservation(context.room, context.start, 'single');
       try {
+        await settleCollectibleFolioForCheckout(pool, {
+          reservationId: reservation.id,
+          propertyId,
+          actor: superAdminActor,
+          paymentTracker
+        });
         const response = await request('POST', `/api/reservations/${reservation.id}/checkout`, null, 'single-checkout');
         expect(response.status === 200, `single checkout failed: ${response.status} ${response.text}`);
         expect(await getBookingStatus(reservation.booking_id) === 'COMPLETED', 'single checkout did not complete parent');
@@ -478,11 +480,23 @@ async function main() {
       const secondReservation = await insertSiblingReservation(baseReservation, context.room, addDays(context.start, 1), 'pair-second', 'BOOKED');
 
       try {
+        await settleCollectibleFolioForCheckout(pool, {
+          reservationId: baseReservation.id,
+          propertyId,
+          actor: superAdminActor,
+          paymentTracker
+        });
         const firstCheckout = await request('POST', `/api/reservations/${baseReservation.id}/checkout`, null, 'pair-first-checkout');
         expect(firstCheckout.status === 200, `pair first checkout failed: ${firstCheckout.status} ${firstCheckout.text}`);
         expect(await getBookingStatus(baseReservation.booking_id) === 'ACTIVE', 'parent should remain ACTIVE after first checkout');
         expect(await countBookingAudit(baseReservation.booking_id, 'COMPLETE') === 0, 'completion audit written too early');
 
+        await settleCollectibleFolioForCheckout(pool, {
+          reservationId: secondReservation.id,
+          propertyId,
+          actor: superAdminActor,
+          paymentTracker
+        });
         const secondCheckout = await request('POST', `/api/reservations/${secondReservation.id}/checkout`, null, 'pair-second-checkout');
         expect(secondCheckout.status === 200, `pair second checkout failed: ${secondCheckout.status} ${secondCheckout.text}`);
         expect(await getBookingStatus(baseReservation.booking_id) === 'COMPLETED', 'parent not completed after final checkout');
@@ -501,6 +515,12 @@ async function main() {
       await setReservationCancelled(cancelledReservation.id, context.room.roomType, addDays(context.start, 1));
 
       try {
+        await settleCollectibleFolioForCheckout(pool, {
+          reservationId: baseReservation.id,
+          propertyId,
+          actor: superAdminActor,
+          paymentTracker
+        });
         const checkout = await request('POST', `/api/reservations/${baseReservation.id}/checkout`, null, 'mixed-checkout');
         expect(checkout.status === 200, `mixed checkout failed: ${checkout.status} ${checkout.text}`);
         expect(await getBookingStatus(baseReservation.booking_id) === 'COMPLETED', 'mixed booking did not complete');
@@ -529,10 +549,17 @@ async function main() {
       const context = await findSafeContext(2, 140);
       await ensureRoomBaseline(context.room.id, roomStatusBaseline);
       const reservation = await createBaseReservation(context.room, context.start, 'repeat');
-      const firstCheckout = await request('POST', `/api/reservations/${reservation.id}/checkout`, null, 'repeat-first');
-      expect(firstCheckout.status === 200, `repeat first checkout failed: ${firstCheckout.status} ${firstCheckout.text}`);
 
       try {
+        await settleCollectibleFolioForCheckout(pool, {
+          reservationId: reservation.id,
+          propertyId,
+          actor: superAdminActor,
+          paymentTracker
+        });
+        const firstCheckout = await request('POST', `/api/reservations/${reservation.id}/checkout`, null, 'repeat-first');
+        expect(firstCheckout.status === 200, `repeat first checkout failed: ${firstCheckout.status} ${firstCheckout.text}`);
+
         const reservationAuditBefore = await countReservationAudit(reservation.id, 'CHECK_OUT');
         const bookingAuditBefore = await countBookingAudit(reservation.booking_id, 'COMPLETE');
 
@@ -553,8 +580,24 @@ async function main() {
     console.log('PASS | all-cancelled booking remains cancelled');
     console.log('PASS | repeat checkout is idempotent');
     console.log('PASS | completion audit written exactly once');
+  } catch (err) {
+    mainError = err;
   } finally {
+    let cleanupError = null;
+    try {
+      await cleanupCommittedAndOrphanTrackedFiles(pool, paymentTracker);
+    } catch (fileErr) {
+      cleanupError = fileErr;
+    }
     await pool.end();
+    if (mainError && cleanupError) {
+      mainError.cleanupError = cleanupError;
+      mainError.message = `${mainError.message} | Cleanup also failed: ${cleanupError.message}`;
+      throw mainError;
+    }
+    if (mainError || cleanupError) {
+      throw mainError || cleanupError;
+    }
   }
 }
 

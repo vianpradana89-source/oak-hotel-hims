@@ -129,10 +129,18 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
   const [pendingStayCharges, setPendingStayCharges] = useState<PendingStayChargeItem[]>([]);
 
   // 6. Section 5: Pembayaran & Bukti Bayar State
-  const [paymentMode, setPaymentMode] = useState<'PAY_BILL' | 'ADVANCE_PAYMENT' | 'UNPAID'>('PAY_BILL');
+  const [paymentMode, setPaymentMode] = useState<'PAY_BILL' | 'PAY_GROUP_BILL' | 'ADVANCE_PAYMENT' | 'UNPAID'>('PAY_BILL');
   const [paymentMethod, setPaymentMethod] = useState<string>('CASH');
   const [newPaymentAmount, setNewPaymentAmount] = useState<number>(0);
   const [buktiBayarFile, setBuktiBayarFile] = useState<File | null>(null);
+  const [existingOtaVoucher, setExistingOtaVoucher] = useState<{
+    id: number;
+    original_filename: string;
+    mime_type: string;
+    file_size_bytes: number;
+    uploaded_at: string;
+  } | null>(null);
+  const [otaVoucherFile, setOtaVoucherFile] = useState<File | null>(null);
 
   // Master Data
   const [ratePlans, setRatePlans] = useState<any[]>([]);
@@ -331,14 +339,27 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
     setManualOverrideReason(reservation.manual_override_reason || '');
 
     const initialDiscount = Math.max(0, Math.round(Number(reservation.discount_amount || 0)));
-    setDiscountType('NOMINAL');
-    setDiscountValue(initialDiscount);
-    setDiscountReason(reservation.discount_reason || '');
+    const rawPct = Number(reservation.discount_percent || 0);
+    const globalTypeUpper = String(reservation.global_discount_type || '').toUpperCase();
+    const globalVal = Number(reservation.global_discount_value || 0);
+    if (rawPct > 0) {
+      setDiscountType('PERCENT');
+      setDiscountValue(rawPct);
+    } else if ((globalTypeUpper === 'PERCENTAGE' || globalTypeUpper === 'PERCENT') && globalVal > 0 && initialDiscount > 0) {
+      setDiscountType('PERCENT');
+      setDiscountValue(globalVal);
+    } else {
+      setDiscountType('NOMINAL');
+      setDiscountValue(initialDiscount);
+    }
+    setDiscountReason(reservation.discount_reason || reservation.global_discount_reason || '');
 
     setPaymentMode('PAY_BILL');
     setPaymentMethod('CASH');
     setNewPaymentAmount(0);
     setBuktiBayarFile(null);
+    setOtaVoucherFile(null);
+    setExistingOtaVoucher(null);
 
     setRemovedFolioEntryIds([]);
     setPendingStayCharges([]);
@@ -376,11 +397,12 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
     if (!isOpen || !reservation?.id) return;
     const loadMastersAndFolio = async () => {
       try {
-        const [rpRes, otaRes, scRes, folioRes] = await Promise.all([
+        const [rpRes, otaRes, scRes, folioRes, voucherRes] = await Promise.all([
           safeFetchJson<{ data?: any[] }>(`/api/pricing/rate-plans?property_id=${propertyId}&is_active=true`, undefined, undefined, authFetch),
           safeFetchJson<{ data?: any[] }>(`/api/pricing/ota-sources?property_id=${propertyId}&is_active=true`, undefined, undefined, authFetch),
           safeFetchJson<{ data?: any[] }>(`/api/stay-charges/rules?property_id=${propertyId}`, undefined, undefined, authFetch),
-          safeFetchJson<{ data?: any }>(`/api/reservations/${reservation.id}/folio?property_id=${propertyId}`, undefined, undefined, authFetch)
+          safeFetchJson<{ data?: any }>(`/api/reservations/${reservation.id}/folio?property_id=${propertyId}`, undefined, undefined, authFetch),
+          safeFetchJson<{ data?: any }>(`/api/reservations/${reservation.id}/ota-voucher`, undefined, undefined, authFetch)
         ]);
         if (rpRes.ok) {
           const plans = Array.isArray(rpRes.data)
@@ -437,8 +459,30 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
               ? 1
               : Math.max(1, Math.round((new Date(co).getTime() - new Date(ci).getTime()) / 86400000) || 1);
             const isInitOta = reservation.ota_source_id != null || String(reservation.booking_source || '').toLowerCase() === 'ota';
-            setManualOverridePrice(isInitOta ? rcAmount : Math.round(rcAmount / nCount));
+            if (Boolean(reservation.is_manual_override) || isInitOta) {
+              setManualOverridePrice(isInitOta ? rcAmount : Math.round(rcAmount / nCount));
+            }
           }
+          const folioResDto = folioRes.data.data.reservation;
+          if (folioResDto) {
+            const fPct = Number(folioResDto.discount_percent || 0);
+            const fGlobalType = String(folioResDto.global_discount_type || '').toUpperCase();
+            const fGlobalVal = Number(folioResDto.global_discount_value || 0);
+            const fDiscAmt = Math.max(0, Math.round(Number(folioResDto.discount_amount || 0)));
+            if (fPct > 0) {
+              setDiscountType('PERCENT');
+              setDiscountValue(fPct);
+            } else if ((fGlobalType === 'PERCENTAGE' || fGlobalType === 'PERCENT') && fGlobalVal > 0 && fDiscAmt > 0) {
+              setDiscountType('PERCENT');
+              setDiscountValue(fGlobalVal);
+            }
+          }
+        }
+        if (voucherRes.ok && voucherRes.data?.data) {
+          const vData = (voucherRes.data.data as any)?.voucher ?? voucherRes.data.data;
+          setExistingOtaVoucher(vData && vData.id ? vData : null);
+        } else {
+          setExistingOtaVoucher(null);
         }
       } catch (err) {
         console.warn('Failed to load master data for edit modal', err);
@@ -646,9 +690,10 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
 
   const totalStayCharges =
     existingStayChargesTotal + pendingStayChargesTotal + additionalStayChargesTotal + extraBreakfastTotal;
-  const grossTotal = effectiveRoomCharge + additionalRoomChargesTotal + totalStayCharges;
+  const totalRoomChargesOnly = effectiveRoomCharge + additionalRoomChargesTotal;
+  const grossTotal = totalRoomChargesOnly + totalStayCharges;
   const computedDiscountAmount = discountType === 'PERCENT'
-    ? Math.min(grossTotal, Math.max(0, Math.round((grossTotal * Number(discountValue || 0)) / 100)))
+    ? Math.min(totalRoomChargesOnly, Math.max(0, Math.round((totalRoomChargesOnly * Number(discountValue || 0)) / 100)))
     : Math.min(grossTotal, Math.max(0, Math.round(Number(discountValue || 0))));
   const grandTotal = Math.max(0, grossTotal - computedDiscountAmount);
 
@@ -661,6 +706,16 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
     : Math.max(0, Math.round(Number(newPaymentAmount || 0)));
   const totalSettledDisplay = amountPaid + appliedDeposit + (paymentMode === 'PAY_BILL' ? effectiveNewPayment : 0);
   const remainingBalance = Math.max(0, grandTotal - totalSettledDisplay);
+
+  const rawSiblings: any[] = Array.isArray(reservation?.sibling_reservations) ? reservation.sibling_reservations : [];
+  const activeGroupSiblings = rawSiblings.filter((s: any) => String(s.status || '').toUpperCase() !== 'CANCELLED');
+  const isMultiRoomGroup = activeGroupSiblings.length > 1 || additionalRooms.length > 0;
+  const otherSiblingsRemaining = activeGroupSiblings.reduce((sum: number, s: any) => {
+    if (Number(s.id) === Number(reservation?.id)) return sum;
+    return sum + Math.max(0, Math.round(Number(s.remaining_balance ?? Math.max(0, Number(s.total_price || 0) - Number(s.amount_paid || 0) - Number(s.applied_deposit || 0)))));
+  }, 0);
+  const currentRoomRemainingBeforeNewPay = Math.max(0, grandTotal - amountPaid - appliedDeposit);
+  const totalGroupRemainingBeforePay = currentRoomRemainingBeforeNewPay + otherSiblingsRemaining;
 
   // Preserve contract helper for payment form data serialization
   const appendCanonicalPaymentFields = (formData: FormData, cashTendered: number) => {
@@ -806,6 +861,7 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
     manual_override_reason: isManualOverride ? manualOverrideReason.trim() : (isOta ? 'Tarif OTA Manual' : undefined),
     discount_type: computedDiscountAmount > 0 ? discountType : 'NONE',
     discount_value: computedDiscountAmount > 0 ? Number(discountValue || 0) : 0,
+    discount_percent: computedDiscountAmount > 0 && discountType === 'PERCENT' ? Number(discountValue || 0) : 0,
     discount_amount: computedDiscountAmount,
     discount_reason: computedDiscountAmount > 0 ? (discountReason.trim() || 'Diskon Reservasi') : '',
     breakfast_items: breakfastItems,
@@ -855,6 +911,9 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
   }
   if (effectiveNewPayment > 0 && !buktiBayarFile) {
     gateCheckErrors.push('Bukti pembayaran wajib diunggah untuk nominal pembayaran > 0');
+  }
+  if (channel === 'OTA' && paymentResponsibility === 'OTA_COLLECT' && !existingOtaVoucher && !otaVoucherFile) {
+    gateCheckErrors.push('Voucher / bukti booking OTA wajib diunggah untuk OTA Collect');
   }
   if (previewData?.room_overlap_conflict) {
     gateCheckErrors.push(previewData.overlap_message || 'Kamar bentrok dengan reservasi lain');
@@ -1000,6 +1059,10 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
         payForm.append('property_id', String(propertyId));
         payForm.append('amount', String(effectiveNewPayment));
         payForm.append('payment_method', paymentMethod || 'CASH');
+        if (paymentMode === 'ADVANCE_PAYMENT') {
+          payForm.append('purpose', 'ADVANCE_PAYMENT');
+          payForm.append('scope', isMultiRoomGroup ? 'BOOKING_GROUP' : 'ROOM_RESERVATION');
+        }
         if (actorName) {
           payForm.append('actor_name_snapshot', actorName);
           payForm.append('created_by', actorName);
@@ -1008,7 +1071,9 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
 
         const payEndpoint = paymentMode === 'ADVANCE_PAYMENT'
           ? `/api/reservations/${reservation.id}/deposits/receive`
-          : `/api/reservations/${reservation.id}/payments`;
+          : paymentMode === 'PAY_GROUP_BILL'
+            ? `/api/reservations/${reservation.id}/group-payments`
+            : `/api/reservations/${reservation.id}/payments`;
         const payRes = await authFetch(payEndpoint, {
           method: 'POST',
           body: payForm
@@ -1016,6 +1081,20 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
         const payJson = await payRes.json();
         if (!payRes.ok || payJson.status === 'ERROR') {
           throw new Error(payJson.message || 'Reservasi tersimpan, namun pencatatan pembayaran gagal.');
+        }
+      }
+
+      // 5b. Upload OTA Voucher if OTA Collect and new voucher file provided
+      if (channel === 'OTA' && paymentResponsibility === 'OTA_COLLECT' && otaVoucherFile) {
+        const voucherForm = new FormData();
+        voucherForm.append('file', otaVoucherFile);
+        const voucherRes = await authFetch(`/api/reservations/${reservation.id}/ota-voucher`, {
+          method: 'POST',
+          body: voucherForm
+        });
+        const voucherJson = await voucherRes.json();
+        if (!voucherRes.ok || voucherJson.status === 'ERROR' || voucherJson.success === false) {
+          throw new Error(voucherJson.message || 'Reservasi tersimpan, namun upload voucher OTA gagal.');
         }
       }
 
@@ -1678,11 +1757,11 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                         )}
                         {filteredRatePlans.map((rp) => (
                           <option key={rp.id} value={rp.id}>
-                            {rp.name} ({rp.code}) {rp.meal_plan_name ? `• ${rp.meal_plan_name}` : ''}
+                            {rp.name} ({rp.code}){stayType !== 'DAY_USE' && rp.rate_type !== 'DAY_USE' && rp.meal_plan_name ? ` • ${rp.meal_plan_name}` : ''}
                           </option>
                         ))}
                       </select>
-                      {(() => {
+                      {stayType !== 'DAY_USE' && (() => {
                         const otherActiveSiblingsCount = Array.isArray(reservation?.sibling_reservations)
                           ? reservation.sibling_reservations.filter((sib: any) => {
                               const st = String(sib.status || '').toUpperCase();
@@ -1720,40 +1799,38 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                       })()}
                     </div>
                   )}
-                  {stayType !== 'DAY_USE' && (
-                    <div className="sm:col-span-2">
-                      <BreakfastPackageSelector
-                        propertyId={propertyId}
-                        value={breakfastItems}
-                        meta={breakfastPackageMeta}
-                        isIncludedBreakfastPlan={!isOta && isBreakfastRatePlan(selectedRatePlan)}
-                        includedPaxCount={
-                          !isOta && isBreakfastRatePlan(selectedRatePlan)
-                            ? /TRIPLE/i.test(
-                                String(selectedRatePlan?.name || '') +
-                                  ' ' +
-                                  String(selectedAvailableType?.name || reservation?.room_type_name || '')
-                              )
-                              ? 3
-                              : 2
-                            : 0
-                        }
-                        onChange={(items, nextMeta) => {
-                          setBreakfastItems(items);
-                          if (nextMeta !== undefined) setBreakfastPackageMeta(nextMeta);
-                        }}
-                        nights={stayNights}
-                        printContext={{
-                          roomNumber: availableRooms.find((r: any) => Number(r.id) === Number(roomId))?.room_number || reservation?.room_number,
-                          roomTypeName: selectedAvailableType?.name || reservation?.room_type_name,
-                          guestName: guestName || reservation?.guest_name,
-                          bid: reservation?.bid || reservation?.booking_number,
-                          checkIn,
-                          checkOut,
-                        }}
-                      />
-                    </div>
-                  )}
+                  <div className="sm:col-span-2">
+                    <BreakfastPackageSelector
+                      propertyId={propertyId}
+                      value={breakfastItems}
+                      meta={breakfastPackageMeta}
+                      isIncludedBreakfastPlan={stayType !== 'DAY_USE' && !isOta && isBreakfastRatePlan(selectedRatePlan)}
+                      includedPaxCount={
+                        stayType !== 'DAY_USE' && !isOta && isBreakfastRatePlan(selectedRatePlan)
+                          ? /TRIPLE/i.test(
+                              String(selectedRatePlan?.name || '') +
+                                ' ' +
+                                String(selectedAvailableType?.name || reservation?.room_type_name || '')
+                            )
+                            ? 3
+                            : 2
+                          : 0
+                      }
+                      onChange={(items, nextMeta) => {
+                        setBreakfastItems(items);
+                        if (nextMeta !== undefined) setBreakfastPackageMeta(nextMeta);
+                      }}
+                      nights={stayNights}
+                      printContext={{
+                        roomNumber: availableRooms.find((r: any) => Number(r.id) === Number(roomId))?.room_number || reservation?.room_number,
+                        roomTypeName: selectedAvailableType?.name || reservation?.room_type_name,
+                        guestName: guestName || reservation?.guest_name,
+                        bid: reservation?.bid || reservation?.booking_number,
+                        checkIn,
+                        checkOut,
+                      }}
+                    />
+                  </div>
                 </div>
 
                 {/* Pricing Quote & Override */}
@@ -1802,7 +1879,7 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                             onChange={(e) => {
                               const checked = e.target.checked;
                               setIsManualOverride(checked);
-                              if (checked && !manualOverridePrice) {
+                              if (checked) {
                                 setManualOverridePrice(roomNightlyRate);
                               }
                             }}
@@ -2196,20 +2273,134 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                   value={paymentMode}
                   disabled={channel === 'OTA' && paymentResponsibility === 'OTA_COLLECT'}
                   onChange={(e) => {
-                    const nextMode = e.target.value as 'PAY_BILL' | 'ADVANCE_PAYMENT' | 'UNPAID';
+                    const nextMode = e.target.value as 'PAY_BILL' | 'PAY_GROUP_BILL' | 'ADVANCE_PAYMENT' | 'UNPAID';
                     setPaymentMode(nextMode);
                     if (nextMode === 'UNPAID') {
                       setNewPaymentAmount(0);
                       setBuktiBayarFile(null);
+                    } else if (nextMode === 'PAY_GROUP_BILL') {
+                      setNewPaymentAmount(totalGroupRemainingBeforePay);
                     }
                   }}
                   className="w-full text-xs px-3.5 py-2.5 bg-stone-50 border border-stone-300 rounded-xl focus:ring-2 focus:ring-emerald-600 outline-none"
                 >
-                  <option value="PAY_BILL">Bayar Tagihan</option>
-                  <option value="ADVANCE_PAYMENT">Uang Muka (DP)</option>
+                  <option value="PAY_BILL">Bayar Tagihan Kamar Ini</option>
+                  {isMultiRoomGroup && (
+                    <option value="PAY_GROUP_BILL">
+                      Bayar Tagihan Seluruh Grup ({activeGroupSiblings.length} Kamar • Rp {totalGroupRemainingBeforePay.toLocaleString('id-ID')})
+                    </option>
+                  )}
+                  <option value="ADVANCE_PAYMENT">{isMultiRoomGroup ? 'Uang Muka / DP Grup' : 'Uang Muka (DP)'}</option>
                   <option value="UNPAID">Belum Bayar</option>
                 </select>
               </div>
+
+              {channel === 'OTA' && paymentResponsibility === 'OTA_COLLECT' && (
+                <div className="p-4 bg-amber-50/80 border border-amber-300 rounded-xl space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <label className="block text-xs font-bold text-amber-950">
+                      Voucher / Bukti Booking OTA <span className="text-rose-600">*</span>
+                    </label>
+                    {existingOtaVoucher ? (
+                      <span className="text-[10px] font-semibold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full border border-emerald-300 flex items-center gap-1">
+                        ✓ Voucher Tersimpan
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-semibold bg-rose-100 text-rose-800 px-2 py-0.5 rounded-full border border-rose-300 flex items-center gap-1">
+                        Wajib Diunggah
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-stone-600">
+                    Wajib melampirkan file voucher booking dari OTA ({selectedOtaSourceName}) sebagai bukti bayar sah OTA Collect untuk membuka gate check-in.
+                  </p>
+                  {existingOtaVoucher && !otaVoucherFile && (
+                    <div className="p-3 bg-white rounded-xl border border-amber-200 flex items-start gap-3 shadow-2xs">
+                      {existingOtaVoucher.mime_type?.includes('pdf') || existingOtaVoucher.original_filename?.toLowerCase().endsWith('.pdf') ? (
+                        <div className="w-14 h-14 rounded-lg bg-rose-50 border border-rose-200 flex flex-col items-center justify-center text-rose-700 font-bold shrink-0">
+                          <span className="text-base">📄</span>
+                          <span className="text-[9px]">PDF</span>
+                        </div>
+                      ) : (
+                        <a
+                          href={`/api/reservations/${reservation.id}/ota-voucher/content`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="group relative block w-14 h-14 rounded-lg border border-stone-200 overflow-hidden shrink-0 bg-stone-100 hover:ring-2 hover:ring-emerald-600 transition"
+                          title="Klik untuk memperbesar voucher"
+                        >
+                          <img
+                            src={`/api/reservations/${reservation.id}/ota-voucher/content`}
+                            alt="Voucher OTA"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
+                        </a>
+                      )}
+                      <div className="flex-1 min-w-0">
+                        <p className="text-xs font-bold text-stone-800 truncate" title={existingOtaVoucher.original_filename}>
+                          {existingOtaVoucher.original_filename || 'Voucher OTA'}
+                        </p>
+                        <p className="text-[10px] text-stone-500 mt-0.5">
+                          Voucher tersimpan di sistem {existingOtaVoucher.file_size_bytes ? `• ${(existingOtaVoucher.file_size_bytes / 1024).toFixed(1)} KB` : ''}
+                        </p>
+                        <a
+                          href={`/api/reservations/${reservation.id}/ota-voucher/content`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 hover:text-emerald-950 underline mt-1.5"
+                        >
+                          Lihat Ukuran Penuh ↗
+                        </a>
+                      </div>
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-700 mb-1">
+                      {existingOtaVoucher ? 'Ganti File Voucher (Opsional):' : 'Unggah File Voucher (PDF / JPG / PNG):'}
+                    </label>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,application/pdf"
+                      onChange={(e) => setOtaVoucherFile(e.target.files?.[0] || null)}
+                      className="w-full text-xs px-3 py-2 bg-white border border-stone-300 rounded-xl outline-none file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-800 file:text-white hover:file:bg-emerald-700 cursor-pointer"
+                    />
+                    {otaVoucherFile && (
+                      <div className="mt-2.5 p-3 bg-white rounded-xl border border-emerald-300 flex items-start gap-3 shadow-2xs">
+                        {otaVoucherFile.type.startsWith('image/') ? (
+                          <div className="w-14 h-14 rounded-lg border border-stone-200 overflow-hidden shrink-0 bg-stone-100">
+                            <img
+                              src={URL.createObjectURL(otaVoucherFile)}
+                              alt="Preview Voucher Baru"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                        ) : (
+                          <div className="w-14 h-14 rounded-lg bg-rose-50 border border-rose-200 flex flex-col items-center justify-center text-rose-700 font-bold shrink-0">
+                            <span className="text-base">📄</span>
+                            <span className="text-[9px]">PDF</span>
+                          </div>
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 inline-block mb-1">
+                            ✓ File Baru Terpilih
+                          </span>
+                          <p className="text-xs font-semibold text-stone-800 truncate" title={otaVoucherFile.name}>
+                            {otaVoucherFile.name}
+                          </p>
+                          <p className="text-[10px] text-stone-500">{(otaVoucherFile.size / 1024).toFixed(1)} KB</p>
+                          <button
+                            type="button"
+                            onClick={() => setOtaVoucherFile(null)}
+                            className="text-[11px] font-bold text-rose-600 hover:text-rose-800 underline mt-1 cursor-pointer block"
+                          >
+                            Batal / Hapus File Baru
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {!(channel === 'OTA' && paymentResponsibility === 'OTA_COLLECT') && paymentMode !== 'UNPAID' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -2232,9 +2423,13 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                   </div>
 
                   <div>
-                    <div className="flex items-center justify-between mb-1">
+                    <div className="flex items-center justify-between mb-1 gap-1 flex-wrap">
                       <label className="block text-xs font-semibold text-stone-700">
-                        {paymentMode === 'ADVANCE_PAYMENT' ? 'Nominal Uang Muka (DP)' : 'Nominal Bayar Tagihan'}
+                        {paymentMode === 'ADVANCE_PAYMENT'
+                          ? (isMultiRoomGroup ? 'Nominal Uang Muka / DP Grup' : 'Nominal Uang Muka (DP)')
+                          : paymentMode === 'PAY_GROUP_BILL'
+                            ? 'Nominal Bayar Seluruh Grup'
+                            : 'Nominal Bayar Tagihan'}
                         <span className="text-stone-400 font-normal ml-1">(opsional)</span>
                       </label>
                       {paymentMode === 'PAY_BILL' && (
@@ -2243,7 +2438,25 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                           onClick={() => setNewPaymentAmount(Math.max(0, grandTotal - amountPaid - appliedDeposit))}
                           className="text-[10px] font-bold text-emerald-800 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded-lg border border-emerald-200 cursor-pointer transition-colors"
                         >
-                          Bayar Penuh (Rp {Math.max(0, grandTotal - amountPaid - appliedDeposit).toLocaleString('id-ID')})
+                          Bayar Penuh Kamar (Rp {Math.max(0, grandTotal - amountPaid - appliedDeposit).toLocaleString('id-ID')})
+                        </button>
+                      )}
+                      {paymentMode === 'PAY_GROUP_BILL' && (
+                        <button
+                          type="button"
+                          onClick={() => setNewPaymentAmount(totalGroupRemainingBeforePay)}
+                          className="text-[10px] font-bold text-emerald-800 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded-lg border border-emerald-200 cursor-pointer transition-colors"
+                        >
+                          Bayar Penuh Grup (Rp {totalGroupRemainingBeforePay.toLocaleString('id-ID')})
+                        </button>
+                      )}
+                      {paymentMode === 'ADVANCE_PAYMENT' && isMultiRoomGroup && totalGroupRemainingBeforePay > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setNewPaymentAmount(totalGroupRemainingBeforePay)}
+                          className="text-[10px] font-bold text-emerald-800 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded-lg border border-emerald-200 cursor-pointer transition-colors"
+                        >
+                          Isi Sisa Grup (Rp {totalGroupRemainingBeforePay.toLocaleString('id-ID')})
                         </button>
                       )}
                     </div>
@@ -2276,9 +2489,38 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                       className="w-full text-xs px-3 py-2 bg-stone-50 border border-stone-300 rounded-xl outline-none file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-800 file:text-white hover:file:bg-emerald-700 cursor-pointer"
                     />
                     {buktiBayarFile && (
-                      <span className="text-[11px] text-emerald-800 font-semibold mt-1 block">
-                        ✓ File terpilih: {buktiBayarFile.name}
-                      </span>
+                      <div className="mt-2.5 p-3 bg-white rounded-xl border border-emerald-300 flex items-start gap-3 shadow-2xs">
+                        {buktiBayarFile.type.startsWith('image/') ? (
+                          <div className="w-14 h-14 rounded-lg border border-stone-200 overflow-hidden shrink-0 bg-stone-100">
+                            <img
+                              src={URL.createObjectURL(buktiBayarFile)}
+                              alt="Preview Bukti Bayar"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                        ) : (
+                          <div className="w-14 h-14 rounded-lg bg-rose-50 border border-rose-200 flex flex-col items-center justify-center text-rose-700 font-bold shrink-0">
+                            <span className="text-base">📄</span>
+                            <span className="text-[9px]">PDF</span>
+                          </div>
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 inline-block mb-1">
+                            ✓ Bukti Bayar Terpilih
+                          </span>
+                          <p className="text-xs font-semibold text-stone-800 truncate" title={buktiBayarFile.name}>
+                            {buktiBayarFile.name}
+                          </p>
+                          <p className="text-[10px] text-stone-500">{(buktiBayarFile.size / 1024).toFixed(1)} KB</p>
+                          <button
+                            type="button"
+                            onClick={() => setBuktiBayarFile(null)}
+                            className="text-[11px] font-bold text-rose-600 hover:text-rose-800 underline mt-1 cursor-pointer block"
+                          >
+                            Hapus File
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -2321,13 +2563,56 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                     </div>
                   ))}
 
-                  {totalStayCharges > 0 && (
-                    <div className="flex justify-between text-stone-600">
-                      <span>Total Layanan Tambahan</span>
+                  {activeExistingCharges.map((item) => (
+                    <div key={`ex-${item.id}`} className="flex justify-between text-stone-600 py-0.5">
+                      <span>
+                        {item.description}
+                        {item.quantity > 1 && !String(item.description).includes(`${item.quantity}`) ? ` (${item.quantity}x)` : ''}
+                      </span>
                       <span className="font-mono font-semibold">
-                        Rp {totalStayCharges.toLocaleString('id-ID')}
+                        Rp {Math.round(Number(item.amount || 0)).toLocaleString('id-ID')}
                       </span>
                     </div>
+                  ))}
+
+                  {pendingStayCharges.map((item) => (
+                    <div key={`pend-${item.tempId}`} className="flex justify-between text-stone-600 py-0.5">
+                      <span>
+                        {item.name}
+                        {item.quantity > 1 ? ` (${item.quantity}x)` : ''}
+                      </span>
+                      <span className="font-mono font-semibold">
+                        Rp {Math.round(Number(item.amount || 0)).toLocaleString('id-ID')}
+                      </span>
+                    </div>
+                  ))}
+
+                  {extraBreakfastTotal > 0 && (
+                    <div className="flex justify-between text-stone-600 py-0.5">
+                      <span>
+                        Tambahan Paket Sarapan
+                        {(Number(breakfastPackageMeta?.extra_adults || 0) + Number(breakfastPackageMeta?.extra_children || 0)) > 0
+                          ? ` (${Number(breakfastPackageMeta?.extra_adults || 0) + Number(breakfastPackageMeta?.extra_children || 0)} Pax)`
+                          : ''}
+                      </span>
+                      <span className="font-mono font-semibold">
+                        Rp {extraBreakfastTotal.toLocaleString('id-ID')}
+                      </span>
+                    </div>
+                  )}
+
+                  {additionalRooms.map((ar, idx) =>
+                    ar.stayCharges.map((sc) => (
+                      <div key={`ar-${ar.tempId}-${sc.tempId}`} className="flex justify-between text-stone-600 py-0.5">
+                        <span>
+                          Kamar {idx + 2}: {sc.name}
+                          {sc.quantity > 1 ? ` (${sc.quantity}x)` : ''}
+                        </span>
+                        <span className="font-mono font-semibold">
+                          Rp {Math.round(Number(sc.amount || 0)).toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                    ))
                   )}
 
                   <div className="flex justify-between text-stone-800 font-medium pt-1 border-t border-stone-100">
@@ -2430,11 +2715,29 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                   )}
 
                   <div className="flex justify-between text-stone-600">
-                    <span>Sisa Tagihan</span>
+                    <span>Sisa Tagihan Kamar Ini</span>
                     <span className={`font-mono font-bold ${remainingBalance > 0 ? 'text-amber-800' : 'text-emerald-800'}`}>
                       Rp {remainingBalance.toLocaleString('id-ID')}
                     </span>
                   </div>
+
+                  {isMultiRoomGroup && (
+                    <div className="mt-2 pt-2 border-t border-emerald-200 bg-emerald-50/70 p-2.5 rounded-xl space-y-1">
+                      <div className="text-[11px] font-bold text-emerald-950 uppercase tracking-wide">
+                        Ringkasan Grup ({activeGroupSiblings.length} Kamar Aktif)
+                      </div>
+                      <div className="flex justify-between text-xs text-stone-700">
+                        <span>Sisa Kamar Lain di Grup</span>
+                        <span className="font-mono font-semibold">Rp {otherSiblingsRemaining.toLocaleString('id-ID')}</span>
+                      </div>
+                      <div className="flex justify-between text-xs font-bold text-emerald-950">
+                        <span>Total Sisa Tagihan Seluruh Grup</span>
+                        <span className="font-mono text-amber-800">
+                          Rp {Math.max(0, totalGroupRemainingBeforePay - (paymentMode === 'PAY_GROUP_BILL' || paymentMode === 'PAY_BILL' ? effectiveNewPayment : 0)).toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 

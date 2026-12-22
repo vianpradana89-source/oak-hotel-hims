@@ -179,5 +179,29 @@ export function createDepositRouter(pool: Pool): Router {
     }
   });
 
+  router.post('/reservations/:id/deposits/receive', ...allowed, upload.single('file'), async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const propertyId = await propertyIdFor(req, pool);
+      const reservationId = positiveInt(req.params.id, 'reservation_id');
+      const rawKey = idempotencyKey(req) || `edit-dep-${reservationId}-${Date.now()}`;
+      const result = await receiveDeposit(pool, {
+        propertyId,
+        reservationId,
+        amount: Number(req.body?.amount),
+        paymentMethod: req.body?.payment_method || 'CASH',
+        purpose: req.body?.purpose || 'ADVANCE_PAYMENT',
+        idempotencyKey: rawKey,
+        actor: actorFor(req),
+        notes: req.body?.notes || 'Uang muka (DP) dari Edit Reservasi',
+        evidence: req.file || null,
+        evidenceNote: req.body?.evidence_note || null,
+        scope: req.body?.scope || undefined
+      });
+      return res.status(result.idempotent_replay ? 200 : 201).json({ status: 'SUCCESS', data: result });
+    } catch (error) {
+      return sendError(res, error);
+    }
+  });
+
   return router;
 }

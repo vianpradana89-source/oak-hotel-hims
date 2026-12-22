@@ -4,6 +4,9 @@ import {
   ErrorState,
   EmptyState,
   LaporanDropdown,
+  TablePaginationFooter,
+  paginateRows,
+  type ReportPageSize,
   formatIdr,
   formatNumber,
 } from './laporanUi';
@@ -34,6 +37,8 @@ export const LaporanTabPembelian: React.FC<LaporanTabPembelianProps> = ({
 }) => {
   const [supplierFilter, setSupplierFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [page, setPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<ReportPageSize>(20);
 
   if (loading && !data) return <LoadingState label="Memuat data pembelian..." />;
   if (error && !data) return <ErrorState message={error.message} onRetry={onRetry} />;
@@ -76,6 +81,7 @@ export const LaporanTabPembelian: React.FC<LaporanTabPembelianProps> = ({
   const uniqueTxCount = new Set(lines.map((l) => String(l.transaction_id))).size;
   const avgPerTx = uniqueTxCount > 0 ? Math.round(totalValue / uniqueTxCount) : 0;
   const unpaidTotal = financials?.purchase?.unpaid_total ?? 0;
+  const { paginatedRows, safePage } = paginateRows(lines, page, pageSize);
 
   return (
     <div className="space-y-4">
@@ -85,7 +91,10 @@ export const LaporanTabPembelian: React.FC<LaporanTabPembelianProps> = ({
           <LaporanDropdown<string>
             value={supplierFilter}
             options={supplierOptions}
-            onChange={setSupplierFilter}
+            onChange={(val) => {
+              setSupplierFilter(val);
+              setPage(1);
+            }}
             variant="primary"
           />
         </div>
@@ -95,7 +104,10 @@ export const LaporanTabPembelian: React.FC<LaporanTabPembelianProps> = ({
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setPage(1);
+            }}
             placeholder="Cari BID, supplier, produk..."
             className="w-full border border-slate-300 bg-white rounded-lg pl-9 pr-3.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:ring-1 focus:ring-emerald-600"
           />
@@ -178,7 +190,7 @@ export const LaporanTabPembelian: React.FC<LaporanTabPembelianProps> = ({
                   </td>
                 </tr>
               ) : (
-                lines.map((l, idx) => {
+                paginatedRows.map((l, idx) => {
                   const isSelesai = String(l.workflow_status || '').toUpperCase() === 'SELESAI';
                   return (
                     <tr
@@ -233,9 +245,14 @@ export const LaporanTabPembelian: React.FC<LaporanTabPembelianProps> = ({
             </tbody>
           </table>
         </div>
-        <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between">
-          <span>Menampilkan {lines.length} dari {allLines.length} data</span>
-        </div>
+        <TablePaginationFooter
+          totalFiltered={lines.length}
+          totalAll={allLines.length}
+          page={safePage}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={setPageSize}
+        />
       </div>
     </div>
   );

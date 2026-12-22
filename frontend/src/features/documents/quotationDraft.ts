@@ -4,6 +4,8 @@ export type { PropertyPaymentInstructionsDto };
 
 export type QuotationMode = 'reservation' | 'manual';
 
+export type QuotationDocType = 'quotation' | 'proforma';
+
 export type QuotationAdjustmentType = 'amount' | 'percent';
 
 export interface QuotationDraftItem {
@@ -19,6 +21,9 @@ export interface QuotationDraftItem {
 
 export interface QuotationDraft {
   mode: QuotationMode;
+  docType?: QuotationDocType;
+  showFinancialSummary?: boolean;
+  showPaymentInstructions?: boolean;
   reservationId?: number | null;
 
   savedQuotationId?: number | null;
@@ -168,6 +173,9 @@ export function createBlankQuotationDraft(
 
   return {
     mode,
+    docType: 'quotation',
+    showFinancialSummary: false,
+    showPaymentInstructions: false,
     reservationId: null,
 
     quotationNumber: '',
@@ -302,8 +310,15 @@ export function buildQuotationDraftFromReservation(
     (paymentInstructions.bank_name || paymentInstructions.bank_account_number)
   );
 
+  const hasAssignedRoom = Boolean(roomNumber && roomNumber.trim());
+  const isConfirmedBooking = res.status === 'BOOKED' || res.status === 'CHECKED_IN';
+  const defaultDocType: QuotationDocType = (hasAssignedRoom || isConfirmedBooking) ? 'proforma' : 'quotation';
+
   return {
     mode: 'reservation',
+    docType: defaultDocType,
+    showFinancialSummary: defaultDocType === 'proforma',
+    showPaymentInstructions: defaultDocType === 'proforma',
     reservationId,
 
     quotationNumber: '',
@@ -419,9 +434,20 @@ export function buildQuotationDraftFromSavedRecord(detail: any): QuotationDraft 
   const snapCustomer = snap.customer || {};
   const snapStay = snap.stay_dates || {};
   const snapPricing = snap.pricing || {};
+  const rawDocType = snap.doc_type || (q.doc_type as string) || 'quotation';
+  const docType: QuotationDocType = rawDocType === 'proforma' ? 'proforma' : 'quotation';
+  const showFinancialSummary = snap.show_financial_summary !== undefined
+    ? Boolean(snap.show_financial_summary)
+    : docType === 'proforma';
+  const showPaymentInstructions = snap.show_payment_instructions !== undefined
+    ? Boolean(snap.show_payment_instructions)
+    : docType === 'proforma';
 
   return {
     mode: 'manual',
+    docType,
+    showFinancialSummary,
+    showPaymentInstructions,
     reservationId: null,
 
     savedQuotationId: Number(q.id),
@@ -431,21 +457,21 @@ export function buildQuotationDraftFromSavedRecord(detail: any): QuotationDraft 
     version: Number(q.version) || 1,
 
     quotationDate: snap.created_at ? snap.created_at.slice(0, 10) : (q.created_at ? q.created_at.slice(0, 10) : getTodayHotelDate()),
-    validUntil: '',
-    reference: '',
-    subject: '',
+    validUntil: snap.valid_until || '',
+    reference: snap.reference || '',
+    subject: snap.subject || '',
 
     customerName: snapCustomer.name || q.customer_name || '',
-    contactPerson: '',
+    contactPerson: snap.contact_person || '',
     phone: snapCustomer.phone || q.customer_phone || '',
     email: snapCustomer.email || q.customer_email || '',
     address: snapCustomer.address || q.customer_address || '',
 
     checkIn: snapStay.check_in_date || (q.check_in_date ? q.check_in_date.slice(0, 10) : '') || '',
     checkOut: snapStay.check_out_date || (q.check_out_date ? q.check_out_date.slice(0, 10) : '') || '',
-    roomType: '',
-    roomNumber: '',
-    guestCount: null,
+    roomType: snap.room_type || '',
+    roomNumber: snap.room_number || '',
+    guestCount: snap.guest_count !== undefined && snap.guest_count !== null ? Number(snap.guest_count) : null,
 
     items: (snap.items || []).map((it: any, idx: number) => ({
       id: it.id || `item-${idx + 1}`,

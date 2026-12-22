@@ -46,6 +46,7 @@ export interface ReservationEditPayload {
   manual_override_reason?: string;
   discount_type?: string;
   discount_value?: number;
+  discount_percent?: number;
   discount_amount?: number;
   discount_reason?: string;
   booking_source?: string;
@@ -993,10 +994,24 @@ export async function applyReservationEdit(
 
   // 6. Pricing calculation
   const oldTotalPrice = Number(current.total_price || 0);
-  let finalSubtotal = Number(current.subtotal_amount || current.total_price || 0);
+  const nightlySnapRes = await client.query(
+    `SELECT COALESCE(SUM(total_amount), 0) AS nightly_room_sum
+       FROM reservation_nightly_rates
+      WHERE reservation_id = $1`,
+    [reservationId]
+  );
+  const nightlyRoomSum = Math.round(Number(nightlySnapRes.rows[0]?.nightly_room_sum || 0));
+  const rawStoredSubtotal = Number(current.subtotal_amount || current.total_price || 0);
+  let finalSubtotal =
+    !Boolean(current.is_manual_override) && !effectiveIsOta && nightlyRoomSum > 0
+      ? nightlyRoomSum
+      : rawStoredSubtotal;
   let finalService = Number(current.service_amount || 0);
   let finalTax = Number(current.tax_amount || 0);
-  let finalGrandTotal = oldTotalPrice;
+  const currentRoomGross = finalSubtotal > 0
+    ? Math.max(0, finalSubtotal + finalService + finalTax)
+    : oldTotalPrice;
+  let finalGrandTotal = currentRoomGross;
   let quoteResult: any = null;
 
   const hasExplicitManualOverridePrice =
@@ -1051,9 +1066,19 @@ export async function applyReservationEdit(
     finalGrandTotal = Math.max(0, finalSubtotal + finalService + finalTax);
   }
 
-  const discountAmount = payload.discount_amount !== undefined
-    ? Math.max(0, Math.round(Number(payload.discount_amount || 0)))
-    : Number(current.discount_amount || 0);
+  const rawDiscountTypeUpper = String(payload.discount_type || '').toUpperCase();
+  const discountPercent = payload.discount_percent !== undefined
+    ? Math.max(0, Number(payload.discount_percent || 0))
+    : (rawDiscountTypeUpper === 'PERCENT' || rawDiscountTypeUpper === 'PERCENTAGE')
+      ? Math.max(0, Number(payload.discount_value || 0))
+      : rawDiscountTypeUpper === 'NOMINAL' || rawDiscountTypeUpper === 'NONE'
+        ? 0
+        : Number(current.discount_percent || 0);
+  const discountAmount = discountPercent > 0 && finalGrandTotal > 0
+    ? Math.min(finalGrandTotal, Math.max(0, Math.round((finalGrandTotal * discountPercent) / 100)))
+    : payload.discount_amount !== undefined
+      ? Math.max(0, Math.round(Number(payload.discount_amount || 0)))
+      : Number(current.discount_amount || 0);
   const targetDiscountReason = payload.discount_reason !== undefined
     ? (String(payload.discount_reason || '').trim() || null)
     : (current.discount_reason ?? null);
@@ -1111,8 +1136,9 @@ export async function applyReservationEdit(
          total_price = $19, remaining_balance = $20, payment_status = $21,
          special_requests = $22, identity_number = $23, has_valid_identity = $24,
          ktp_path = $25, discount_amount = $26, discount_reason = $27,
-         is_manual_override = $28, manual_override_reason = $29
-     WHERE id = $30
+         is_manual_override = $28, manual_override_reason = $29,
+         discount_percent = $30
+     WHERE id = $31
      RETURNING *`,
     [
       targetGuestName, targetGuestPhone, targetGuestSegment,
@@ -1125,6 +1151,7 @@ export async function applyReservationEdit(
       targetSpecialRequests, targetIdentityNumber, targetHasValidIdentity,
       targetKtpPath, discountAmount, targetDiscountReason,
       targetIsManualOverride, targetManualOverrideReason,
+      discountPercent,
       reservationId
     ]
   );
@@ -1222,9 +1249,10 @@ export async function applyReservationEdit(
            remaining_balance = $2,
            payment_status = $3,
            discount_amount = $4,
-           discount_reason = $5
-       WHERE id = $6`,
-      [finalTotalAfterDiscount, remainingBalance, paymentStatus, discountAmount, targetDiscountReason, reservationId]
+           discount_reason = $5,
+           discount_percent = $6
+       WHERE id = $7`,
+      [finalTotalAfterDiscount, remainingBalance, paymentStatus, discountAmount, targetDiscountReason, discountPercent, reservationId]
     );
 
     const rcAmountToPost = payload.allow_checked_in ? finalGrandTotal : finalTotalAfterDiscount;
@@ -1272,18 +1300,16 @@ export async function applyReservationEdit(
       }
     }
 
-    if (!metadataOnlyEdit) {
-      await client.query(
-        `UPDATE folio_entries
-         SET amount = $1, base_amount = $2, tax_amount = $3, service_amount = $4
-         WHERE reservation_id = $5 AND entry_type = 'ROOM_CHARGE' AND COALESCE(is_voided, FALSE) = FALSE`,
-        [finalGrandTotal, finalSubtotal, finalTax, finalService, reservationId]
-      );
-      await client.query(
-        `UPDATE reservations SET subtotal_amount = $1, discount_amount = $2, discount_reason = $3 WHERE id = $4`,
-        [finalGrandTotal, discountAmount, targetDiscountReason, reservationId]
-      );
-    }
+    await client.query(
+      `UPDATE folio_entries
+       SET amount = $1, base_amount = $2, tax_amount = $3, service_amount = $4
+       WHERE reservation_id = $5 AND entry_type = 'ROOM_CHARGE' AND COALESCE(is_voided, FALSE) = FALSE`,
+      [finalGrandTotal, finalSubtotal, finalTax, finalService, reservationId]
+    );
+    await client.query(
+      `UPDATE reservations SET subtotal_amount = $1, discount_amount = $2, discount_reason = $3, discount_percent = $4 WHERE id = $5`,
+      [finalGrandTotal, discountAmount, targetDiscountReason, discountPercent, reservationId]
+    );
 
     try {
       const rcEntryRes = await client.query(
@@ -1526,7 +1552,18 @@ export async function previewReservationEdit(
   // the stored price must not be overwritten by a catalog recalculation)
   let quote: any;
   const currentTotalPrice = Number(current.total_price || 0);
-  const currentSubtotal = Number(current.subtotal_amount || current.total_price || 0);
+  const previewNightlyRes = await pool.query(
+    `SELECT COALESCE(SUM(total_amount), 0) AS nightly_room_sum
+       FROM reservation_nightly_rates
+      WHERE reservation_id = $1`,
+    [reservationId]
+  );
+  const previewNightlySum = Math.round(Number(previewNightlyRes.rows[0]?.nightly_room_sum || 0));
+  const rawPreviewSubtotal = Number(current.subtotal_amount || current.total_price || 0);
+  const currentSubtotal =
+    !Boolean(current.is_manual_override) && !isOta && previewNightlySum > 0
+      ? previewNightlySum
+      : rawPreviewSubtotal;
 
   if (isOta) {
     quote = {
@@ -1794,7 +1831,10 @@ async function applyRatePlanToActiveGroupSiblings(
       })
     );
 
-    const sibDiscount = Math.max(0, Math.round(Number(sib.discount_amount || 0)));
+    const sibDiscountPct = Math.max(0, Number(sib.discount_percent || 0));
+    const sibDiscount = sibDiscountPct > 0
+      ? Math.min(sibQuote.grand_total, Math.max(0, Math.round((sibQuote.grand_total * sibDiscountPct) / 100)))
+      : Math.max(0, Math.round(Number(sib.discount_amount || 0)));
     const sibFinalTotal = Math.max(0, sibQuote.grand_total - sibDiscount);
     const sibAmountPaid = Number(sib.amount_paid || 0);
     const sibAppliedDeposit = Number(sib.applied_deposit || 0);
@@ -1816,17 +1856,19 @@ async function applyRatePlanToActiveGroupSiblings(
               subtotal_amount = $2,
               service_amount = $3,
               tax_amount = $4,
-              total_price = $5,
-              remaining_balance = $6,
-              payment_status = $7,
+              discount_amount = $5,
+              total_price = $6,
+              remaining_balance = $7,
+              payment_status = $8,
               is_manual_override = FALSE,
               manual_override_reason = NULL
-        WHERE id = $8`,
+        WHERE id = $9`,
       [
         Number(matchedRp.id),
-        sibQuote.room_subtotal,
+        sibQuote.grand_total,
         sibQuote.service_amount,
         sibQuote.tax_amount,
+        sibDiscount,
         sibFinalTotal,
         sibRemaining,
         sibPayStatus,
@@ -1834,12 +1876,41 @@ async function applyRatePlanToActiveGroupSiblings(
       ]
     );
 
-    await client.query(
+    const sibRcUpdate = await client.query(
       `UPDATE folio_entries
-          SET amount = $1, base_amount = $2, tax_amount = $3, service_amount = $4
-        WHERE reservation_id = $5 AND entry_type = 'ROOM_CHARGE' AND is_voided = FALSE`,
-      [sibFinalTotal, sibQuote.room_subtotal, sibQuote.tax_amount, sibQuote.service_amount, sibId]
+          SET amount = $1, base_amount = $2, unit_price = $2, tax_amount = $3, service_amount = $4
+        WHERE reservation_id = $5 AND entry_type = 'ROOM_CHARGE' AND COALESCE(is_voided, FALSE) = FALSE`,
+      [sibQuote.grand_total, sibQuote.room_subtotal, sibQuote.tax_amount, sibQuote.service_amount, sibId]
     );
+    if ((sibRcUpdate.rowCount ?? 0) === 0 && sibQuote.grand_total > 0) {
+      await client.query(
+        `INSERT INTO folio_entries (
+           reservation_id, property_id, entry_type, source_type, description,
+           amount, direction, base_amount, unit_price, quantity, tax_amount, service_amount, status
+         ) VALUES ($1, $2, 'ROOM_CHARGE', 'ROOM_CHARGE', 'Reservasi kamar', $3, 'DEBIT', $4, $4, 1, $5, $6, 'POSTED')`,
+        [sibId, propertyId, sibQuote.grand_total, sibQuote.room_subtotal, sibQuote.tax_amount, sibQuote.service_amount]
+      );
+    }
+
+    if (sibDiscount > 0) {
+      const sibDiscDesc = sib.discount_reason
+        ? `Diskon Keseluruhan: ${sib.discount_reason}`
+        : 'Diskon Keseluruhan';
+      const sibDiscUpdate = await client.query(
+        `UPDATE folio_entries
+            SET amount = $1, description = $2
+          WHERE reservation_id = $3 AND entry_type = 'DISCOUNT' AND direction = 'CREDIT' AND COALESCE(is_voided, FALSE) = FALSE`,
+        [sibDiscount, sibDiscDesc, sibId]
+      );
+      if ((sibDiscUpdate.rowCount ?? 0) === 0) {
+        await client.query(
+          `INSERT INTO folio_entries (
+             reservation_id, property_id, entry_type, source_type, source_id, description, amount, direction
+           ) VALUES ($1, $2, 'DISCOUNT', 'GLOBAL_DISCOUNT', $3, $4, $5, 'CREDIT')`,
+          [sibId, propertyId, String(bookingId), sibDiscDesc, sibDiscount]
+        );
+      }
+    }
 
     if (targetIncludesBreakfast && Array.isArray(payload.breakfast_items) && payload.breakfast_items.length > 0) {
       const normBf = normalizeBreakfastSelectionItems(payload.breakfast_items);

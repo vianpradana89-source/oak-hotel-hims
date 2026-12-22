@@ -577,11 +577,22 @@ export default function RatePlansView({ propertyId, roomTypes, onChanged, onOpen
                         </span>
                       </td>
                       <td className="py-3 px-4">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200">
-                          {plan.meal_plan_name
-                            ? `${plan.meal_plan_code || plan.meal_plan} — ${plan.meal_plan_name}`
-                            : (MEAL_PLAN_LABELS[plan.meal_plan] || plan.meal_plan)}
-                        </span>
+                        <div className="flex flex-col items-start gap-1">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200">
+                            {plan.meal_plan_name
+                              ? `${plan.meal_plan_code || plan.meal_plan} — ${plan.meal_plan_name}`
+                              : (MEAL_PLAN_LABELS[plan.meal_plan] || plan.meal_plan)}
+                          </span>
+                          {(['WB', 'BB', 'HB', 'FB', 'AI'].includes(String(plan.meal_plan_code || plan.meal_plan || '').toUpperCase()) ||
+                            /- BF\b|WITH BREAKFAST/i.test(String(plan.name || ''))) && (
+                            <span
+                              title="Otomatis masuk ke Penjualan F&B & potong stok resep kategori BREAKFAST"
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-semibold"
+                            >
+                              🍽️ Paket BF (F&amp;B)
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-4">
                         <span className="font-bold text-gray-900 text-sm">

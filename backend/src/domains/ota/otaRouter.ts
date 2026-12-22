@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { Pool } from 'pg';
+import { requireAuth } from '../auth/authMiddleware';
 import {
   listOtaSources,
   createOtaSource,
@@ -9,6 +10,7 @@ import {
 
 export function createOtaRouter(pool: Pool): Router {
   const router = Router();
+  router.use(requireAuth);
 
   // GET /api/ota-sources?property_id=1&include_archived=false
   router.get('/', async (req: Request, res: Response) => {

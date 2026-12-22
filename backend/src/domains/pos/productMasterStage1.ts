@@ -58,6 +58,10 @@ import {
   createStockLocationListHandler,
   createStockLocationCreateHandler,
   createStockLocationPatchHandler,
+  ensureCustomUnitsTableAndRelaxDbLocks,
+  getPropertyCanonicalUnits,
+  createCustomUnitsGetHandler,
+  createCustomUnitsSaveHandler,
   type CanonicalUnitDefinition,
   type UnitDimension,
   type FormattedPackagingConversion,
@@ -90,13 +94,17 @@ export {
   createStockLocationListHandler,
   createStockLocationCreateHandler,
   createStockLocationPatchHandler,
+  ensureCustomUnitsTableAndRelaxDbLocks,
+  getPropertyCanonicalUnits,
+  createCustomUnitsGetHandler,
+  createCustomUnitsSaveHandler,
   type CanonicalUnitDefinition,
   type UnitDimension,
   type FormattedPackagingConversion,
   type StockLocationType,
 };
 
-export const PRODUCT_TYPES = ['RAW_MATERIAL', 'SEMI_FINISHED', 'FINISHED_GOOD', 'OPERATIONAL_ITEM'] as const;
+export const PRODUCT_TYPES = ['RAW_MATERIAL', 'SEMI_FINISHED', 'FINISHED_GOOD', 'OPERATIONAL_ITEM', 'MINI_ZOO', 'GARDEN'] as const;
 export type ProductType = (typeof PRODUCT_TYPES)[number];
 
 export const ACTIVE_PRODUCT_KINDS = ['STANDARD'] as const;
@@ -112,6 +120,8 @@ export const PRODUCT_TYPE_LABELS: Record<ProductType, string> = {
   SEMI_FINISHED: 'Setengah Jadi',
   FINISHED_GOOD: 'Produk Jadi',
   OPERATIONAL_ITEM: 'Item Operasional',
+  MINI_ZOO: 'Mini Zoo',
+  GARDEN: 'Garden',
 };
 
 export const PRODUCT_KIND_LABELS: Record<ProductKind, string> = {
@@ -147,6 +157,13 @@ const PRODUCT_TYPE_ALIASES: Record<string, ProductType> = {
   'ITEM OPERASIONAL': 'OPERATIONAL_ITEM',
   BARANG_OPERASIONAL: 'OPERATIONAL_ITEM',
   'BARANG OPERASIONAL': 'OPERATIONAL_ITEM',
+  MINI_ZOO: 'MINI_ZOO',
+  'MINI ZOO': 'MINI_ZOO',
+  MINIZOO: 'MINI_ZOO',
+  ZOO: 'MINI_ZOO',
+  GARDEN: 'GARDEN',
+  KEBUN: 'GARDEN',
+  TAMAN: 'GARDEN',
 };
 
 const ACTIVE_KIND_ALIASES: Record<string, ActiveProductKind> = {
@@ -602,7 +619,9 @@ export function parseStockTrackingInput(
   const defaultTracked =
     options?.productType === 'RAW_MATERIAL' ||
     options?.productType === 'SEMI_FINISHED' ||
-    options?.productType === 'OPERATIONAL_ITEM';
+    options?.productType === 'OPERATIONAL_ITEM' ||
+    options?.productType === 'MINI_ZOO' ||
+    options?.productType === 'GARDEN';
   return {
     ok: true,
     provided: false,
@@ -622,6 +641,18 @@ export function formatPosMenuItemRow(row: Record<string, any>) {
   const rawPrice = safeRow.price;
   const formattedPrice =
     rawPrice === null || rawPrice === undefined ? null : Number(rawPrice);
+  const rawLastCost = safeRow.last_cost;
+  const rawAvgCost = safeRow.average_cost;
+  const formattedLastCost =
+    rawLastCost === null || rawLastCost === undefined ? null : Number(rawLastCost);
+  const formattedAvgCost =
+    rawAvgCost === null || rawAvgCost === undefined ? null : Number(rawAvgCost);
+  const formattedCostPrice =
+    formattedLastCost !== null && formattedLastCost > 0
+      ? formattedLastCost
+      : formattedAvgCost !== null && formattedAvgCost > 0
+      ? formattedAvgCost
+      : formattedLastCost ?? formattedAvgCost ?? null;
 
   const productType: ProductType | null = safeRow.product_type ?? null;
   const productKind: ProductKind | null = safeRow.product_kind ?? null;
@@ -660,18 +691,32 @@ export function formatPosMenuItemRow(row: Record<string, any>) {
   return {
     ...safeRow,
     price: formattedPrice,
+    ...(formattedCostPrice !== null ? { cost_price: formattedCostPrice } : {}),
+    ...(formattedLastCost !== null ? { last_cost: formattedLastCost } : {}),
+    ...(formattedAvgCost !== null ? { average_cost: formattedAvgCost } : {}),
     is_sellable_pos: isSellablePos,
     product_type: productType,
     product_type_label: productType ? PRODUCT_TYPE_LABELS[productType] ?? 'Belum diatur' : 'Belum diatur',
     product_kind: productKind,
     product_kind_label: productKind ? PRODUCT_KIND_LABELS[productKind] ?? 'Belum diatur' : 'Belum diatur',
     base_unit: baseUnit,
-    canonical_base_unit_code: canonicalUnitDef ? canonicalUnitDef.code : null,
-    base_unit_dimension: canonicalUnitDef ? canonicalUnitDef.dimension : null,
+    canonical_base_unit_code: canonicalUnitDef ? canonicalUnitDef.code : canonicalCodeRaw,
+    base_unit_dimension: canonicalUnitDef ? canonicalUnitDef.dimension : (canonicalCodeRaw ? 'COUNT' : null),
     is_base_unit_locked: isBaseUnitLocked,
     packaging_conversions: packagingConversions,
     track_stock: trackStock,
     track_inventory: trackInventory,
+    is_recipe_active:
+      typeof safeRow.is_recipe_active === 'boolean'
+        ? safeRow.is_recipe_active
+        : safeRow.is_recipe_active === null || safeRow.is_recipe_active === undefined
+        ? true
+        : Boolean(safeRow.is_recipe_active),
+    item_destination:
+      typeof safeRow.item_destination === 'string' &&
+      ['INVENTORY', 'ASSET', 'EXPENSE'].includes(safeRow.item_destination.trim().toUpperCase())
+        ? safeRow.item_destination.trim().toUpperCase()
+        : 'INVENTORY',
     storage_sublocation:
       safeRow.storage_sublocation === null || safeRow.storage_sublocation === undefined || String(safeRow.storage_sublocation).trim() === ''
         ? null
@@ -886,6 +931,9 @@ export function createPosMenuItemPatchHandler(deps: PosMenuItemPatchDeps) {
       const hasAnyUnitField = hasCanonicalUnitField || hasLegacyBaseUnitField;
 
       if (hasAnyUnitField) {
+        if (body.force_unlock_base_unit || body.allow_custom_unit) {
+          await ensureCustomUnitsTableAndRelaxDbLocks(deps.pool);
+        }
         const preUnitCheck = resolvePatchProductUnitMutation({
           existingBaseUnit: null,
           existingCanonicalCode: null,
@@ -955,6 +1003,13 @@ export function createPosMenuItemPatchHandler(deps: PosMenuItemPatchDeps) {
         params.push(body.is_active);
         setClauses.push(`is_active = $${params.length}`);
       }
+      if (body.is_recipe_active !== undefined) {
+        if (typeof body.is_recipe_active !== 'boolean') {
+          return res.status(400).json({ status: 'ERROR', code: 'VALIDATION_ERROR', message: 'is_recipe_active must be a boolean' });
+        }
+        params.push(body.is_recipe_active);
+        setClauses.push(`is_recipe_active = $${params.length}`);
+      }
 
       const parsedPatchTracking = parseStockTrackingInput(body);
       if (!parsedPatchTracking.ok) {
@@ -982,6 +1037,19 @@ export function createPosMenuItemPatchHandler(deps: PosMenuItemPatchDeps) {
         setClauses.push(`storage_sublocation = $${params.length}`);
       }
 
+      if (body.item_destination !== undefined) {
+        const rawDest = String(body.item_destination || 'INVENTORY').trim().toUpperCase();
+        if (!['INVENTORY', 'ASSET', 'EXPENSE'].includes(rawDest)) {
+          return res.status(400).json({
+            status: 'ERROR',
+            code: 'VALIDATION_ERROR',
+            message: 'item_destination harus berupa INVENTORY, ASSET, atau EXPENSE',
+          });
+        }
+        params.push(rawDest);
+        setClauses.push(`item_destination = $${params.length}`);
+      }
+
       if (body.variants !== undefined) {
         const pv = parseVariantsInput(body.variants);
         if (!pv.ok) {
@@ -989,6 +1057,48 @@ export function createPosMenuItemPatchHandler(deps: PosMenuItemPatchDeps) {
         }
         params.push(JSON.stringify(pv.value ?? []));
         setClauses.push(`variants = $${params.length}::jsonb`);
+      }
+
+      if (body.default_location_id !== undefined) {
+        if (body.default_location_id === null || body.default_location_id === '') {
+          params.push(null);
+          setClauses.push(`default_location_id = $${params.length}`);
+        } else {
+          const dlId = Number(body.default_location_id);
+          if (!Number.isInteger(dlId) || dlId <= 0) {
+            return res.status(400).json({
+              status: 'ERROR',
+              code: 'VALIDATION_ERROR',
+              message: 'default_location_id harus berupa bilangan bulat positif atau null',
+            });
+          }
+          params.push(dlId);
+          setClauses.push(`default_location_id = $${params.length}`);
+        }
+      }
+
+      if (body.cost_price !== undefined || body.last_cost !== undefined) {
+        const rawCost = body.cost_price !== undefined ? body.cost_price : body.last_cost;
+        if (rawCost === null || rawCost === '') {
+          params.push(0);
+          setClauses.push(`last_cost = $${params.length}`);
+          params.push(0);
+          setClauses.push(`average_cost = $${params.length}`);
+        } else {
+          const costNum = Number(rawCost);
+          if (!Number.isFinite(costNum) || costNum < 0) {
+            return res.status(400).json({
+              status: 'ERROR',
+              code: 'VALIDATION_ERROR',
+              message: 'Harga beli (cost_price) harus berupa angka >= 0',
+            });
+          }
+          const roundedCost = Math.round(costNum * 100) / 100;
+          params.push(roundedCost);
+          setClauses.push(`last_cost = $${params.length}`);
+          params.push(roundedCost);
+          setClauses.push(`average_cost = $${params.length}`);
+        }
       }
 
       if (setClauses.length === 0 && !hasAnyUnitField) {
@@ -1019,6 +1129,10 @@ export function createPosMenuItemPatchHandler(deps: PosMenuItemPatchDeps) {
       }
 
       if (hasAnyUnitField && typeof deps.pool.connect === 'function') {
+        const forceUnlockBaseUnit = Boolean(body.force_unlock_base_unit || body.allow_custom_unit);
+        if (forceUnlockBaseUnit) {
+          await ensureCustomUnitsTableAndRelaxDbLocks(deps.pool);
+        }
         const client = await deps.pool.connect();
         try {
           await client.query('BEGIN');
@@ -1048,10 +1162,12 @@ export function createPosMenuItemPatchHandler(deps: PosMenuItemPatchDeps) {
               message: unitMutation.error,
             });
           }
-          const lockCheck = await checkProductBaseUnitLockStatus(client, propertyId, itemId, {
-            forMutation: unitMutation.isUnitChanging,
-          });
-          if (unitMutation.isUnitChanging && lockCheck.isLocked) {
+          const lockCheck = forceUnlockBaseUnit
+            ? { schemaReady: true, isLocked: false, activePackagingCount: 0, hasInventoryOrMinibarUsage: false, hasStockMovements: false, lockCode: null, lockedReason: null }
+            : await checkProductBaseUnitLockStatus(client, propertyId, itemId, {
+                forMutation: unitMutation.isUnitChanging,
+              });
+          if (!forceUnlockBaseUnit && unitMutation.isUnitChanging && lockCheck.isLocked) {
             await client.query('ROLLBACK');
             const errCode = lockCheck.lockCode || (lockCheck.hasStockMovements ? 'BASE_UNIT_LOCKED_BY_STOCK' : 'BASE_UNIT_LOCKED_BY_USAGE');
             const message = lockCheck.hasStockMovements
@@ -1093,6 +1209,15 @@ export function createPosMenuItemPatchHandler(deps: PosMenuItemPatchDeps) {
               message: `menu item ${itemId} not found for property ${propertyId}`,
             });
           }
+          await client.query('COMMIT');
+          if (forceUnlockBaseUnit && unitMutation.canonical_base_unit_code) {
+            await client
+              .query(
+                'UPDATE product_packaging_conversions SET base_unit_code = $1, updated_at = NOW() WHERE property_id = $2 AND menu_item_id = $3',
+                [unitMutation.canonical_base_unit_code, propertyId, itemId]
+              )
+              .catch(() => {});
+          }
           if (parsedPatchStorageSublocation) {
             await client
               .query(
@@ -1101,7 +1226,6 @@ export function createPosMenuItemPatchHandler(deps: PosMenuItemPatchDeps) {
               )
               .catch(() => {});
           }
-          await client.query('COMMIT');
           const updatedRow = {
             ...result.rows[0],
             is_base_unit_locked: lockCheck.isLocked,
@@ -1368,6 +1492,9 @@ export function createPosMenuItemCreateHandler(deps: PosMenuItemCreateDeps) {
 
       const client = await deps.pool.connect();
       try {
+        if (body.allow_custom_unit || body.force_unlock_base_unit) {
+          await ensureCustomUnitsTableAndRelaxDbLocks(client);
+        }
         await client.query('BEGIN');
         await client.query('SELECT id FROM properties WHERE id = $1 FOR UPDATE', [propId]);
         let finalCategoryId: number | null;
@@ -1506,22 +1633,62 @@ export function createPosMenuItemCreateHandler(deps: PosMenuItemCreateDeps) {
                   barcodeVal,
                 ]
               );
+        let defaultLocationIdVal: number | null = null;
+        if (
+          body.default_location_id !== undefined &&
+          body.default_location_id !== null &&
+          String(body.default_location_id).trim() !== ''
+        ) {
+          const parsedLocId = Number(body.default_location_id);
+          if (Number.isInteger(parsedLocId) && parsedLocId > 0) {
+            defaultLocationIdVal = parsedLocId;
+          }
+        }
+
+        let costPriceVal: number | null = null;
+        const rawCreateCost = body.cost_price !== undefined ? body.cost_price : body.last_cost;
+        if (rawCreateCost !== undefined && rawCreateCost !== null && String(rawCreateCost).trim() !== '') {
+          const cNum = Number(rawCreateCost);
+          if (Number.isFinite(cNum) && cNum >= 0) {
+            costPriceVal = Math.round(cNum * 100) / 100;
+          }
+        }
+
+        let itemDestinationVal = 'INVENTORY';
+        if (body.item_destination !== undefined && body.item_destination !== null) {
+          const rawDest = String(body.item_destination).trim().toUpperCase();
+          if (['INVENTORY', 'ASSET', 'EXPENSE'].includes(rawDest)) {
+            itemDestinationVal = rawDest;
+          }
+        }
+
         let row = insertRes.rows[0];
-        if ( (storageSublocationVal !== null || variantsVal.length > 0) && row?.id) {
+        if ((storageSublocationVal !== null || variantsVal.length > 0 || defaultLocationIdVal !== null || costPriceVal !== null || itemDestinationVal !== 'INVENTORY') && row?.id) {
           const subRes = await client
             .query(
               `UPDATE pos_menu_items
                   SET storage_sublocation = COALESCE($1, storage_sublocation),
-                      variants = $2::jsonb
-                WHERE id = $3 AND property_id = $4
+                      variants = $2::jsonb,
+                      default_location_id = COALESCE($3, default_location_id),
+                      last_cost = COALESCE($4, last_cost),
+                      average_cost = COALESCE($4, average_cost),
+                      item_destination = COALESCE($5, item_destination)
+                WHERE id = $6 AND property_id = $7
                 RETURNING *`,
-              [storageSublocationVal, JSON.stringify(variantsVal), row.id, propId]
+              [storageSublocationVal, JSON.stringify(variantsVal), defaultLocationIdVal, costPriceVal, itemDestinationVal, row.id, propId]
             )
             .catch(() => ({ rowCount: 0, rows: [] as any[] }));
           if ((subRes.rowCount ?? 0) > 0) {
             row = subRes.rows[0];
           } else {
-            row = { ...row, storage_sublocation: storageSublocationVal, variants: variantsVal };
+            row = {
+              ...row,
+              storage_sublocation: storageSublocationVal,
+              variants: variantsVal,
+              item_destination: itemDestinationVal,
+              ...(defaultLocationIdVal !== null ? { default_location_id: defaultLocationIdVal } : {}),
+              ...(costPriceVal !== null ? { last_cost: costPriceVal, average_cost: costPriceVal } : {}),
+            };
           }
         }
         if (finalCategoryId !== null && productTypeVal !== null) {
@@ -1604,6 +1771,12 @@ export function createPosMenuItemDeactivateHandler(deps: PosMenuItemPatchDeps) {
       if ((updateResult.rowCount ?? 0) === 0) {
         return res.status(404).json({ status: 'ERROR', code: 'NOT_FOUND', message: `menu item ${itemId} not found for property ${propertyId}` });
       }
+      await deps.pool
+        .query(
+          `DELETE FROM stock_balances WHERE property_id = $1 AND product_id = $2 AND COALESCE(quantity, 0) = 0`,
+          [propertyId, itemId]
+        )
+        .catch(() => {});
       res.json({ status: 'OK', message: 'Produk berhasil dihapus tanpa menghilangkan riwayat penjualan' });
     } catch (err: any) {
       const statusCode = err.statusCode || 500;
@@ -1611,6 +1784,76 @@ export function createPosMenuItemDeactivateHandler(deps: PosMenuItemPatchDeps) {
         status: 'ERROR',
         code: err.code || 'INTERNAL_ERROR',
         message: statusCode === 500 ? 'Internal server error' : err.message
+      });
+    }
+  };
+}
+
+/**
+ * Handler produksi untuk POST /api/pos/menu/items/bulk-delete.
+ * Menghapus banyak produk sekaligus (soft-delete) berdasarkan daftar item_ids.
+ */
+export function createPosMenuItemsBulkDeleteHandler(deps: PosMenuItemPatchDeps) {
+  return async (req: any, res: any) => {
+    try {
+      const propertyIdRaw = req.body?.property_id ?? req.query?.property_id;
+      const rawIds = Array.isArray(req.body?.item_ids) ? req.body.item_ids : [];
+      const itemIds = rawIds
+        .map((id: any) => Number(id))
+        .filter((id: number) => Number.isInteger(id) && id > 0);
+
+      if (itemIds.length === 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'VALIDATION_ERROR',
+          message: 'Pilih minimal 1 produk untuk dihapus.',
+        });
+      }
+      if (propertyIdRaw === undefined || propertyIdRaw === null || String(propertyIdRaw).trim() === '') {
+        return res.status(400).json({ status: 'ERROR', code: 'VALIDATION_ERROR', message: 'property_id is required' });
+      }
+      const propertyId = Number(propertyIdRaw);
+      if (!Number.isInteger(propertyId) || propertyId <= 0) {
+        return res.status(400).json({ status: 'ERROR', code: 'VALIDATION_ERROR', message: 'invalid property_id' });
+      }
+      await deps.assertPropertyScope(req, propertyId);
+
+      const updateResult = await deps.pool.query(
+        `UPDATE pos_menu_items
+            SET is_active = FALSE,
+                is_deleted = TRUE,
+                deleted_at = NOW(),
+                item_code = NULL,
+                barcode = NULL,
+                category_id = NULL
+          WHERE property_id = $1
+            AND id = ANY($2::int[])
+          RETURNING id`,
+        [propertyId, itemIds]
+      );
+
+      await deps.pool
+        .query(
+          `DELETE FROM stock_balances
+            WHERE property_id = $1
+              AND product_id = ANY($2::int[])
+              AND COALESCE(quantity, 0) = 0`,
+          [propertyId, itemIds]
+        )
+        .catch(() => {});
+
+      const deletedCount = updateResult.rowCount ?? 0;
+      res.json({
+        status: 'OK',
+        deleted_count: deletedCount,
+        message: `${deletedCount} produk berhasil dihapus dari Master Barang & Produk.`,
+      });
+    } catch (err: any) {
+      const statusCode = err.statusCode || 500;
+      res.status(statusCode).json({
+        status: 'ERROR',
+        code: err.code || 'INTERNAL_ERROR',
+        message: statusCode === 500 ? 'Internal server error' : err.message,
       });
     }
   };
@@ -1790,6 +2033,28 @@ export function createPosMenuItemsBulkImportHandler(deps: PosMenuItemCreateDeps)
 
           await client.query(`SAVEPOINT sp_import_${idx}`);
           try {
+            // Free up item_code / barcode on any soft-deleted rows so unique constraints never block re-imports
+            if (rawCode) {
+              await client.query(
+                `UPDATE pos_menu_items
+                    SET item_code = LEFT(item_code || '-DEL-' || id::text, 50)
+                  WHERE property_id = $1
+                    AND COALESCE(is_deleted, FALSE) = TRUE
+                    AND UPPER(BTRIM(item_code)) = $2`,
+                [propertyId, rawCode]
+              );
+            }
+            if (rawBarcode) {
+              await client.query(
+                `UPDATE pos_menu_items
+                    SET barcode = NULL
+                  WHERE property_id = $1
+                    AND COALESCE(is_deleted, FALSE) = TRUE
+                    AND BTRIM(barcode) = $2`,
+                [propertyId, rawBarcode]
+              );
+            }
+
             // 1. Check if item exists by item_code or normalized name among non-deleted items
             let existingItem: any = null;
             if (rawCode) {
@@ -1807,9 +2072,16 @@ export function createPosMenuItemsBulkImportHandler(deps: PosMenuItemCreateDeps)
                   WHERE property_id = $1
                     AND COALESCE(is_deleted, FALSE) = FALSE
                     AND LOWER(REGEXP_REPLACE(BTRIM(name), '\\s+', ' ', 'g')) = LOWER($2)
-                  ORDER BY CASE WHEN COALESCE(product_type, 'FINISHED_GOOD') = $3 THEN 0 ELSE 1 END, id ASC
+                  ORDER BY
+                    CASE
+                      WHEN $4::text IS NOT NULL AND UPPER(BTRIM(COALESCE(item_code, ''))) = $4 THEN 0
+                      WHEN $4::text IS NOT NULL AND UPPER(BTRIM(COALESCE(item_code, ''))) LIKE 'HK%' THEN 1
+                      WHEN COALESCE(product_type, 'FINISHED_GOOD') = $3 THEN 2
+                      ELSE 3
+                    END,
+                    id ASC
                   LIMIT 1`,
-                [propertyId, rawName, productTypeVal]
+                [propertyId, rawName, productTypeVal, rawCode]
               );
               if ((nameRes.rowCount ?? 0) > 0) {
                 existingItem = nameRes.rows[0];
@@ -1817,11 +2089,9 @@ export function createPosMenuItemsBulkImportHandler(deps: PosMenuItemCreateDeps)
             }
 
             // 2. Enforce import_mode rules before mutating categories or items
-            if (existingItem && importMode === 'CREATE_ONLY') {
-              skippedCount++;
-              await client.query(`RELEASE SAVEPOINT sp_import_${idx}`);
-              continue;
-            }
+            // Note: If CREATE_ONLY is chosen, but the existing item has NO stock_balances at the target location yet,
+            // allow binding its opening stock in step 4 instead of silently skipping its stock!
+            const isCreateOnlyExisting = Boolean(existingItem && importMode === 'CREATE_ONLY');
             if (!existingItem && importMode === 'UPDATE_ONLY') {
               skippedCount++;
               await client.query(`RELEASE SAVEPOINT sp_import_${idx}`);
@@ -1869,10 +2139,27 @@ export function createPosMenuItemsBulkImportHandler(deps: PosMenuItemCreateDeps)
               const lockStatus = await checkProductBaseUnitLockStatus(client, propertyId, targetProductId, {
                 forMutation: false,
               });
-              const nextBaseUnit = lockStatus.isLocked ? existingItem.base_unit || baseUnitLabel : baseUnitLabel;
-              const nextCanonicalUnit = lockStatus.isLocked
-                ? existingItem.canonical_base_unit_code || canonicalCode
-                : canonicalCode;
+              const hasExistingCanonical = Boolean(existingItem.canonical_base_unit_code);
+              const nextBaseUnit =
+                lockStatus.isLocked || hasExistingCanonical
+                  ? existingItem.base_unit || baseUnitLabel
+                  : baseUnitLabel;
+              const nextCanonicalUnit =
+                lockStatus.isLocked || hasExistingCanonical
+                  ? existingItem.canonical_base_unit_code || canonicalCode
+                  : canonicalCode;
+
+              // Check if rawCode is already taken by a different non-deleted product
+              let safeCodeToSet = rawCode;
+              if (rawCode) {
+                const dupCodeCheck = await client.query(
+                  `SELECT id FROM pos_menu_items WHERE property_id = $1 AND UPPER(BTRIM(item_code)) = $2 AND id <> $3 LIMIT 1`,
+                  [propertyId, rawCode, targetProductId]
+                );
+                if ((dupCodeCheck.rowCount ?? 0) > 0) {
+                  safeCodeToSet = existingItem.item_code || null;
+                }
+              }
 
               await client.query(
                 `UPDATE pos_menu_items
@@ -1891,12 +2178,14 @@ export function createPosMenuItemsBulkImportHandler(deps: PosMenuItemCreateDeps)
                         variants = $12::jsonb,
                         average_cost = CASE WHEN $13::numeric IS NOT NULL AND $13::numeric > 0 AND COALESCE(average_cost, 0) = 0 THEN $13::numeric ELSE average_cost END,
                         last_cost = CASE WHEN $13::numeric IS NOT NULL AND $13::numeric > 0 THEN $13::numeric ELSE last_cost END,
-                        description = COALESCE($14, description)
+                        description = COALESCE($14, description),
+                        is_active = TRUE,
+                        is_deleted = FALSE
                   WHERE id = $15 AND property_id = $16`,
                 [
                   rawName,
                   categoryId,
-                  rawCode,
+                  safeCodeToSet,
                   rawBarcode,
                   priceVal,
                   effectiveSellablePos,
@@ -1918,7 +2207,9 @@ export function createPosMenuItemsBulkImportHandler(deps: PosMenuItemCreateDeps)
                   [rawSublocation, propertyId, targetProductId]
                 );
               }
-              updatedCount++;
+              if (!isCreateOnlyExisting) {
+                updatedCount++;
+              }
             } else {
               const generatedCode =
                 rawCode || `PRD-${Date.now().toString().slice(-4)}-${idx + 1}`;
@@ -2049,6 +2340,16 @@ export function createPosMenuItemsBulkImportHandler(deps: PosMenuItemCreateDeps)
             }
 
             const uniqueLocIds = Array.from(new Set(resolvedLocationIds));
+            if (uniqueLocIds.length > 0) {
+              await client
+                .query(
+                  `UPDATE pos_menu_items
+                      SET default_location_id = CASE WHEN $4 = TRUE THEN $1 ELSE COALESCE(default_location_id, $1) END
+                    WHERE id = $2 AND property_id = $3`,
+                  [uniqueLocIds[0], targetProductId, propertyId, Boolean(rawLocationCodeInput)]
+                )
+                .catch(() => {});
+            }
             for (const locId of uniqueLocIds) {
               const qtyDeltaNum = stockQtyVal !== null && stockQtyVal > 0 ? stockQtyVal : 0;
               const qtyDeltaFormatted = qtyDeltaNum.toFixed(3);

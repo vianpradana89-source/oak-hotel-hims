@@ -60,6 +60,15 @@ export default function QuotationPrint({
     return null;
   }, [draft.checkIn, draft.checkOut]);
 
+  const docType = draft.docType || 'quotation';
+  const isProForma = docType === 'proforma';
+  const showFinancialSummary = draft.showFinancialSummary !== undefined
+    ? draft.showFinancialSummary
+    : isProForma;
+  const showBankInfo = draft.showPaymentInstructions !== undefined
+    ? draft.showPaymentInstructions
+    : isProForma;
+
   /* Check if at least one stay detail field exists */
   const hasStayDetails = Boolean(
     draft.checkIn?.trim() ||
@@ -91,7 +100,7 @@ export default function QuotationPrint({
     <OakLetterhead
       propertyInfo={propertyInfo}
       propertyBranding={propertyBranding}
-      documentTitle="Quotation / Penawaran"
+      documentTitle={isProForma ? "Pro Forma Invoice" : "Quotation / Penawaran"}
       headerRef={headerRef}
       footerRef={footerRef}
     >
@@ -101,7 +110,9 @@ export default function QuotationPrint({
         <div className="oak-doc-field-grid">
           {draft.quotationNumber?.trim() ? (
             <div>
-              <div className="oak-doc-field-label">No. Quotation</div>
+              <div className="oak-doc-field-label">
+                {isProForma ? 'No. Pro Forma' : 'No. Quotation'}
+              </div>
               <div className="oak-doc-field-value">
                 {draft.quotationNumber}
                 {draft.revisionLabel ? ` (${draft.revisionLabel})` : ''}
@@ -109,14 +120,18 @@ export default function QuotationPrint({
             </div>
           ) : null}
           <div>
-            <div className="oak-doc-field-label">Tanggal Penawaran</div>
+            <div className="oak-doc-field-label">
+              {isProForma ? 'Tanggal Invoice' : 'Tanggal Penawaran'}
+            </div>
             <div className="oak-doc-field-value">
               {formatHotelDateIndonesian(draft.quotationDate)}
             </div>
           </div>
           {draft.validUntil?.trim() ? (
             <div>
-              <div className="oak-doc-field-label">Berlaku Sampai</div>
+              <div className="oak-doc-field-label">
+                {isProForma ? 'Jatuh Tempo Pembayaran' : 'Berlaku Sampai'}
+              </div>
               <div className="oak-doc-field-value">
                 {formatHotelDateIndonesian(draft.validUntil)}
               </div>
@@ -139,7 +154,9 @@ export default function QuotationPrint({
 
       {/* 2. Customer / Recipient */}
       <div className="oak-doc-section">
-        <div className="oak-doc-section-title">Penerima Penawaran</div>
+        <div className="oak-doc-section-title">
+          {isProForma ? 'Penerima Tagihan' : 'Penerima Penawaran'}
+        </div>
         <div className="oak-doc-field-grid">
           <div>
             <div className="oak-doc-field-label">Nama Tamu / Perusahaan</div>
@@ -207,10 +224,12 @@ export default function QuotationPrint({
                 <div className="oak-doc-field-value">{draft.roomType}</div>
               </div>
             ) : null}
-            {draft.roomNumber?.trim() ? (
+            {isProForma && draft.roomNumber?.trim() ? (
               <div>
                 <div className="oak-doc-field-label">Nomor Kamar</div>
-                <div className="oak-doc-field-value">{draft.roomNumber}</div>
+                <div className="oak-doc-field-value font-semibold text-[#1b4332]">
+                  {draft.roomNumber}
+                </div>
               </div>
             ) : null}
             {draft.guestCount != null && draft.guestCount > 0 ? (
@@ -227,11 +246,48 @@ export default function QuotationPrint({
 
       {/* 4. Line Item Table */}
       <div className="oak-doc-section">
-        <div className="oak-doc-section-title">Rincian Item Penawaran</div>
+        <div className="oak-doc-section-title">
+          {isProForma ? 'Rincian Tagihan Kamar & Layanan' : 'Daftar Pilihan Tipe Kamar & Tarif'}
+        </div>
         {printableItems.length === 0 ? (
           <div style={{ padding: '16px', textAlign: 'center', color: '#888', fontStyle: 'italic', fontSize: '11px', background: '#faf9f6', borderRadius: '4px', border: '1px dashed #e4dfd7' }}>
             Belum ada item penawaran.
           </div>
+        ) : !isProForma && !showFinancialSummary ? (
+          /* Pure Rate Catalog Table (No Qty, No Jumlah, No Subtotal Multiplication) */
+          <table className="oak-doc-fin-table">
+            <thead>
+              <tr>
+                <th style={{ width: '32px', textAlign: 'center' }}>No.</th>
+                <th>Pilihan Tipe Kamar / Layanan</th>
+                <th className="right" style={{ width: '150px' }}>Tarif per Satuan</th>
+                <th style={{ width: '210px' }}>Keterangan / Fasilitas</th>
+              </tr>
+            </thead>
+            <tbody>
+              {printableItems.map(({ item, originalIndex }, printableIndex) => (
+                <tr key={item.id || originalIndex}>
+                  <td style={{ textAlign: 'center', color: '#888' }}>{printableIndex + 1}</td>
+                  <td>
+                    <div style={{ fontWeight: 600, color: '#1a3328' }}>{item.description}</div>
+                  </td>
+                  <td className="right" style={{ whiteSpace: 'nowrap' }}>
+                    <span style={{ fontWeight: 700, color: '#1b4332' }}>
+                      {formatHotelCurrency(item.unitPrice, currencyCode)}
+                    </span>
+                    <span style={{ fontSize: '10px', color: '#666', marginLeft: '4px' }}>
+                      / {item.unit?.trim() || 'malam'}
+                    </span>
+                  </td>
+                  <td>
+                    <div style={{ fontSize: '11px', color: '#555', whiteSpace: 'pre-line' }}>
+                      {item.note?.trim() || '—'}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         ) : (() => {
           const hasAnyItemDiscount = printableItems.some(
             ({ originalIndex }) => (totals.itemDiscounts?.[originalIndex] ?? 0) > 0
@@ -297,65 +353,67 @@ export default function QuotationPrint({
         })()}
       </div>
 
-      {/* 5. Financial Summary */}
-      <div className="oak-doc-fin-block">
-        <div className="oak-doc-section">
-          <div className="oak-doc-section-title">Ringkasan Finansial</div>
-          <table className="oak-doc-fin-table oak-doc-summary-table">
-          <tbody>
-            <tr>
-              <td>Subtotal</td>
-              <td className="right">{formatHotelCurrency(totals.subtotal, currencyCode)}</td>
-            </tr>
-            {totals.discountAmount > 0 ? (
+      {/* 5. Financial Summary (Rendered only when enabled or in Pro Forma Invoice) */}
+      {showFinancialSummary ? (
+        <div className="oak-doc-fin-block">
+          <div className="oak-doc-section">
+            <div className="oak-doc-section-title">Ringkasan Finansial</div>
+            <table className="oak-doc-fin-table oak-doc-summary-table">
+            <tbody>
               <tr>
-                <td>
-                  Diskon
-                  {draft.discountType === 'percent' && Number(draft.discountValue) > 0
-                    ? ` (${draft.discountValue}%)`
-                    : ''}
-                </td>
-                <td className="right" style={{ color: '#b91c1c' }}>
-                  -{formatHotelCurrency(totals.discountAmount, currencyCode)}
+                <td>Subtotal</td>
+                <td className="right">{formatHotelCurrency(totals.subtotal, currencyCode)}</td>
+              </tr>
+              {totals.discountAmount > 0 ? (
+                <tr>
+                  <td>
+                    Diskon
+                    {draft.discountType === 'percent' && Number(draft.discountValue) > 0
+                      ? ` (${draft.discountValue}%)`
+                      : ''}
+                  </td>
+                  <td className="right" style={{ color: '#b91c1c' }}>
+                    -{formatHotelCurrency(totals.discountAmount, currencyCode)}
+                  </td>
+                </tr>
+              ) : null}
+              {totals.serviceAmount > 0 ? (
+                <tr>
+                  <td>
+                    Service Charge
+                    {draft.serviceType === 'percent' && Number(draft.serviceValue) > 0
+                      ? ` (${draft.serviceValue}%)`
+                      : ''}
+                  </td>
+                  <td className="right">
+                    +{formatHotelCurrency(totals.serviceAmount, currencyCode)}
+                  </td>
+                </tr>
+              ) : null}
+              {totals.taxAmount > 0 ? (
+                <tr>
+                  <td>
+                    Pajak (PB1 / PPN)
+                    {draft.taxType === 'percent' && Number(draft.taxValue) > 0
+                      ? ` (${draft.taxValue}%)`
+                      : ''}
+                  </td>
+                  <td className="right">
+                    +{formatHotelCurrency(totals.taxAmount, currencyCode)}
+                  </td>
+                </tr>
+              ) : null}
+              <tr className="row-total">
+                <td>{isProForma ? 'Total Tagihan' : 'Total Penawaran'}</td>
+                <td className="right" style={{ fontSize: '13px', fontWeight: 700, color: '#1a3328' }}>
+                  {formatHotelCurrency(totals.grandTotal, currencyCode)}
                 </td>
               </tr>
-            ) : null}
-            {totals.serviceAmount > 0 ? (
-              <tr>
-                <td>
-                  Service Charge
-                  {draft.serviceType === 'percent' && Number(draft.serviceValue) > 0
-                    ? ` (${draft.serviceValue}%)`
-                    : ''}
-                </td>
-                <td className="right">
-                  +{formatHotelCurrency(totals.serviceAmount, currencyCode)}
-                </td>
-              </tr>
-            ) : null}
-            {totals.taxAmount > 0 ? (
-              <tr>
-                <td>
-                  Pajak (PB1 / PPN)
-                  {draft.taxType === 'percent' && Number(draft.taxValue) > 0
-                    ? ` (${draft.taxValue}%)`
-                    : ''}
-                </td>
-                <td className="right">
-                  +{formatHotelCurrency(totals.taxAmount, currencyCode)}
-                </td>
-              </tr>
-            ) : null}
-            <tr className="row-total">
-              <td>Total Penawaran</td>
-              <td className="right" style={{ fontSize: '13px', fontWeight: 700, color: '#1a3328' }}>
-                {formatHotelCurrency(totals.grandTotal, currencyCode)}
-              </td>
-            </tr>
-          </tbody>
-        </table>
+            </tbody>
+          </table>
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {/* 6. Notes */}
       {draft.notes?.trim() ? (
@@ -377,10 +435,12 @@ export default function QuotationPrint({
         </div>
       ) : null}
 
-      {/* 8. Payment Instructions (only if at least one bank field is non-empty) */}
-      {hasBankInfo ? (
+      {/* 8. Payment Instructions (rendered if bank fields exist AND enabled) */}
+      {hasBankInfo && showBankInfo ? (
         <div className="oak-doc-section">
-          <div className="oak-doc-section-title">Instruksi Pembayaran</div>
+          <div className="oak-doc-section-title">
+            {isProForma ? 'Instruksi Pembayaran Transfer' : 'Informasi Rekening (Pembayaran DP / Reservasi)'}
+          </div>
           <div className="oak-doc-field-grid">
             {draft.bankName?.trim() ? (
               <div>

@@ -57,6 +57,8 @@ export interface PosReceiptOrder {
   id: number;
   order_number: string;
   property_id: number;
+  reservation_id?: number | null;
+  room_number?: string | null;
   /** Always 'PAID' in a successful receipt response. */
   status: string;
   /** Snapshot taken at order creation; authoritative for WhatsApp. */

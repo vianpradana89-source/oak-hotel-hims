@@ -20,6 +20,10 @@ export interface IngredientCostDetail {
   uom_id: number | null;
   uom_code: string | null;
   uom_name: string | null;
+  master_base_unit?: string | null;
+  master_unit_cost?: number;
+  converted_master_qty?: number;
+  conversion_factor?: number;
   unit_cost: number;
   subtotal_cost: number;
   cost_share_percentage: number;

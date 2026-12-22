@@ -95,7 +95,9 @@ export default function QuickReservationDetail({
   const [bidCopied, setBidCopied] = useState<boolean>(false);
   const [requestingInspection, setRequestingInspection] = useState<boolean>(false);
   const [inspectionFeedback, setInspectionFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const { authFetch, hasGranularPermission, effectiveAccess } = useAuth();
+  const [uploadingVoucher, setUploadingVoucher] = useState<boolean>(false);
+  const voucherFileInputRef = useRef<HTMLInputElement | null>(null);
+  const { authFetch, user, hasGranularPermission, effectiveAccess } = useAuth();
   const posAccess = useMemo(
     () => getPosAccess(effectiveAccess, hasGranularPermission),
     [effectiveAccess, hasGranularPermission],
@@ -320,12 +322,17 @@ export default function QuickReservationDetail({
     amountPaid,
     remainingBalance,
     paymentStatus: canonicalPaymentStatus,
+    isOtaCollect,
+    paymentCollectionBalance,
   } = resolveAuthoritativeReservationFinancials(data, undefined, {
     isCancelled,
     activePropertyId: activePropId,
   });
 
   const getPaymentStatus = () => {
+    if (isOtaCollect && (paymentCollectionBalance ?? 0) <= 0) {
+      return { label: 'Lunas (OTA)', badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200' };
+    }
     if (canonicalPaymentStatus === 'PAID') {
       return { label: 'Lunas', badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200' };
     }
@@ -350,11 +357,68 @@ export default function QuickReservationDetail({
     }
   };
 
+  const [requestingMakeUp, setRequestingMakeUp] = useState(false);
+  const [confirmQuickHkAction, setConfirmQuickHkAction] = useState<'MAKEUP' | 'CHECKOUT_CHECK' | null>(null);
+  const [quickMakeUpNote, setQuickMakeUpNote] = useState('');
+
+  const handleRequestMakeUpRoom = async (customNote?: string) => {
+    if (!activePropId) return;
+    try {
+      setRequestingMakeUp(true);
+      setInspectionFeedback(null);
+      const actorName = user?.full_name || user?.username || 'Front Office';
+      const actorRole = user?.role || 'Receptionist';
+      const result = await safeFetchJson(
+        '/api/housekeeping/request-makeup-room',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            property_id: activePropId,
+            reservation_id: data.id,
+            room_id: data.room_id || data.room?.id,
+            guest_name: data.primary_guest?.full_name || data.guest_name || null,
+            notes: customNote ? customNote.trim() : undefined,
+            requested_by_name: actorName,
+            requested_by_role: actorRole,
+          }),
+        },
+        'Gagal meminta Make Up Room. Coba lagi.',
+        authFetch
+      );
+      if (result.ok && (result.data?.status === 'OK' || result.data?.success)) {
+        setInspectionFeedback({
+          type: 'success',
+          text:
+            result.data?.message ||
+            'Permintaan Make Up Room & isi ulang complimentary berhasil dikirim ke HP Housekeeping.',
+        });
+        setConfirmQuickHkAction(null);
+        setQuickMakeUpNote('');
+        handleRefresh();
+      } else {
+        setInspectionFeedback({
+          type: 'error',
+          text: result.errorMessage || 'Gagal meminta Make Up Room.',
+        });
+      }
+    } catch (err: any) {
+      setInspectionFeedback({
+        type: 'error',
+        text: err?.message || 'Gagal meminta Make Up Room.',
+      });
+    } finally {
+      setRequestingMakeUp(false);
+    }
+  };
+
   const handleRequestInspection = async () => {
     if (!activePropId) return;
     try {
       setRequestingInspection(true);
       setInspectionFeedback(null);
+      const actorName = user?.full_name || user?.username || 'Front Office';
+      const actorRole = user?.role || 'Receptionist';
       const url = '/api/housekeeping/checkout-room-check';
       const result = await safeFetchJson(
         url,
@@ -365,8 +429,8 @@ export default function QuickReservationDetail({
             property_id: activePropId,
             reservation_id: data.id,
             room_id: data.room_id || data.room?.id,
-            requested_by_name: 'Front Office',
-            requested_by_role: 'Receptionist'
+            requested_by_name: actorName,
+            requested_by_role: actorRole
           })
         },
         'Status pemeriksaan belum dapat dimuat. Coba lagi.',
@@ -375,6 +439,7 @@ export default function QuickReservationDetail({
 
       if (result.ok && (result.data?.status === 'OK' || result.data?.success)) {
         setInspectionFeedback({ type: 'success', text: 'Permintaan pemeriksaan kamar berhasil dikirim ke Housekeeping.' });
+        setConfirmQuickHkAction(null);
         handleRefresh();
       } else {
         const errorMsg = result.errorMessage || 'Status pemeriksaan belum dapat dimuat. Coba lagi.';
@@ -385,6 +450,41 @@ export default function QuickReservationDetail({
       setInspectionFeedback({ type: 'error', text: 'Status pemeriksaan belum dapat dimuat. Coba lagi.' });
     } finally {
       setRequestingInspection(false);
+    }
+  };
+
+  const handleVoucherFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !data?.id) return;
+    try {
+      setUploadingVoucher(true);
+      setInspectionFeedback(null);
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await authFetch(`/api/reservations/${data.id}/ota-voucher`, {
+        method: 'POST',
+        body: formData,
+      });
+      const json = await res.json();
+      if (!res.ok || json.success === false || json.status === 'ERROR') {
+        throw new Error(json.message || 'Gagal mengunggah voucher OTA.');
+      }
+      setInspectionFeedback({
+        type: 'success',
+        text: 'Voucher OTA berhasil diunggah. Persyaratan check-in diperbarui.',
+      });
+      await loadData(false);
+      onRefresh?.();
+    } catch (err: any) {
+      setInspectionFeedback({
+        type: 'error',
+        text: err.message || 'Gagal mengunggah voucher OTA.',
+      });
+    } finally {
+      setUploadingVoucher(false);
+      if (voucherFileInputRef.current) {
+        voucherFileInputRef.current.value = '';
+      }
     }
   };
 
@@ -504,10 +604,10 @@ export default function QuickReservationDetail({
         }`}
       >
         {/* Header (flex-shrink-0) */}
-        <div className="flex-shrink-0 px-4 py-3 bg-stone-50 border-b border-stone-200 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="flex-shrink-0 px-4 py-3 bg-stone-50 border-b border-stone-200 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
             <span
-              className={`text-xs px-2 py-0.5 rounded-full font-bold uppercase tracking-wider border shrink-0 ${
+              className={`text-[11px] px-2.5 py-0.5 rounded-full font-bold uppercase tracking-wider border shrink-0 ${
                 isBooked
                   ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
                   : isCheckedIn
@@ -519,37 +619,38 @@ export default function QuickReservationDetail({
             >
               {status}
             </span>
-            <h3 className="text-base font-bold text-stone-900 truncate" title={guestName}>
-              {guestName}
-            </h3>
-          </div>
 
-          <div className="flex items-center gap-1 shrink-0">
-            {/* Printer action — opens the same print picker as the full drawer */}
-            <Tooltip content="Dokumen &amp; Cetak" position="bottom" className="!left-auto !right-0 !translate-x-0">
+            <div className="flex items-center gap-1 shrink-0">
+              {/* Printer action — opens the same print picker as the full drawer */}
+              <Tooltip content="Dokumen &amp; Cetak" position="bottom" className="!left-auto !right-0 !translate-x-0">
+                <button
+                  type="button"
+                  onClick={() => setIsThermalModalOpen(true)}
+                  aria-label="Dokumen &amp; Cetak"
+                  className="w-7 h-7 flex items-center justify-center rounded-lg text-stone-500 hover:text-stone-800 hover:bg-stone-200 transition-colors cursor-pointer"
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                    <rect x="3" y="7" width="10" height="6" rx="1" />
+                    <path d="M5 7V3.5A1.5 1.5 0 0 1 6.5 2h3A1.5 1.5 0 0 1 11 3.5V7" />
+                    <path d="M5 11h6" strokeLinecap="round" />
+                    <path d="M11 11h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1h2" strokeLinecap="round" />
+                  </svg>
+                </button>
+              </Tooltip>
               <button
                 type="button"
-                onClick={() => setIsThermalModalOpen(true)}
-                aria-label="Dokumen &amp; Cetak"
-                className="w-7 h-7 flex items-center justify-center rounded-lg text-stone-500 hover:text-stone-800 hover:bg-stone-200 transition-colors cursor-pointer"
+                onClick={onClose}
+                className="w-7 h-7 flex items-center justify-center rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-200 text-base font-bold transition-colors cursor-pointer shrink-0"
+                aria-label="Tutup Ringkasan"
               >
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
-                  <rect x="3" y="7" width="10" height="6" rx="1" />
-                  <path d="M5 7V3.5A1.5 1.5 0 0 1 6.5 2h3A1.5 1.5 0 0 1 11 3.5V7" />
-                  <path d="M5 11h6" strokeLinecap="round" />
-                  <path d="M11 11h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1h2" strokeLinecap="round" />
-                </svg>
+                ✕
               </button>
-            </Tooltip>
-            <button
-              type="button"
-              onClick={onClose}
-              className="w-7 h-7 flex items-center justify-center rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-200 text-base font-bold transition-colors cursor-pointer shrink-0"
-              aria-label="Tutup Ringkasan"
-            >
-              ✕
-            </button>
+            </div>
           </div>
+
+          <h3 className="text-sm font-extrabold text-stone-900 leading-snug break-words">
+            {guestName}
+          </h3>
         </div>
 
         {/* Scrollable Content Body (flex-1 min-h-0 overflow-y-auto) */}
@@ -859,13 +960,37 @@ export default function QuickReservationDetail({
                     <span>Persyaratan Check-in Lengkap</span>
                   </div>
                 ) : precheckinEligibility && missingRequirements.length > 0 ? (
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     {missingRequirements.map((req) => {
                       const label = getMissingRequirementLabel(req);
+                      const isVoucher = req.code === 'OTA_VOUCHER_MISSING';
                       return (
-                        <div key={req.code} className="flex items-center gap-1.5 text-rose-700 font-medium">
-                          <span className="text-rose-500 font-bold flex-shrink-0">✕</span>
-                          <span>{label}</span>
+                        <div key={req.code} className="space-y-1">
+                          <div className="flex items-center justify-between gap-1.5 text-rose-700 font-medium">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-rose-500 font-bold flex-shrink-0">✕</span>
+                              <span className="text-xs truncate">{label}</span>
+                            </div>
+                            {isVoucher && (
+                              <button
+                                type="button"
+                                onClick={() => voucherFileInputRef.current?.click()}
+                                disabled={uploadingVoucher}
+                                className="px-2 py-0.5 text-[10px] font-bold bg-amber-700 hover:bg-amber-800 text-white rounded-md cursor-pointer transition-colors shadow-xs flex items-center gap-1 shrink-0 disabled:opacity-50"
+                              >
+                                {uploadingVoucher ? 'Mengunggah...' : 'Upload Voucher'}
+                              </button>
+                            )}
+                          </div>
+                          {isVoucher && (
+                            <input
+                              type="file"
+                              ref={voucherFileInputRef}
+                              onChange={handleVoucherFileSelect}
+                              accept="image/jpeg,image/png,application/pdf"
+                              className="hidden"
+                            />
+                          )}
                         </div>
                       );
                     })}
@@ -983,64 +1108,87 @@ export default function QuickReservationDetail({
             )}
 
             {isCheckedIn && (
-              <>
-                <button
-                  type="button"
-                  disabled={isPropertyMissing}
-                  onClick={() => {
-                    if (isPropertyMissing) return;
-                    setIsEditModalOpen(true);
-                  }}
-                  className={`px-3.5 py-2 font-semibold text-xs rounded-xl border transition-colors whitespace-nowrap ${
-                    isPropertyMissing
-                      ? 'bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed'
-                      : 'bg-white hover:bg-stone-100 text-stone-700 border-stone-300 cursor-pointer'
-                  }`}
-                >
-                  Edit Reservasi
-                </button>
+              <div className="w-full space-y-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={requestingMakeUp || isPropertyMissing}
+                    onClick={() => setConfirmQuickHkAction('MAKEUP')}
+                    title="Minta Housekeeping merapikan kamar tamu menginap & mengisi ulang complimentary harian"
+                    className="w-full py-2 px-2.5 bg-sky-50 hover:bg-sky-100 text-sky-900 border border-sky-300 font-bold text-xs rounded-xl transition-colors cursor-pointer text-center disabled:opacity-50"
+                  >
+                    {requestingMakeUp ? 'Mengirim...' : 'Make Up Room'}
+                  </button>
 
-                {data.require_checkout_inspection && (!data.checkout_inspection || data.checkout_inspection.clearance_state === 'REQUESTED' || data.checkout_inspection.clearance_state === 'INSPECTING') ? (
-                  !data.checkout_inspection ? (
-                    <button
-                      type="button"
-                      disabled={requestingInspection || isPropertyMissing}
-                      onClick={handleRequestInspection}
-                      className="flex-1 py-2 px-3 bg-emerald-800 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      {requestingInspection ? 'Meminta...' : 'Minta Pemeriksaan'}
-                    </button>
+                  {data.require_checkout_inspection && (!data.checkout_inspection || data.checkout_inspection.clearance_state === 'REQUESTED' || data.checkout_inspection.clearance_state === 'INSPECTING') ? (
+                    !data.checkout_inspection ? (
+                      <button
+                        type="button"
+                        disabled={requestingInspection || isPropertyMissing}
+                        onClick={() => setConfirmQuickHkAction('CHECKOUT_CHECK')}
+                        className="w-full py-2 px-2.5 bg-emerald-800 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer text-center"
+                      >
+                        {requestingInspection ? 'Meminta...' : 'Minta Pemeriksaan'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled
+                        className="w-full py-2 px-2.5 bg-stone-200 text-stone-500 font-bold text-xs rounded-xl cursor-not-allowed text-center"
+                        title="Pemeriksaan Housekeeping sedang berjalan"
+                      >
+                        ⏳ Cek Housekeeping
+                      </button>
+                    )
                   ) : (
-                    <button
-                      type="button"
-                      disabled
-                      className="flex-1 py-2 px-3 bg-stone-200 text-stone-500 font-bold text-xs rounded-xl cursor-not-allowed whitespace-nowrap"
-                      title="Pemeriksaan Housekeeping sedang berjalan"
-                    >
-                      ⏳ Cek Housekeeping
-                    </button>
-                  )
-                ) : (
-                  onCheckout && (
-                    <button
-                      type="button"
-                      disabled={isPropertyMissing}
-                      onClick={() => {
-                        if (isPropertyMissing) return;
-                        onCheckout(data.id);
-                        onClose();
-                      }}
-                      className={`flex-1 py-2 px-3 font-bold text-xs rounded-xl shadow-xs transition-colors whitespace-nowrap ${
-                        isPropertyMissing
-                          ? 'bg-stone-200 text-stone-400 border border-stone-300 cursor-not-allowed'
-                          : 'bg-amber-700 hover:bg-amber-600 text-white cursor-pointer'
-                      }`}
-                    >
-                      Check-out Tamu
-                    </button>
-                  )
-                )}
-              </>
+                    onCheckout && (
+                      <button
+                        type="button"
+                        disabled={isPropertyMissing}
+                        onClick={() => {
+                          if (isPropertyMissing) return;
+                          onCheckout(data.id);
+                          onClose();
+                        }}
+                        className={`w-full py-2 px-2.5 font-bold text-xs rounded-xl shadow-xs transition-colors text-center ${
+                          isPropertyMissing
+                            ? 'bg-stone-200 text-stone-400 border border-stone-300 cursor-not-allowed'
+                            : 'bg-amber-700 hover:bg-amber-600 text-white cursor-pointer'
+                        }`}
+                      >
+                        Check-out Tamu
+                      </button>
+                    )
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={isPropertyMissing}
+                    onClick={() => {
+                      if (isPropertyMissing) return;
+                      setIsEditModalOpen(true);
+                    }}
+                    className={`w-full py-2 px-2.5 font-semibold text-xs rounded-xl border transition-colors text-center ${
+                      isPropertyMissing
+                        ? 'bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed'
+                        : 'bg-white hover:bg-stone-100 text-stone-700 border-stone-300 cursor-pointer'
+                    }`}
+                  >
+                    Edit Reservasi
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenFullDetail(data)}
+                    className="w-full py-2 px-2.5 bg-emerald-50/70 hover:bg-emerald-100/80 text-emerald-900 border border-emerald-200 text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-1"
+                  >
+                    <span>Detail Lengkap</span>
+                    <span>→</span>
+                  </button>
+                </div>
+              </div>
             )}
 
             {(isCheckedOut || isCancelled) && (
@@ -1068,15 +1216,17 @@ export default function QuickReservationDetail({
             />
           )}
 
-          {/* Primary "Buka Detail Lengkap" link */}
-          <button
-            type="button"
-            onClick={() => onOpenFullDetail(data)}
-            className="w-full py-1.5 text-center text-emerald-800 hover:text-emerald-900 hover:bg-emerald-50 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1"
-          >
-            <span>Buka Detail Lengkap</span>
-            <span>→</span>
-          </button>
+          {/* Primary "Buka Detail Lengkap" link (shown for non-CHECKED_IN states since CHECKED_IN has it in the 2x2 grid) */}
+          {!isCheckedIn && (
+            <button
+              type="button"
+              onClick={() => onOpenFullDetail(data)}
+              className="w-full py-1.5 text-center text-emerald-800 hover:text-emerald-900 hover:bg-emerald-50 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1"
+            >
+              <span>Buka Detail Lengkap</span>
+              <span>→</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1110,6 +1260,102 @@ export default function QuickReservationDetail({
           above the card. Only rendered when one of the print modals is open; no
           backdrop handler added here — the shared Modal's own backdrop/close
           behaviour is preserved. */}
+      {/* Confirmation Modal for Make Up Room & Pre-Checkout Inspection (rendered at top z-[80] with portal overlay protection) */}
+      {confirmQuickHkAction && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-portal-overlay="true"
+          onClick={(e) => e.stopPropagation()}
+          className="fixed inset-0 z-[80] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md border border-stone-200 overflow-hidden">
+            <div
+              className={`px-5 py-3.5 text-white ${
+                confirmQuickHkAction === 'MAKEUP' ? 'bg-sky-900' : 'bg-[#123524]'
+              }`}
+            >
+              <h3 className="text-sm font-bold">
+                {confirmQuickHkAction === 'MAKEUP'
+                  ? `Konfirmasi Make Up Room — Kamar ${data.room_number || data.room?.room_number || '-'}`
+                  : `Konfirmasi Pemeriksaan Pre-Checkout — Kamar ${data.room_number || data.room?.room_number || '-'}`}
+              </h3>
+              <p className="text-[11px] opacity-85 mt-0.5">
+                Tamu: {data.primary_guest?.full_name || data.guest_name || '-'}
+              </p>
+            </div>
+            <div className="p-4 space-y-3.5 text-xs text-stone-700">
+              {confirmQuickHkAction === 'MAKEUP' ? (
+                <>
+                  <p className="leading-relaxed">
+                    Apakah Anda yakin ingin mengirim instruksi{' '}
+                    <strong className="font-bold text-sky-900">
+                      Make Up Room &amp; Pengisian Ulang Complimentary
+                    </strong>{' '}
+                    untuk Kamar {data.room_number || data.room?.room_number || '-'} ke HP Housekeeping?
+                  </p>
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-600 mb-1">
+                      Catatan untuk Housekeeping (Opsional)
+                    </label>
+                    <input
+                      type="text"
+                      value={quickMakeUpNote}
+                      onChange={(e) => setQuickMakeUpNote(e.target.value)}
+                      placeholder="Contoh: Tamu minta ekstra handuk / sedang makan siang..."
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-stone-800 text-xs"
+                    />
+                  </div>
+                </>
+              ) : (
+                <p className="leading-relaxed">
+                  Apakah Anda yakin tamu Kamar {data.room_number || data.room?.room_number || '-'} hendak Check-out dan ingin mengirim panggilan{' '}
+                  <strong className="font-bold text-emerald-900">
+                    Pemeriksaan Kamar &amp; Minibar
+                  </strong>{' '}
+                  ke HP Housekeeping?
+                </p>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-100">
+                <button
+                  type="button"
+                  disabled={requestingMakeUp || requestingInspection}
+                  onClick={() => {
+                    setConfirmQuickHkAction(null);
+                    setQuickMakeUpNote('');
+                  }}
+                  className="px-3.5 py-2 rounded-xl border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 font-semibold text-xs cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={requestingMakeUp || requestingInspection}
+                  onClick={() => {
+                    if (confirmQuickHkAction === 'MAKEUP') {
+                      void handleRequestMakeUpRoom(quickMakeUpNote);
+                    } else {
+                      void handleRequestInspection();
+                    }
+                  }}
+                  className={`px-4 py-2 rounded-xl text-white font-bold text-xs shadow-xs cursor-pointer disabled:opacity-50 ${
+                    confirmQuickHkAction === 'MAKEUP'
+                      ? 'bg-sky-700 hover:bg-sky-600'
+                      : 'bg-[#123524] hover:bg-emerald-900'
+                  }`}
+                >
+                  {requestingMakeUp || requestingInspection
+                    ? 'Mengirim...'
+                    : confirmQuickHkAction === 'MAKEUP'
+                    ? 'Ya, Kirim Make Up Room'
+                    : 'Ya, Minta Pemeriksaan'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {(isThermalModalOpen || isRegistrationModalOpen) && activePropId && (
         <div className="fixed inset-0 z-[70]">
           {isThermalModalOpen && (

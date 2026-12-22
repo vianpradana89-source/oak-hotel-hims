@@ -50,6 +50,26 @@ export interface RoomTypeOccupancyItem extends OccupancyMetrics {
   daily?: DailyOccupancyItem[];
 }
 
+export interface OoBlockHistoryItem {
+  id: number;
+  room_id: number;
+  room_number: string;
+  room_type_id: number;
+  room_type_code: string | null;
+  room_type_name: string;
+  block_type: string;
+  start_date: string;
+  end_date: string;
+  duration_days: number;
+  period_nights: number;
+  reason: string | null;
+  status: string;
+  created_by: string | null;
+  created_at: string | null;
+  released_by: string | null;
+  released_at: string | null;
+}
+
 export interface OccupancyReportResult {
   property_id: number;
   start_date: string;
@@ -59,6 +79,7 @@ export interface OccupancyReportResult {
   financials: FinancialMetrics;
   daily: DailyOccupancyItem[];
   room_types?: RoomTypeOccupancyItem[];
+  oo_blocks_history?: OoBlockHistoryItem[];
 }
 
 export interface CapacityCoverageCheck {
@@ -426,19 +447,67 @@ export async function calculateOccupancy(
       WHERE ad.date >= $2::date
         AND ad.date < $3::date
     ),
-    blocks AS (
+    raw_block_events AS (
       SELECT
+        b.room_id,
         b.room_type_id,
         d::date AS hotel_date,
-        COUNT(*) FILTER (WHERE b.block_type = 'OUT_OF_ORDER')::int AS ooo_count,
-        COUNT(*) FILTER (WHERE b.block_type = 'OUT_OF_SERVICE')::int AS oos_count
+        b.block_type
       FROM room_operational_blocks b
       CROSS JOIN LATERAL generate_series(b.start_date, b.end_date - INTERVAL '1 day', INTERVAL '1 day') d
       WHERE b.property_id = $1
         AND b.status IN ('ACTIVE', 'RELEASED')
         AND d >= $2::date
         AND d < $3::date
-      GROUP BY b.room_type_id, d::date
+
+      UNION ALL
+
+      SELECT
+        f.room_id,
+        r.room_type_id,
+        d::date AS hotel_date,
+        'OUT_OF_SERVICE'::text AS block_type
+      FROM housekeeping_task_findings f
+      JOIN rooms r ON r.id = f.room_id AND r.property_id = f.property_id
+      CROSS JOIN LATERAL generate_series(
+        ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+        GREATEST(
+          ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+          CASE
+            WHEN UPPER(COALESCE(f.status, 'OPEN')) = 'OPEN'
+              THEN (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+            ELSE ((COALESCE(f.resolved_at, f.updated_at, f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date)
+          END
+        ),
+        INTERVAL '1 day'
+      ) d
+      WHERE f.property_id = $1
+        AND f.room_id IS NOT NULL
+        AND COALESCE(f.block_room_ready, FALSE) = TRUE
+        AND d >= $2::date
+        AND d < $3::date
+    ),
+    dedup_room_blocks AS (
+      SELECT
+        room_id,
+        room_type_id,
+        hotel_date,
+        CASE
+          WHEN BOOL_OR(block_type = 'OUT_OF_ORDER') THEN 'OUT_OF_ORDER'
+          ELSE 'OUT_OF_SERVICE'
+        END AS block_type
+      FROM raw_block_events
+      WHERE room_type_id IS NOT NULL
+      GROUP BY room_id, room_type_id, hotel_date
+    ),
+    blocks AS (
+      SELECT
+        room_type_id,
+        hotel_date,
+        COUNT(*) FILTER (WHERE block_type = 'OUT_OF_ORDER')::int AS ooo_count,
+        COUNT(*) FILTER (WHERE block_type = 'OUT_OF_SERVICE')::int AS oos_count
+      FROM dedup_room_blocks
+      GROUP BY room_type_id, hotel_date
     ),
     sold AS (
       SELECT
@@ -786,6 +855,141 @@ export async function calculateOccupancy(
     }
   }
 
+  // 6. Query OO / OOS Operational Blocks History & Blocking Housekeeping Maintenance Findings
+  const ooBlocksRes = await pool.query(
+    `SELECT * FROM (
+       SELECT
+         b.id,
+         b.room_id,
+         b.room_type_id,
+         b.block_type,
+         to_char(b.start_date, 'YYYY-MM-DD') AS start_date,
+         to_char(b.end_date, 'YYYY-MM-DD') AS end_date,
+         GREATEST(0, (b.end_date - b.start_date))::int AS duration_days,
+         GREATEST(0, (b.end_date - b.start_date))::int AS total_days,
+         ((b.end_date - b.start_date) > 1) AS is_multi_day,
+         GREATEST(0, (LEAST(b.end_date, $3::date) - GREATEST(b.start_date, $2::date)))::int AS period_nights,
+         b.reason,
+         b.status,
+         b.created_by,
+         b.created_at,
+         b.released_by,
+         b.released_at,
+         r.room_number,
+         COALESCE(rt.name, 'Standard Room') AS room_type_name,
+         rt.code AS room_type_code
+       FROM room_operational_blocks b
+       JOIN rooms r ON r.id = b.room_id
+       LEFT JOIN room_types rt ON rt.id = b.room_type_id
+       WHERE b.property_id = $1
+         AND b.status IN ('ACTIVE', 'RELEASED')
+         AND (
+           (b.start_date < $3::date AND b.end_date > $2::date)
+           OR (b.end_date - b.start_date) > 1
+         )
+
+       UNION ALL
+
+       SELECT
+         (1000000 + f.id)::int AS id,
+         f.room_id,
+         r.room_type_id,
+         'OUT_OF_SERVICE'::text AS block_type,
+         to_char(((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date), 'YYYY-MM-DD') AS start_date,
+         to_char(
+           (GREATEST(
+             ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+             CASE
+               WHEN UPPER(COALESCE(f.status, 'OPEN')) = 'OPEN'
+                 THEN (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+               ELSE ((COALESCE(f.resolved_at, f.updated_at, f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date)
+             END
+           ) + INTERVAL '1 day')::date,
+           'YYYY-MM-DD'
+         ) AS end_date,
+         GREATEST(
+           1,
+           ((GREATEST(
+             ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+             CASE
+               WHEN UPPER(COALESCE(f.status, 'OPEN')) = 'OPEN'
+                 THEN (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+               ELSE ((COALESCE(f.resolved_at, f.updated_at, f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date)
+             END
+           ) + INTERVAL '1 day')::date - ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date))
+         )::int AS duration_days,
+         GREATEST(
+           1,
+           ((GREATEST(
+             ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+             CASE
+               WHEN UPPER(COALESCE(f.status, 'OPEN')) = 'OPEN'
+                 THEN (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+               ELSE ((COALESCE(f.resolved_at, f.updated_at, f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date)
+             END
+           ) + INTERVAL '1 day')::date - ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date))
+         )::int AS total_days,
+         (
+           ((GREATEST(
+             ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+             CASE
+               WHEN UPPER(COALESCE(f.status, 'OPEN')) = 'OPEN'
+                 THEN (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+               ELSE ((COALESCE(f.resolved_at, f.updated_at, f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date)
+             END
+           ) + INTERVAL '1 day')::date - ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date)) > 1
+         ) AS is_multi_day,
+         GREATEST(
+           0,
+           (
+             LEAST(
+               (GREATEST(
+                 ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+                 CASE
+                   WHEN UPPER(COALESCE(f.status, 'OPEN')) = 'OPEN'
+                     THEN (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+                   ELSE ((COALESCE(f.resolved_at, f.updated_at, f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date)
+                 END
+               ) + INTERVAL '1 day')::date,
+               $3::date
+             ) - GREATEST(((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date), $2::date)
+           )
+         )::int AS period_nights,
+         CONCAT_WS(' — ', f.finding_type_label, NULLIF(BTRIM(f.notes), '')) AS reason,
+         CASE WHEN UPPER(COALESCE(f.status, 'OPEN')) = 'OPEN' THEN 'ACTIVE' ELSE 'RELEASED' END AS status,
+         f.reported_by_name AS created_by,
+         COALESCE(f.reported_at, f.created_at) AS created_at,
+         f.resolved_by_name AS released_by,
+         f.resolved_at AS released_at,
+         r.room_number,
+         COALESCE(rt.name, 'Standard Room') AS room_type_name,
+         rt.code AS room_type_code
+       FROM housekeeping_task_findings f
+       JOIN rooms r ON r.id = f.room_id AND r.property_id = f.property_id
+       LEFT JOIN room_types rt ON rt.id = r.room_type_id
+       WHERE f.property_id = $1
+         AND f.room_id IS NOT NULL
+         AND COALESCE(f.block_room_ready, FALSE) = TRUE
+         AND ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date) < $3::date
+         AND (
+           GREATEST(
+             ((COALESCE(f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date),
+             CASE
+               WHEN UPPER(COALESCE(f.status, 'OPEN')) = 'OPEN'
+                 THEN (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+               ELSE ((COALESCE(f.resolved_at, f.updated_at, f.reported_at, f.created_at) AT TIME ZONE 'Asia/Jakarta')::date)
+             END
+           ) + INTERVAL '1 day'
+         )::date > $2::date
+     ) combined_oo_history
+     ORDER BY
+       CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END ASC,
+       CASE WHEN is_multi_day THEN 0 ELSE 1 END ASC,
+       start_date DESC,
+       id DESC`,
+    [propertyId, startDate, endDate]
+  );
+
   return {
     property_id: propertyId,
     start_date: startDate,
@@ -794,6 +998,7 @@ export async function calculateOccupancy(
     totals,
     financials,
     daily,
-    ...(roomTypesResult !== undefined ? { room_types: roomTypesResult } : {})
+    ...(roomTypesResult !== undefined ? { room_types: roomTypesResult } : {}),
+    oo_blocks_history: ooBlocksRes.rows
   };
 }

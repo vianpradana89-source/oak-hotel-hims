@@ -7,6 +7,7 @@ import {
   type RoomCategoryReorderPayload,
   type RoomCategoryWritePayload,
   type RoomType,
+  type RoomTypeReorderPayload,
   type RoomTypeWritePayload,
   RoomMasterApiError
 } from './roomMasterTypes';
@@ -80,7 +81,7 @@ export const roomMasterApi = {
   },
 
   async deleteRoomCategory(id: number, propertyId: number): Promise<void> {
-    await request<{ id: number }>(`/api/room-categories/${id}?property_id=${propertyId}`, { method: 'DELETE' });
+    await request<{ id: number }>(`/api/room-categories/${id}?property_id=${propertyId}&force=true`, { method: 'DELETE' });
   },
 
   async listRoomTypes(propertyId: number, active?: boolean): Promise<RoomType[]> {
@@ -96,6 +97,10 @@ export const roomMasterApi = {
 
   async updateRoomType(id: number, propertyId: number, payload: RoomTypeWritePayload & { is_active?: boolean }): Promise<RoomType> {
     return request<RoomType>(`/api/room-types/${id}`, jsonInit('PATCH', { ...payload, property_id: propertyId }));
+  },
+
+  async reorderRoomTypes(propertyId: number, payload: RoomTypeReorderPayload): Promise<RoomType[]> {
+    return request<RoomType[]>('/api/room-types/reorder', jsonInit('PATCH', { ...payload, property_id: propertyId }));
   },
 
   async listRooms(propertyId: number, filter?: { room_type_id?: number; is_active?: boolean }): Promise<PhysicalRoom[]> {
@@ -121,10 +126,10 @@ export const roomMasterApi = {
   },
 
   async deleteRoom(id: number, propertyId: number): Promise<void> {
-    await request<{ id: number }>(`/api/rooms/${id}?property_id=${propertyId}`, { method: 'DELETE' });
+    await request<{ id: number }>(`/api/rooms/${id}?property_id=${propertyId}&force=true`, { method: 'DELETE' });
   },
 
   async deleteRoomType(id: number, propertyId: number): Promise<void> {
-    await request<{ id: number }>(`/api/room-types/${id}?property_id=${propertyId}`, { method: 'DELETE' });
+    await request<{ id: number }>(`/api/room-types/${id}?property_id=${propertyId}&force=true`, { method: 'DELETE' });
   }
 };

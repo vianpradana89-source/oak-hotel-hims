@@ -212,16 +212,29 @@ export function allocateCommercialDiscount(
 
 /**
  * Legacy create posted ROOM_CHARGE at net while also posting DISCOUNT CREDIT.
- * Only subtract posted DISCOUNT when ROOM_CHARGE matches persisted gross subtotal.
+ * Only subtract posted DISCOUNT when ROOM_CHARGE matches persisted gross subtotal
+ * or when ROOM_CHARGE was posted at gross (and not already net of discount).
  */
 export function shouldApplyPostedCommercialDiscount(input: {
   roomChargePosted: unknown;
   persistedSubtotal: unknown;
+  persistedTotalPrice?: unknown;
+  persistedDiscountAmount?: unknown;
 }): boolean {
   const subtotal = roundIdr(input.persistedSubtotal);
   const posted = roundIdr(input.roomChargePosted);
-  if (subtotal <= 0 || posted <= 0) return false;
-  return Math.abs(posted - subtotal) <= 1;
+  if (posted <= 0) return false;
+  if (subtotal > 0 && Math.abs(posted - subtotal) <= 1) return true;
+  const totalPrice = roundIdr(input.persistedTotalPrice);
+  const discountAmount = roundIdr(input.persistedDiscountAmount);
+  // If ROOM_CHARGE is NOT equal to (subtotal - discountAmount), then ROOM_CHARGE is posted at gross and discount should apply
+  if (discountAmount > 0 && subtotal > 0 && Math.abs(posted - (subtotal - discountAmount)) <= 1) {
+    return false;
+  }
+  if (discountAmount > 0 && posted > totalPrice && Math.abs(posted - discountAmount - totalPrice) <= 1) {
+    return true;
+  }
+  return subtotal <= 0;
 }
 
 export function hasBookingGlobalDiscountInput(payload: Record<string, unknown> | null | undefined): boolean {

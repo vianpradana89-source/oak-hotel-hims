@@ -86,7 +86,7 @@ Merupakan pengelompokan kelas kamar secara garis besar (misal: *Standard Room*, 
 ##### 2. Tipe Kamar
 Merupakan spesifikasi detail tempat tidur dan kapasitas kamar yang akan dipilih tamu saat reservasi (misal: *Deluxe Twin*, *Deluxe King*, *Standard Single*).
 - **Langkah Menambah Tipe Kamar**:
-  1. Buka tab **Tipe Kamar**.
+  1. Buka tab **Tipe / Varian Kamar**.
   2. Klik tombol hijau **+ Tambah Tipe Kamar**.
   3. Lengkapi formulir:
      - **Kode Tipe Kamar**: Singkatan unik (contoh: `DLX-TWN`, `STD-KNG`).
@@ -96,6 +96,9 @@ Merupakan spesifikasi detail tempat tidur dan kapasitas kamar yang akan dipilih 
      - **Kapasitas Maksimal Tamu**: Batas maksimal kapasitas dengan tambahan kasur/extra bed (misal: 3 Dewasa).
      - **Fasilitas Kamar**: Centang fasilitas yang tersedia (AC, Smart TV, Water Heater, Meja Kerja, Mini Refrigerator, Hair Dryer).
   4. Klik **Simpan Tipe Kamar**.
+- **Mengatur Susunan Urutan Tampilan Tipe Kamar (`#1`, `#2`, dst.)**:
+  - Anda dapat menyusun posisi urutan tipe kamar (contoh: menempatkan *Deluxe* di posisi `#1` paling atas, lalu *Standard* di posisi `#2` di bawahnya).
+  - Pada kolom **Urutan** di tab **Tipe / Varian Kamar** (atau melalui tombol **Susun Tipe Kamar** di tab **Rate Calendar**), gunakan tombol panah naik/turun atau geser pegangan urutan. Susunan yang disimpan otomatis berlaku di Matriks Harga, Kalender, dan daftar pilihan reservasi.
 
 ---
 
@@ -136,15 +139,19 @@ Mendefinisikan skema penjualan kamar:
   - `Day Use Transit Rate`: Tarif sewa kamar durasi singkat (maksimal 6 jam).
 - Untuk membuat paket baru: Buka tab **Paket Tarif** &rarr; klik **+ Tambah Paket Tarif** &rarr; tentukan nama paket, tipe kamar yang berlaku, dan inklusi sarapan &rarr; simpan.
 
-##### 2. Kalender Tarif (Rate Calendar)
-Digunakan untuk mengatur perbedaan harga harian tanpa perlu mengubah paket tarif:
-1. Buka tab **Kalender Tarif**.
-2. Pilih paket tarif yang ingin diatur harganya.
-3. Layar kalender menampilkan harga tanggal per tanggal:
-   - **Harga Hari Kerja (Weekday - Senin s/d Kamis)**: Misal Rp 350.000 / malam.
-   - **Harga Akhir Pekan (Weekend - Jumat & Sabtu)**: Misal Rp 425.000 / malam.
-   - **Musim Liburan / High Season**: Klik tanggal-tanggal merah libur panjang atau tahun baru, lalu masukkan harga khusus (misal Rp 600.000 / malam).
-4. Klik **Simpan Perubahan Tarif**. Seluruh staf Front Office saat membuat reservasi baru di tanggal tersebut otomatis mendapatkan harga terkini sesuai kalender.
+##### 2. Matriks Harga & Kalender Tarif (Rate Calendar)
+Digunakan untuk memantau ketersediaan kamar harian sekaligus mengatur perubahan harga harian secara cepat:
+1. Buka tab **Rate Calendar**, di mana tampilan utama menyajikan **Matriks Harga** (*Rate & Inventory Matrix*):
+   - **Baris Header Tipe Kamar**: Menampilkan urutan tipe kamar (`#1`, `#2`, dst.) beserta jumlah **Kamar Tersedia Siap Jual** pada setiap tanggal (berwarna merah apabila sisa kamar `0` / penuh).
+   - **Sub-Baris Paket Tarif (Rate Plan)**: Menampilkan kotak input harga harian untuk masing-masing paket tarif di bawah tipe kamar tersebut.
+   - **Ubah Harga Cepat (Inline Edit)**: Klik langsung kotak harga pada tanggal yang diinginkan, ketik nominal harga baru, lalu klik tombol **Simpan Perubahan** pada bilah simpan yang muncul.
+   - **Reset Semua ke BAR per Tipe Kamar**: Apabila terdapat tanggal-tanggal yang harga hariannya telah diubah (override) dan ingin dikembalikan seluruhnya ke harga standar dasar (*Base Available Rate* / BAR), klik tombol **Reset BAR** berwarna merah muda pada baris header tipe kamar yang bersangkutan. Konfirmasikan tindakan pada jendela pop-up untuk mengembalikan seluruh tarif paket di tipe kamar tersebut ke harga dasar aslinya seketika.
+   - **Reset ke BAR per Paket Tarif (Rate Plan)**: Jika hanya ingin mengembalikan satu paket tarif tertentu saja ke harga dasar (BAR) tanpa mempengaruhi paket lainnya di tipe kamar yang sama, klik tombol **Reset BAR** pada baris paket tarif tersebut (terletak di sebelah keterangan BAR dasar). Jendela konfirmasi akan menampilkan nama paket, tipe kamar, serta nominal BAR sebelum eksekusi pembersihan override dilakukan.
+   - **Mode Tampilan**: Anda dapat berpindah antara tampilan **Matriks Harga** (seluruh tipe kamar & paket tarif sekaligus) dan tampilan **Bulanan** (kalender 1 bulan per paket tarif).
+2. **Fitur Bulk Update Tarif & Pengecualian Tanggal**:
+   - Klik tombol **Bulk Update Tarif** untuk mengubah harga dalam rentang periode panjang sekaligus (misal: 1 Januari s/d 1 Maret).
+   - **Pengecualian Tanggal (Lewati Tanggal Tertentu)**: Jika terdapat tanggal tertentu di tengah periode yang tidak ingin ikut diubah (contoh: tanggal 6, 7, 8 Februari saat libur khusus), pilih tanggal tersebut pada bagian **Pengecualian Tanggal** lalu klik **+ Kecualikan Tanggal** (atau gunakan tombol **Pilih Cepat dari Daftar Tanggal**).
+   - Klik **Pratinjau Perubahan** untuk memeriksa rincian tanggal yang akan diperbarui beserta jumlah hari yang dikecualikan, kemudian klik **Terapkan Perubahan Massal**.
 
 ---
 
@@ -261,13 +268,14 @@ Pada tab **Beranda**, kru lapangan dapat langsung memantau informasi operasional
    - Menampilkan total kamar yang benar-benar siap dijual saat ini (`X Kamar Ready`) yang dikelompokkan per **Tipe Kamar** (misalnya: *Deluxe King*, *Deluxe Twin*, *Standard King*) lengkap dengan deretan **Nomor Kamar** fisiknya.
    - **Aturan Penyaringan Ketat**: Hanya kamar kosong yang sudah bersih siap huni (*Vacant Clean / Inspected*) yang masuk ke daftar ini. Kamar yang masih kotor (*Vacant Dirty*), sedang terisi/dipesan tamu hari ini, maupun kamar yang sedang dalam perbaikan/blokir (*Out of Order / Out of Service*) secara otomatis dikecualikan. Begitu kru menyelesaikan tugas pembersihan kamar di tab *Tugas*, nomor kamar tersebut otomatis langsung masuk ke daftar **Kamar Ready** di Beranda.
 
-##### 1. Membersihkan Kamar Harian (Stayover & Checkout Clean):
-1. Buka menu **Tugas**.
-2. Pilih kamar yang berstatus *Kamar Kotor (Vacant Dirty)* atau *Kamar Ditempati Kotor (Occupied Dirty)*.
-3. Klik tombol biru **Mulai Bersihkan**:
+##### 1. Membersihkan Kamar Harian: Pembedaan "Make Up Room (Tamu Menginap)" vs "Turnover (Kamar Kosong)":
+1. Buka menu **Tugas** &rarr; tab **Cleaning**.
+2. Pada setiap kartu kamar di antrean *Cleaning*, sistem menampilkan lencana pembeda yang jelas agar kru tidak salah mengenali status tamu:
+   - **Lencana Biru `MAKE UP ROOM (MENGINAP)`**: Menandakan tamu **masih menginap** (*Stayover / In-House*), lengkap dengan nama tamu dan tanggal rencana check-out. Tugas kru adalah merapikan tempat tidur, membersihkan kamar mandi, membuang sampah, serta mengisi ulang *complimentary* harian (2 botol air mineral, kopi/teh, dan amenitas mandi) **tanpa memindahkan barang pribadi milik tamu**. Resepsionis Front Office juga dapat mengirim permintaan ini kapan saja melalui tombol **Make Up Room** pada detail reservasi tamu menginap.
+   - **Lencana Kuning `TURNOVER (KAMAR KOSONG)`**: Menandakan tamu **sudah check-out** dan kamar dalam keadaan kosong kotor (*Vacant Dirty*). Tugas kru adalah melakukan pembersihan menyeluruh dari nol, mengganti seluruh linen/sprei, dan menyiapkan standar kamar baru untuk tamu berikutnya.
+3. Klik tombol **Mulai Make Up Room** atau **Mulai Bersihkan**:
    - Status kamar di monitor Front Office otomatis berubah menjadi *Sedang Dibersihkan (Cleaning in Progress)* sehingga resepsionis tahu kamar sedang dikerjakan.
-4. Lakukan pembersihan kamar, ganti sprei/linen, isi ulang sabun amenities, dan tata kembali handuk.
-5. Setelah tuntas, klik tombol hijau **Selesai Bersihkan**. Status kamar otomatis naik menjadi *Kamar Bersih (Vacant Clean)* untuk diperiksa Supervisor HK.
+4. Setelah tuntas, klik tombol hijau **Selesai Bersihkan**. Sistem otomatis mencatat pemakaian stok *complimentary* harian dari gudang Housekeeping dan memperbarui status kebersihan kamar (*Occupied Clean* untuk kamar tamu menginap, atau *Vacant Clean* untuk kamar kosong siap jual).
 
 ##### 2. Memproses Permintaan "Pemeriksaan Kamar Pre-Checkout" & Minibar:
 Saat tamu hendak check-out di lobi, HP petugas Housekeeping di lantai terkait akan berdering bergetar:
@@ -380,7 +388,7 @@ Jika seorang karyawan lupa kata sandi login miliknya:
 
 ##### Perbedaan Hak Akses Role vs Hak Akses Pengguna (Override Individual):
 - **Hak Akses Role**: Mengatur izin standar bawaan untuk seluruh pengguna dalam jabatan yang sama (misal: Role *HRD* standar hanya membuka modul HRD).
-- **Hak Akses Pengguna**: Digunakan untuk memberikan akses tambahan khusus kepada staf tertentu tanpa mengubah standar role-nya (contoh: staf HRD diberikan izin *Lihat (View Only)* pada modul *Kalender & Kamar*, serta izin *Lihat, Tambah, Ubah, & Hapus* pada modul *Daftar Purchase Order (PO)* dan *Pengajuan Pengeluaran*).
+- **Hak Akses Pengguna**: Digunakan untuk memberikan atau mencabut akses khusus per individu staf di atas standar role-nya pada seluruh modul (**Kalender & Kamar**, **Pemeriksaan Kamar Pre-Checkout (FO → HK)**, **Dokumen & Print**, **Transaksi & Folio**, **Tamu / CRM**, **Housekeeping Board**, **HRD & Karyawan**, **Kasir POS & Resto**, **Daftar Purchase Order (PO)**, **Supplier**, **Voucher Pembayaran**, **Penerimaan Barang (GRN)**, **Stok & Mutasi Persediaan**, **Master Barang & Produk**, **Analisis Food Cost**, **Master Kamar**, **Akuntansi & Keuangan**, **Laporan & Okupansi**, **Log Aktivitas**, **Pengaturan Properti & Sistem**, **DOKU**, serta **Employee Mobile Portal**).
 
 ---
 

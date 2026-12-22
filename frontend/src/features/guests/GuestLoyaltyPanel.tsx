@@ -1,18 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   Award,
+  BellRing,
   Calendar,
+  CheckCircle2,
   Crown,
   Gift,
   History,
   Info,
+  Key,
+  Link2,
+  MessageSquare,
   PlusCircle,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
+  Send,
   SlidersHorizontal,
   Sparkles,
+  UtensilsCrossed,
   X,
 } from 'lucide-react';
 import type {
@@ -68,6 +76,20 @@ const REWARD_CATALOG = [
   { label: 'Free Upgrade Tipe Kamar (1 Malam)', points: 300 },
 ];
 
+const DEFAULT_WA_OTA_REVIEW_MESSAGE =
+  'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang melalui {nama_ota}! 🙏😊\n\nJika berkenan, bantu kami untuk terus bertumbuh dengan memberikan ulasan positif Kakak di {nama_ota} yuk. Masukan dari Kak {nama} sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!';
+
+const DEFAULT_WA_DIRECT_REVIEW_MESSAGE =
+  'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang! 🙏😊\n\nSemoga pengalaman menginap Kakak menyenangkan. Jika berkenan, bantu kami dengan memberikan ulasan bintang 5 di Google Maps yuk:\n{google_review_link}\n\nUlasan Kakak sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!';
+
+const DEFAULT_GOOGLE_REVIEW_LINK = 'https://maps.app.goo.gl/oaN1B6rC7dK3x5p66';
+
+const DEFAULT_WA_CHECKIN_REMINDER_MESSAGE =
+  'Halo Kak {nama}, kami menantikan kedatangan Kakak di {hotel} pada tanggal {tanggal_checkin}. Bila membutuhkan bantuan petunjuk arah atau waktu check-in, jangan ragu untuk menghubungi kami. Selamat menikmati perjalanan! 😊';
+
+const DEFAULT_WA_CHECKIN_WELCOME_MESSAGE =
+  'Halo Kak {nama}, selamat datang di {hotel} dan selamat beristirahat di Kamar {kamar}! 😊\n\nJika Kakak membutuhkan bantuan atau keperluan tambahan selama menginap, silakan langsung balas pesan WhatsApp ini ya.\n\nUntuk pemesanan makanan & minuman, Kakak cukup scan QR Code di meja kamar atau langsung klik tautan menu berikut:\n👉 {link_menu_kamar}\n\nPesanan akan langsung kami siapkan dan diantar ke kamar Kakak. Terima kasih! 🙏';
+
 export const GuestLoyaltyPanel: React.FC<GuestLoyaltyPanelProps> = ({
   propertyId,
   guests,
@@ -105,6 +127,22 @@ export const GuestLoyaltyPanel: React.FC<GuestLoyaltyPanelProps> = ({
   const [platinumThreshold, setPlatinumThreshold] = useState<number>(5000);
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
 
+  // WhatsApp Review, Reminder, and Gateway Settings state
+  const [waOtaReviewMessage, setWaOtaReviewMessage] = useState<string>(DEFAULT_WA_OTA_REVIEW_MESSAGE);
+  const [waDirectReviewMessage, setWaDirectReviewMessage] = useState<string>(DEFAULT_WA_DIRECT_REVIEW_MESSAGE);
+  const [googleReviewLink, setGoogleReviewLink] = useState<string>(DEFAULT_GOOGLE_REVIEW_LINK);
+  const [waCheckinReminderMessage, setWaCheckinReminderMessage] = useState<string>(DEFAULT_WA_CHECKIN_REMINDER_MESSAGE);
+  const [waGatewayProvider, setWaGatewayProvider] = useState<'FONNTE' | 'META_API' | 'fonnte' | 'none'>('fonnte');
+  const [waGatewayToken, setWaGatewayToken] = useState<string>('');
+  const [waAutoCheckoutReviewEnabled, setWaAutoCheckoutReviewEnabled] = useState<boolean>(false);
+  const [waAutoCheckinWelcomeEnabled, setWaAutoCheckinWelcomeEnabled] = useState<boolean>(false);
+  const [waCheckinWelcomeMessage, setWaCheckinWelcomeMessage] = useState<string>(DEFAULT_WA_CHECKIN_WELCOME_MESSAGE);
+  const [testingWaGateway, setTestingWaGateway] = useState<boolean>(false);
+  const [testWaPhone, setTestWaPhone] = useState<string>('');
+  const [testWaFeedback, setTestWaFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [runningCatchup, setRunningCatchup] = useState<boolean>(false);
+  const [catchupFeedback, setCatchupFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   // Loyalty Tier Settings Modal state (Ref. Gambar 6)
   const [isTierModalOpen, setIsTierModalOpen] = useState<boolean>(false);
   const [tierPeriod, setTierPeriod] = useState<LoyaltyCalculationPeriod>('CUMULATIVE');
@@ -129,6 +167,15 @@ export const GuestLoyaltyPanel: React.FC<GuestLoyaltyPanelProps> = ({
         ? loyaltySettings.tiers_config
         : DEFAULT_TIERS
     );
+    setWaOtaReviewMessage(loyaltySettings.wa_ota_review_message || DEFAULT_WA_OTA_REVIEW_MESSAGE);
+    setWaDirectReviewMessage(loyaltySettings.wa_direct_review_message || DEFAULT_WA_DIRECT_REVIEW_MESSAGE);
+    setGoogleReviewLink(loyaltySettings.google_review_link || DEFAULT_GOOGLE_REVIEW_LINK);
+    setWaCheckinReminderMessage(loyaltySettings.wa_checkin_reminder_message || DEFAULT_WA_CHECKIN_REMINDER_MESSAGE);
+    setWaGatewayProvider(loyaltySettings.wa_gateway_provider || 'fonnte');
+    setWaGatewayToken(loyaltySettings.wa_gateway_token || '');
+    setWaAutoCheckoutReviewEnabled(Boolean(loyaltySettings.wa_auto_checkout_review_enabled));
+    setWaAutoCheckinWelcomeEnabled(Boolean(loyaltySettings.wa_auto_checkin_welcome_enabled));
+    setWaCheckinWelcomeMessage(loyaltySettings.wa_checkin_welcome_message || DEFAULT_WA_CHECKIN_WELCOME_MESSAGE);
   }, [loyaltySettings]);
 
   const loadLedger = useCallback(async () => {
@@ -309,6 +356,15 @@ export const GuestLoyaltyPanel: React.FC<GuestLoyaltyPanelProps> = ({
           silver_point_threshold: silverThreshold,
           gold_point_threshold: goldThreshold,
           platinum_point_threshold: platinumThreshold,
+          wa_ota_review_message: waOtaReviewMessage,
+          wa_direct_review_message: waDirectReviewMessage,
+          google_review_link: googleReviewLink,
+          wa_checkin_reminder_message: waCheckinReminderMessage,
+          wa_gateway_provider: waGatewayProvider,
+          wa_gateway_token: waGatewayToken,
+          wa_auto_checkout_review_enabled: waAutoCheckoutReviewEnabled,
+          wa_auto_checkin_welcome_enabled: waAutoCheckinWelcomeEnabled,
+          wa_checkin_welcome_message: waCheckinWelcomeMessage,
         }),
       });
       const json = await res.json();
@@ -317,7 +373,7 @@ export const GuestLoyaltyPanel: React.FC<GuestLoyaltyPanelProps> = ({
       }
       setFeedback({
         type: 'success',
-        text: 'Pengaturan Program Poin berhasil disimpan dan langsung diterapkan ke seluruh pelanggan.',
+        text: 'Pengaturan Program Poin & Template WhatsApp Gateway berhasil disimpan.',
       });
       onRefreshGuests();
     } catch (err: unknown) {
@@ -327,6 +383,89 @@ export const GuestLoyaltyPanel: React.FC<GuestLoyaltyPanelProps> = ({
       });
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleTestWaGateway = async () => {
+    if (!waGatewayToken.trim()) {
+      setTestWaFeedback({
+        type: 'error',
+        text: 'Token WhatsApp Gateway Fonnte wajib diisi sebelum melakukan pengetesan.',
+      });
+      return;
+    }
+    if (!testWaPhone.trim()) {
+      setTestWaFeedback({
+        type: 'error',
+        text: 'Nomor WhatsApp tujuan (contoh: 08123456789) wajib diisi untuk tes pengiriman.',
+      });
+      return;
+    }
+    setTestingWaGateway(true);
+    setTestWaFeedback(null);
+    try {
+      const res = await authenticatedFetch('/api/guests/communications/test-wa-gateway', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          property_id: propertyId,
+          phone: testWaPhone.trim(),
+          token: waGatewayToken.trim(),
+          provider: waGatewayProvider,
+          message: 'Tes koneksi WhatsApp Gateway OAK Lawang HIMS berhasil! 🚀',
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.message || 'Gagal mengirim pesan uji coba WhatsApp Gateway.');
+      }
+      setTestWaFeedback({
+        type: 'success',
+        text: `Berhasil mengirim pesan uji coba ke ${testWaPhone.trim()}! Silakan periksa chat WhatsApp Anda.`,
+      });
+    } catch (err: unknown) {
+      setTestWaFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal mengirim pesan uji coba WhatsApp.',
+      });
+    } finally {
+      setTestingWaGateway(false);
+    }
+  };
+
+  const handleCatchupCheckinWelcome = async () => {
+    setRunningCatchup(true);
+    setCatchupFeedback(null);
+    try {
+      const res = await authenticatedFetch('/api/guests/communications/catchup-checkin-welcome', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ property_id: propertyId }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.message || 'Gagal menjalankan pengiriman susulan pesan sambutan check-in.');
+      }
+      const count = json.data?.triggered_count ?? 0;
+      if (count === 0) {
+        setCatchupFeedback({
+          type: 'success',
+          text: 'Semua tamu check-in hari ini sudah menerima pesan WhatsApp sambutan atau tidak ada nomor telepon baru yang perlu dikirim.',
+        });
+      } else {
+        const rooms = (json.data?.triggered || []).map((t: any) => `Kamar ${t.room_number} (${t.guest_name})`).join(', ');
+        setCatchupFeedback({
+          type: 'success',
+          text: `Berhasil memproses pengiriman WhatsApp sambutan check-in ke ${count} tamu: ${rooms}.`,
+        });
+      }
+    } catch (err: unknown) {
+      setCatchupFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Terjadi kesalahan saat memproses pengiriman susulan.',
+      });
+    } finally {
+      setRunningCatchup(false);
     }
   };
 
@@ -648,14 +787,287 @@ export const GuestLoyaltyPanel: React.FC<GuestLoyaltyPanelProps> = ({
             </div>
           </div>
 
+          {/* Section: WhatsApp Gateway & Otomasi Pesan */}
+          <div className="pt-6 border-t border-stone-200 space-y-6">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-100 text-[#1E392A]">
+                  <MessageSquare className="w-4 h-4" />
+                </span>
+                <h3 className="text-sm font-bold text-stone-900">
+                  Integrasi WhatsApp Gateway & Otomasi Pesan
+                </h3>
+              </div>
+              <p className="text-xs text-stone-500 mt-1">
+                Kelola API Token Gateway untuk pengiriman pesan otomatis (ulasan checkout OTA/Google Maps, ucapan ulang tahun, dan pengingat check-in).
+              </p>
+            </div>
+
+            {/* Toggle Kirim Otomatis Saat Checkout */}
+            <div className="p-4 rounded-xl border border-stone-200 bg-stone-50/50 flex items-center justify-between">
+              <div>
+                <p className="text-xs font-bold text-stone-900">
+                  Kirim Ulasan Otomatis Saat Checkout (Background AI/Gateway)
+                </p>
+                <p className="text-[11px] text-stone-500 mt-0.5">
+                  Jika diaktifkan, sistem otomatis mengirimkan chat WhatsApp minta ulasan ke nomor tamu begitu resepsionis menyelesaikan proses Checkout.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={waAutoCheckoutReviewEnabled}
+                onClick={() => setWaAutoCheckoutReviewEnabled((v) => !v)}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                  waAutoCheckoutReviewEnabled ? 'bg-emerald-600' : 'bg-stone-300'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
+                    waAutoCheckoutReviewEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Toggle Kirim Otomatis Sambutan & Menu Saat Check-in */}
+            <div className="p-4 rounded-xl border border-emerald-100 bg-emerald-50/30 flex items-center justify-between">
+              <div>
+                <p className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
+                  <UtensilsCrossed className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Kirim Pesan Sambutan & Menu Makanan Otomatis Saat Check-in</span>
+                </p>
+                <p className="text-[11px] text-stone-500 mt-0.5">
+                  Jika diaktifkan, sistem otomatis mengirimkan WhatsApp ucapan selamat datang beserta tautan menu In-Room Dining sesuai kamar tamu menginap begitu resepsionis menyelesaikan proses Check-in.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={waAutoCheckinWelcomeEnabled}
+                onClick={() => setWaAutoCheckinWelcomeEnabled((v) => !v)}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                  waAutoCheckinWelcomeEnabled ? 'bg-emerald-600' : 'bg-stone-300'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
+                    waAutoCheckinWelcomeEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Gateway Provider & Token Configuration */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 p-4.5 rounded-2xl border border-emerald-100 bg-[#FAF8F3]/60">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1.5 flex items-center gap-1.5">
+                  <Key className="w-3.5 h-3.5 text-stone-400" />
+                  <span>WhatsApp Gateway Provider</span>
+                </label>
+                <select
+                  value={waGatewayProvider}
+                  onChange={(e) => setWaGatewayProvider(e.target.value as 'fonnte' | 'none')}
+                  className="w-full px-3.5 py-2.5 text-xs font-semibold bg-white border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-[#1E392A]/20"
+                >
+                  <option value="fonnte">Fonnte (Direkomendasikan - Cloud API Indonesia)</option>
+                  <option value="none">Manual Saja (Resepsionis 1-Click WhatsApp)</option>
+                </select>
+                <p className="text-[11px] text-stone-400 mt-1">
+                  Penyedia API WhatsApp tanpa perlu scan server lokal yang rumit.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1.5">
+                  API Token / Device Token Fonnte
+                </label>
+                <input
+                  type="password"
+                  value={waGatewayToken}
+                  onChange={(e) => setWaGatewayToken(e.target.value)}
+                  placeholder="Contoh: a1b2c3d4e5f6..."
+                  className="w-full px-3.5 py-2.5 text-xs font-mono bg-white border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-[#1E392A]/20"
+                />
+                <p className="text-[11px] text-stone-400 mt-1">
+                  Didapatkan dari dashboard akun Fonnte Anda (menu Device).
+                </p>
+              </div>
+
+              {/* Uji Coba Pengiriman WA Gateway */}
+              <div className="md:col-span-2 pt-2 border-t border-[#E6DFC8]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2 flex-1">
+                  <input
+                    type="text"
+                    value={testWaPhone}
+                    onChange={(e) => setTestWaPhone(e.target.value)}
+                    placeholder="Nomor WA Tes (0812...)"
+                    className="w-48 px-3 py-2 text-xs bg-white border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-[#1E392A]/20"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingWaGateway}
+                    onClick={handleTestWaGateway}
+                    className="px-3.5 py-2 bg-stone-800 hover:bg-stone-900 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer shadow-2xs"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{testingWaGateway ? 'Mengirim...' : 'Kirim Uji Coba'}</span>
+                  </button>
+                </div>
+
+                {testWaFeedback && (
+                  <div
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-2 ${
+                      testWaFeedback.type === 'success'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-red-100 text-red-800'
+                    }`}
+                  >
+                    {testWaFeedback.type === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+                    )}
+                    <span>{testWaFeedback.text}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Template Pesan WA */}
+            <div className="space-y-4">
+              <h4 className="text-xs font-bold text-stone-900 uppercase tracking-wider">
+                Konfigurasi Template Pesan WhatsApp
+              </h4>
+
+              {/* 1. Template OTA */}
+              <div className="p-4 rounded-2xl border border-stone-200 bg-white space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-purple-900 flex items-center gap-1.5">
+                    <span>1. Template Minta Ulasan Tamu OTA (Trip.com, Agoda, dll)</span>
+                  </label>
+                  <span className="text-[10px] font-mono text-purple-700 bg-purple-50 px-2 py-0.5 rounded-md border border-purple-200">
+                    Variabel: &#123;nama&#125;, &#123;nama_ota&#125;, &#123;hotel&#125;
+                  </span>
+                </div>
+                <textarea
+                  rows={4}
+                  data-no-uppercase="true"
+                  value={waOtaReviewMessage}
+                  onChange={(e) => setWaOtaReviewMessage(e.target.value)}
+                  className="w-full p-3 text-xs bg-[#FAF8F3] border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-purple-600/20"
+                />
+              </div>
+
+              {/* 2. Template Direct / Walk-in + Link Google Maps */}
+              <div className="p-4 rounded-2xl border border-stone-200 bg-white space-y-3">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-emerald-900 flex items-center gap-1.5">
+                    <span>2. Template Minta Ulasan Tamu Walk-in / Direct (Google Maps)</span>
+                  </label>
+                  <span className="text-[10px] font-mono text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                    Variabel: &#123;nama&#125;, &#123;google_review_link&#125;, &#123;hotel&#125;
+                  </span>
+                </div>
+                <textarea
+                  rows={4}
+                  data-no-uppercase="true"
+                  value={waDirectReviewMessage}
+                  onChange={(e) => setWaDirectReviewMessage(e.target.value)}
+                  className="w-full p-3 text-xs bg-[#FAF8F3] border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-600/20"
+                />
+
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1 flex items-center gap-1">
+                    <Link2 className="w-3.5 h-3.5 text-stone-400" />
+                    <span>Link Ulasan Google Maps (OAK Lawang)</span>
+                  </label>
+                  <input
+                    type="url"
+                    data-no-uppercase="true"
+                    value={googleReviewLink}
+                    onChange={(e) => setGoogleReviewLink(e.target.value)}
+                    placeholder="https://maps.app.goo.gl/..."
+                    className="w-full px-3 py-2 text-xs font-mono bg-[#FAF8F3] border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-600/20"
+                  />
+                  <p className="text-[11px] text-stone-400 mt-1">
+                    Link ini otomatis disematkan ke dalam variabel &#123;google_review_link&#125; pada pesan ulasan.
+                  </p>
+                </div>
+              </div>
+
+              {/* 3. Template Check-in Reminder */}
+              <div className="p-4 rounded-2xl border border-stone-200 bg-white space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-sky-900 flex items-center gap-1.5">
+                    <BellRing className="w-3.5 h-3.5 text-sky-600" />
+                    <span>3. Template Pengingat Kedatangan Tamu (Pre-Arrival Check-in)</span>
+                  </label>
+                  <span className="text-[10px] font-mono text-sky-800 bg-sky-50 px-2 py-0.5 rounded-md border border-sky-200">
+                    Variabel: &#123;nama&#125;, &#123;tanggal_checkin&#125;, &#123;tipe_kamar&#125;, &#123;hotel&#125;
+                  </span>
+                </div>
+                <textarea
+                  rows={3}
+                  data-no-uppercase="true"
+                  value={waCheckinReminderMessage}
+                  onChange={(e) => setWaCheckinReminderMessage(e.target.value)}
+                  className="w-full p-3 text-xs bg-[#FAF8F3] border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-sky-600/20"
+                />
+              </div>
+
+              {/* 4. Template Sambutan Check-in + Menu Kamar */}
+              <div className="p-4 rounded-2xl border border-emerald-200 bg-emerald-50/20 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
+                    <UtensilsCrossed className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>4. Template Sambutan Check-in & Tautan Menu Kamar (In-Room Dining)</span>
+                  </label>
+                  <span className="text-[10px] font-mono text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-md border border-emerald-300">
+                    Variabel: &#123;nama&#125;, &#123;kamar&#125;, &#123;link_menu_kamar&#125;, &#123;hotel&#125;
+                  </span>
+                </div>
+                <textarea
+                  rows={6}
+                  data-no-uppercase="true"
+                  value={waCheckinWelcomeMessage}
+                  onChange={(e) => setWaCheckinWelcomeMessage(e.target.value)}
+                  className="w-full p-3 text-xs bg-white border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-600/20"
+                />
+                <p className="text-[11px] text-stone-500">
+                  Variabel &#123;link_menu_kamar&#125; otomatis digantikan dengan link pemesanan makanan online sesuai kamar menginap tamu (misal: https://hims.oaklawang.com/order/room/OAK-RM107-...).
+                </p>
+                <div className="pt-2 border-t border-emerald-200/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="text-[11px] text-emerald-800 font-medium">
+                    Kirim pesan sambutan otomatis susulan ke tamu check-in hari ini yang belum menerima WhatsApp sambutan:
+                  </div>
+                  <button
+                    type="button"
+                    disabled={runningCatchup}
+                    onClick={handleCatchupCheckinWelcome}
+                    className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer shadow-2xs shrink-0"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{runningCatchup ? 'Mengirim...' : 'Kirim WA Sambutan Check-In Hari Ini'}</span>
+                  </button>
+                </div>
+                {catchupFeedback && (
+                  <div className={`p-2.5 rounded-xl text-xs ${catchupFeedback.type === 'success' ? 'bg-emerald-100/90 text-emerald-900 border border-emerald-300 font-medium' : 'bg-red-50 text-red-700 border border-red-200'}`}>
+                    {catchupFeedback.text}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
           <div className="flex justify-end pt-2">
             <button
               type="submit"
               disabled={savingSettings}
-              className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+              className="px-6 py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold rounded-xl shadow-xs flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
             >
               <Save className="w-4 h-4" />
-              <span>{savingSettings ? 'Menyimpan...' : 'Simpan Pengaturan'}</span>
+              <span>{savingSettings ? 'Menyimpan Seluruh Pengaturan...' : 'Simpan Seluruh Pengaturan'}</span>
             </button>
           </div>
         </form>

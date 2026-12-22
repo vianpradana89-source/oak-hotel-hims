@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { formatHotelBusinessDate } from './hotelDateDisplay';
 import type { ShellPropertyItem, UserProfileContext } from './shellTypes';
 import { OakLogo } from '../../design-system/OakLogo';
+import type { InRoomOrderNotificationItem } from '../doku/InRoomOrderNotificationPopup';
 
 export interface GlobalOperationsBarProps {
   activeProperty: ShellPropertyItem | null;
@@ -11,11 +12,19 @@ export interface GlobalOperationsBarProps {
   isSidebarCollapsed: boolean;
   currentUser?: UserProfileContext;
   onOpenPos?: () => void;
+  onOpenHelp?: () => void;
   onLogout?: () => void;
   propertyBranding?: {
     displayName?: string;
     logoUrl?: string | null;
   } | null;
+  searchValue?: string;
+  onSearchChange?: (value: string) => void;
+  searchMatchCount?: number | null;
+  onSearchActivate?: () => void;
+  inRoomNotifications?: InRoomOrderNotificationItem[];
+  unconfirmedOrderCount?: number;
+  onSelectInRoomNotification?: (notif: InRoomOrderNotificationItem) => void;
 }
 
 export const GlobalOperationsBar: React.FC<GlobalOperationsBarProps> = ({
@@ -31,13 +40,59 @@ export const GlobalOperationsBar: React.FC<GlobalOperationsBarProps> = ({
     avatarInitials: 'VP',
   },
   onOpenPos,
+  onOpenHelp,
   onLogout,
   propertyBranding,
+  searchValue,
+  onSearchChange,
+  searchMatchCount,
+  onSearchActivate,
+  inRoomNotifications = [],
+  unconfirmedOrderCount = 0,
+  onSelectInRoomNotification,
 }) => {
   const [currentDateTime, setCurrentDateTime] = useState(() => formatHotelBusinessDate());
-  const [searchQuery, setSearchQuery] = useState('');
-  const [showSearchNotice, setShowSearchNotice] = useState(false);
+  const [internalSearch, setInternalSearch] = useState('');
   const [showUserMenu, setShowUserMenu] = useState(false);
+  const [showNotifMenu, setShowNotifMenu] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const notifContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showNotifMenu) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (notifContainerRef.current && !notifContainerRef.current.contains(e.target as Node)) {
+        setShowNotifMenu(false);
+      }
+    };
+    window.addEventListener('mousedown', handleClickOutside);
+    return () => window.removeEventListener('mousedown', handleClickOutside);
+  }, [showNotifMenu]);
+
+  const effectiveSearch = searchValue !== undefined ? searchValue : internalSearch;
+  const handleSearchInput = (val: string) => {
+    if (onSearchChange) {
+      onSearchChange(val);
+    } else {
+      setInternalSearch(val);
+    }
+    if (val.trim() && onSearchActivate) {
+      onSearchActivate();
+    }
+  };
+
+  // Global Ctrl+K / Cmd+K shortcut to focus search bar
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   // Update clock every minute
   useEffect(() => {
@@ -87,8 +142,8 @@ export const GlobalOperationsBar: React.FC<GlobalOperationsBarProps> = ({
         </div>
       </div>
 
-      {/* Center section: Shell-level Search (Explicitly documented as unavailable / prepared) */}
-      <div className="flex-1 max-w-md mx-2 hidden md:block relative">
+      {/* Center section: Active Search Bar (BID, Nama Tamu, HP, atau Nomor Kamar) */}
+      <div className="flex-1 max-w-md mx-2 relative">
         <div className="relative flex items-center">
           <div className="absolute left-3 text-slate-400 pointer-events-none flex items-center">
             <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -96,33 +151,43 @@ export const GlobalOperationsBar: React.FC<GlobalOperationsBarProps> = ({
             </svg>
           </div>
           <input
+            ref={searchInputRef}
             type="text"
-            value={searchQuery}
-            onFocus={() => setShowSearchNotice(true)}
-            onBlur={() => setTimeout(() => setShowSearchNotice(false), 250)}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Cari tamu, BID, kamar... (Segera Hadir)"
-            className="w-full h-8 pl-8 pr-12 text-xs bg-slate-900/90 text-slate-200 placeholder:text-slate-400 rounded-lg border border-slate-700/80 focus:outline-none focus:border-amber-500/70 focus:ring-1 focus:ring-amber-500/40 transition-colors"
+            value={effectiveSearch}
+            onChange={(e) => handleSearchInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && effectiveSearch) {
+                handleSearchInput('');
+              } else if (e.key === 'Enter' && onSearchActivate) {
+                onSearchActivate();
+              }
+            }}
+            placeholder="Cari BID, nama tamu, HP, atau kamar..."
+            aria-label="Cari BID, nama tamu, HP, atau kamar"
+            className="w-full h-8 pl-8 pr-20 text-xs bg-slate-900/90 text-slate-100 placeholder:text-slate-400 rounded-lg border border-slate-700/80 focus:outline-none focus:border-emerald-500/80 focus:ring-1 focus:ring-emerald-500/40 transition-colors"
           />
-          <kbd className="absolute right-2 text-[10px] font-semibold text-slate-400 bg-slate-800 px-1.5 py-0.5 rounded border border-slate-700">
-            Ctrl K
-          </kbd>
-        </div>
-
-        {/* Informative notice on search boundary */}
-        {showSearchNotice && (
-          <div className="absolute top-10 left-0 right-0 bg-[#1e293b] text-slate-200 text-xs p-2.5 rounded-lg border border-slate-700 shadow-xl z-50">
-            <div className="flex items-center gap-2 text-amber-400 font-semibold mb-1">
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-              </svg>
-              Pencarian Global Terpadu (Segera Hadir)
+          {effectiveSearch ? (
+            <div className="absolute right-2 flex items-center gap-1">
+              {typeof searchMatchCount === 'number' && (
+                <span className="text-[10px] font-bold text-emerald-300 bg-emerald-950/80 border border-emerald-700/60 px-1.5 py-0.5 rounded">
+                  {searchMatchCount} cocok
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => handleSearchInput('')}
+                title="Bersihkan pencarian"
+                className="text-slate-400 hover:text-white px-1 py-0.5 rounded cursor-pointer text-xs leading-none"
+              >
+                ×
+              </button>
             </div>
-            <p className="text-[11px] text-slate-300">
-              Pengindeksan global untuk pencarian lintas tamu, booking ID, nomor kamar, dan nomor HP sedang disiapkan pada backend.
-            </p>
-          </div>
-        )}
+          ) : (
+            <kbd className="absolute right-2 text-[10px] font-semibold text-slate-400 bg-slate-800 px-1.5 py-0.5 rounded border border-slate-700 pointer-events-none">
+              Ctrl K
+            </kbd>
+          )}
+        </div>
       </div>
 
       {/* Right section: Property Switcher, POS quick link, Notifications, User profile */}
@@ -168,18 +233,162 @@ export const GlobalOperationsBar: React.FC<GlobalOperationsBarProps> = ({
           </button>
         )}
 
-        {/* Notification Bell */}
-        <button
-          type="button"
-          className="relative p-1.5 text-slate-300 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
-          title="Notifikasi & Perhatian"
-          aria-label="Notifications"
-        >
-          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
-          </svg>
-          <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400" />
-        </button>
+        {/* Help Center Button */}
+        {onOpenHelp && (
+          <button
+            type="button"
+            onClick={onOpenHelp}
+            className="relative p-1.5 text-slate-300 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+            title="Pusat Bantuan & Panduan Pengguna"
+            aria-label="Pusat Bantuan"
+          >
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+          </button>
+        )}
+
+        {/* Notification Bell & Riwayat Pesanan Makanan Kamar */}
+        <div className="relative" ref={notifContainerRef}>
+          <button
+            type="button"
+            onClick={() => {
+              setShowNotifMenu((prev) => !prev);
+              setShowUserMenu(false);
+            }}
+            className="relative p-1.5 text-slate-300 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+            title="Riwayat & Notifikasi Pesanan Makanan Kamar"
+            aria-label="Notifications"
+          >
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
+            </svg>
+            {(() => {
+              const activeCount = inRoomNotifications.filter((n) => !n.delivered_at).length;
+              if (activeCount > 0) {
+                return (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-[#131b24] text-[10px] font-extrabold flex items-center justify-center shadow">
+                    {activeCount}
+                  </span>
+                );
+              }
+              if (inRoomNotifications.length > 0) {
+                return <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-emerald-400" />;
+              }
+              return null;
+            })()}
+          </button>
+
+          {showNotifMenu && (
+            <div
+              className="absolute right-0 mt-2 w-80 sm:w-96 bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden text-slate-800 z-50 animate-in fade-in-0 duration-150"
+              data-no-uppercase="true"
+            >
+              <div className="bg-[#143527] text-white px-4 py-3 flex items-center justify-between border-b border-[#c5a880]/60">
+                <div>
+                  <div className="text-xs font-extrabold tracking-wide">
+                    Riwayat Pesanan Hari Ini
+                  </div>
+                  <div className="text-[11px] text-[#ebd5b3]">
+                    Klik untuk detail / konfirmasi antar (Reset 00:01 WIB)
+                  </div>
+                </div>
+                {unconfirmedOrderCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-400 text-[#143527] text-[10px] font-extrabold">
+                    {unconfirmedOrderCount} Baru
+                  </span>
+                )}
+              </div>
+
+              <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                {inRoomNotifications.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500">
+                    Belum ada transaksi pesanan hari ini.
+                  </div>
+                ) : (
+                  inRoomNotifications.map((item) => {
+                    const isConfirmed = Boolean(item.confirmed_at);
+                    const isDelivered = Boolean(item.delivered_at);
+                    const timeStr = item.paid_at
+                      ? new Date(item.paid_at).toLocaleString('id-ID', {
+                          timeZone: 'Asia/Jakarta',
+                          day: '2-digit',
+                          month: 'short',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : '';
+                    return (
+                      <button
+                        key={item.doku_tx_id}
+                        type="button"
+                        onClick={() => {
+                          setShowNotifMenu(false);
+                          if (onSelectInRoomNotification) {
+                            onSelectInRoomNotification(item);
+                          }
+                        }}
+                        className={`w-full text-left px-4 py-3 hover:bg-[#faf8f2] transition flex items-start justify-between gap-3 cursor-pointer ${
+                          !isConfirmed
+                            ? 'bg-amber-50/60'
+                            : !isDelivered
+                            ? 'bg-sky-50/40'
+                            : 'bg-white'
+                        }`}
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-extrabold text-[#143527]">
+                              {item.table_number
+                                ? (/^meja\s+/i.test(item.table_number.trim()) ? item.table_number : `Meja ${item.table_number}`)
+                                : `Kamar ${item.room_number}`}
+                            </span>
+                            <span className="text-slate-300">•</span>
+                            <span className="font-mono text-[11px] font-bold text-slate-700">
+                              {item.pos_display_ref}
+                            </span>
+                          </div>
+                          <div className="text-xs font-semibold text-slate-800 truncate">
+                            {item.guest_name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate">
+                            {(item.items || []).map((i) => `${i.quantity}x ${i.name}`).join(', ') || 'Pesanan Makanan'}
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0 space-y-1">
+                          <div className="text-xs font-extrabold text-[#143527]">
+                            Rp {Math.round(Number(item.amount || 0)).toLocaleString('id-ID')}
+                          </div>
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                              isDelivered
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : item.payment_status === 'WAITING_CASHIER' && !isConfirmed
+                                ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                : isConfirmed
+                                ? 'bg-sky-100 text-sky-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {isDelivered
+                              ? '✓ Sudah Diantar'
+                              : item.payment_status === 'WAITING_CASHIER' && !isConfirmed
+                              ? '🟡 Menunggu Kasir'
+                              : isConfirmed
+                              ? 'Sedang Disiapkan'
+                              : 'Perlu Konfirmasi'}
+                          </span>
+                          <div className="text-[10px] text-slate-400">{timeStr}</div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         {/* User Profile Context & Popup */}
         <div className="relative">

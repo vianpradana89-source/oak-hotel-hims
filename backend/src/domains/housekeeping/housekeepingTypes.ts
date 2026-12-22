@@ -112,6 +112,10 @@ export interface HousekeepingTaskRecord {
   archived_at?: string | null;
   archived_by?: string | null;
   archive_reason?: string | null;
+  cleaned_by_name?: string | null;
+  inspected_by_name?: string | null;
+  last_cleaned_at?: string | null;
+  last_inspected_at?: string | null;
   created_at: string;
   updated_at: string;
 
@@ -178,6 +182,7 @@ export interface ChecklistTemplateItem {
   requires_photo: boolean;
   is_active: boolean;
   is_archived?: boolean;
+  applicable_room_type_ids?: number[] | null;
   created_at: string;
   updated_at?: string;
 }
@@ -212,6 +217,7 @@ export interface PropertyHousekeepingSettings {
   default_checkout_inspection_template_code?: string;
   default_final_inspection_template_code?: string;
   housekeeping_category_bulk_check_enabled?: boolean;
+  alarm_repeat_mode?: string;
   created_at: string;
   updated_at: string;
 }
@@ -375,6 +381,7 @@ export interface CreateChecklistTemplateItemPayload {
   requires_note?: boolean;
   requires_photo?: boolean;
   is_active?: boolean;
+  applicable_room_type_ids?: number[] | null;
 }
 
 export interface UpdateChecklistTemplateItemPayload {
@@ -388,4 +395,5 @@ export interface UpdateChecklistTemplateItemPayload {
   requires_photo?: boolean;
   is_active?: boolean;
   is_archived?: boolean;
+  applicable_room_type_ids?: number[] | null;
 }

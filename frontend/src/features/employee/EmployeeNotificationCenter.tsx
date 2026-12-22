@@ -1,36 +1,14 @@
 import React, { useState, useEffect } from 'react';
+import {
+  Bell,
+  AlertTriangle,
+  Clock,
+  Info,
+  ShieldAlert,
+  RefreshCw,
+} from 'lucide-react';
 import { authenticatedFetch } from '../../lib/authenticatedFetch';
-
-const Bell = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
-  </svg>
-);
-const AlertTriangle = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-  </svg>
-);
-const Clock = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-  </svg>
-);
-const Info = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-  </svg>
-);
-const ShieldAlert = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-  </svg>
-);
-const RefreshCw = ({ className = "w-5 h-5" }: { className?: string }) => (
-  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-  </svg>
-);
+import { triggerUrgentMobileNotification, updateMobileAppBadge } from './mobileAlarmAndBadge';
 
 interface NotificationItem {
   id: string;
@@ -82,21 +60,37 @@ export const EmployeeNotificationCenter: React.FC<EmployeeNotificationCenterProp
           });
         });
 
-        // Check for urgent dirty rooms
+        // Check for urgent dirty rooms & FO Periksa Kamar pings
         const urgentDirty = tasks.filter(
-          (t: any) => (t.priority === 'URGENT' || t.priority === 'HIGH') && t.status === 'ASSIGNED' && !t.is_archived
+          (t: any) =>
+            (t.priority === 'CRITICAL' || t.priority === 'URGENT' || t.priority === 'HIGH' || String(t.title || '').includes('[FO MENUNGGU CHECK-IN]')) &&
+            t.status !== 'DONE' &&
+            t.status !== 'VERIFIED' &&
+            t.status !== 'CANCELLED' &&
+            t.task_type !== 'CHECKOUT_ROOM_CHECK' &&
+            !t.is_archived
         );
         urgentDirty.forEach((t: any) => {
+          const isFoPing = String(t.title || '').includes('[FO MENUNGGU CHECK-IN]');
           items.push({
             id: `task-${t.id}`,
             type: 'TASK_ASSIGNED',
-            title: `Tugas Prioritas Tinggi: Kamar ${t.room_number || ''}`,
-            message: `Kamar ${t.room_number || ''} (${t.room_type_name || ''}) ditugaskan dengan prioritas tinggi.`,
-            timestamp: t.created_at,
+            title: isFoPing
+              ? `⚡ FO Periksa Kamar ${t.room_number || ''} (Tamu Check-in)`
+              : `Tugas Prioritas Tinggi: Kamar ${t.room_number || ''}`,
+            message: isFoPing
+              ? `Front Office meminta percepatan kesiapan Kamar ${t.room_number || ''} untuk tamu check-in sekarang.`
+              : `Kamar ${t.room_number || ''} (${t.room_type_name || ''}) ditugaskan dengan prioritas tinggi.`,
+            timestamp: t.updated_at || t.created_at,
             read: false,
             priority: 'URGENT'
           });
         });
+
+        const activeCount = tasks.filter(
+          (t: any) => !t.is_archived && ['ASSIGNED', 'ACKNOWLEDGED', 'IN_PROGRESS'].includes(t.status)
+        ).length;
+        updateMobileAppBadge(activeCount);
 
         // Add welcome / status notification
         items.push({
@@ -134,6 +128,19 @@ export const EmployeeNotificationCenter: React.FC<EmployeeNotificationCenterProp
           <p className="text-xs text-white/60">Pemberitahuan tugas & permintaan operasional</p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              void triggerUrgentMobileNotification({
+                title: '🔔 Tes Alarm & Notifikasi OAK Lawang',
+                body: 'Suara alarm, getar, dan angka badge ikon aplikasi sudah aktif di HP Anda.',
+                tag: 'oak-test-alarm'
+              });
+            }}
+            className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-200 hover:bg-amber-500/30 text-[11px] font-bold cursor-pointer"
+          >
+            🔊 Tes Alarm
+          </button>
           <button
             type="button"
             onClick={loadNotifications}

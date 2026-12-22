@@ -184,6 +184,7 @@ export interface BulkRateOverrideDto {
   end_date: string;
   override_rate: number;
   days_of_week?: number[] | null;
+  excluded_dates?: string[] | null;
   reason?: string | null;
   preview_token?: string;
 }
@@ -209,8 +210,49 @@ export interface BulkRateOverridePreviewResult {
   property_id: number;
   affected_dates_count: number;
   replacements_count: number;
+  excluded_dates_count?: number;
   preview_token: string;
   breakdown: BulkRateOverridePreviewItem[];
+}
+
+export interface RateInventoryMatrixDayHeader {
+  date: string;
+  day_of_week: number;
+  day_name: string;
+}
+
+export interface RateInventoryMatrixRoomTypeGroup {
+  room_type_id: number;
+  code: string;
+  name: string;
+  display_order: number;
+  room_category_id: number | null;
+  room_category_name: string | null;
+  total_active_rooms: number;
+  availability_by_date: Record<string, number>;
+  rate_plans: Array<{
+    rate_plan: RatePlan;
+    days: Record<string, RateCalendarDay>;
+  }>;
+}
+
+export interface RateInventoryMatrixResponse {
+  property_id: number;
+  start_date: string;
+  end_date: string;
+  dates: RateInventoryMatrixDayHeader[];
+  room_types: RateInventoryMatrixRoomTypeGroup[];
+}
+
+export interface BatchInlineRateUpdateItem {
+  rate_plan_id: number;
+  date: string;
+  override_rate: number | null;
+  reason?: string | null;
+}
+
+export interface BatchInlineRateUpdateDto {
+  changes: BatchInlineRateUpdateItem[];
 }
 
 export interface RateCalendarDay {

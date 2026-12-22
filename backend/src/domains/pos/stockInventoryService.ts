@@ -7,6 +7,7 @@ import {
   parseCanonicalQuantityInput,
   convertPackagingToBaseQuantity,
 } from './productUnitsAndLocations';
+import { convertRecipeQtyToMasterUnit } from './posFoodCostService';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types & Interfaces
@@ -429,13 +430,10 @@ export async function recordOpeningBalance(
       );
     }
 
-    const baseUnitCode = product.canonical_base_unit_code || product.base_unit;
-    if (!baseUnitCode) {
-      throw Object.assign(
-        new Error(`Produk "${product.name}" belum memiliki satuan dasar yang terdefinisi`),
-        { statusCode: 400, code: 'PRODUCT_BASE_UNIT_NOT_CONFIGURED' }
-      );
-    }
+    const baseUnitCode =
+      String(product.canonical_base_unit_code || product.base_unit || 'PCS')
+        .trim()
+        .toUpperCase() || 'PCS';
 
     // ── Validasi Lokasi Stok ──
     const locRes = await client.query(
@@ -2758,6 +2756,7 @@ export interface RecordStockAdjustmentParams {
   location_id: number;
   adjustment_type: StockAdjustmentType;
   reason_code: StockAdjustmentReasonCode;
+  reason_label?: string | null;
   quantity: string | number;
   packaging_id?: number | null;
   operation_key: string;
@@ -3042,10 +3041,14 @@ export async function recordStockAdjustment(
   }
   const adjustmentType: StockAdjustmentType = rawType;
 
-  if (!STOCK_ADJUSTMENT_REASON_CODES.includes(rawReason as any)) {
+  const cleanedReason = rawReason
+    .replace(/[^A-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '');
+  if (!cleanedReason || cleanedReason.length > 60) {
     throw Object.assign(
       new Error(
-        `Alasan penyesuaian tidak valid: "${params.reason_code}". Pilihan yang diperbolehkan: ${STOCK_ADJUSTMENT_REASON_CODES.join(', ')}`
+        `Alasan penyesuaian tidak valid: "${params.reason_code}". Kode alasan wajib diisi (maks. 60 karakter).`
       ),
       {
         statusCode: 400,
@@ -3053,7 +3056,11 @@ export async function recordStockAdjustment(
       }
     );
   }
-  const reasonCode = rawReason;
+  const reasonCode = cleanedReason;
+  const reasonLabel =
+    params.reason_label !== undefined && params.reason_label !== null && String(params.reason_label).trim() !== ''
+      ? String(params.reason_label).trim().slice(0, 120)
+      : null;
 
   const isPool = typeof clientOrPool.connect === 'function';
   const client: PoolClient = isPool ? await clientOrPool.connect() : clientOrPool;
@@ -3087,13 +3094,10 @@ export async function recordStockAdjustment(
       );
     }
 
-    const baseUnitCode = product.canonical_base_unit_code || product.base_unit;
-    if (!baseUnitCode) {
-      throw Object.assign(
-        new Error(`Produk "${product.name}" belum memiliki satuan dasar yang terdefinisi`),
-        { statusCode: 400, code: 'PRODUCT_BASE_UNIT_NOT_CONFIGURED' }
-      );
-    }
+    const baseUnitCode =
+      String(product.canonical_base_unit_code || product.base_unit || 'PCS')
+        .trim()
+        .toUpperCase() || 'PCS';
 
     // ── Guard 2: Validasi lokasi ──
     const locRes = await client.query(
@@ -3294,6 +3298,7 @@ export async function recordStockAdjustment(
     const metadataPayload = {
       adjustment_type: adjustmentType,
       reason_code: reasonCode,
+      ...(reasonLabel ? { reason_label: reasonLabel } : {}),
       packaging_id: packagingId,
       original_quantity: String(params.quantity).trim(),
     };
@@ -3670,7 +3675,10 @@ export async function recordStockOpname(
         );
       }
 
-      const baseUnitCode = product.canonical_base_unit_code || product.base_unit;
+      const baseUnitCode =
+        String(product.canonical_base_unit_code || product.base_unit || 'PCS')
+          .trim()
+          .toUpperCase() || 'PCS';
 
       // Konversi kuantitas fisik (R-06 jika via kemasan)
       let physicalBaseQtyStr: string;
@@ -4109,7 +4117,10 @@ export async function recordStockTransfer(
         );
       }
 
-      const baseUnitCode = product.canonical_base_unit_code || product.base_unit;
+      const baseUnitCode =
+        String(product.canonical_base_unit_code || product.base_unit || 'PCS')
+          .trim()
+          .toUpperCase() || 'PCS';
 
       let baseQtyStr: string;
       let packagingId: number | null = null;
@@ -4719,6 +4730,7 @@ export function createStockAdjustmentHandler(deps: StockInventoryDeps) {
         location_id: Number(req.body?.location_id),
         adjustment_type: req.body?.adjustment_type,
         reason_code: req.body?.reason_code,
+        reason_label: req.body?.reason_label,
         quantity: req.body?.quantity,
         packaging_id: req.body?.packaging_id,
         operation_key: opKey,
@@ -4737,6 +4749,123 @@ export function createStockAdjustmentHandler(deps: StockInventoryDeps) {
         status: 'ERROR',
         code: err?.code || 'INTERNAL_ERROR',
         message: err?.message || 'Gagal mencatat penyesuaian stok',
+      });
+    }
+  };
+}
+
+export const DEFAULT_STOCK_ADJUSTMENT_REASONS_LIST = [
+  { code: 'RUSAK', label: 'Barang Rusak / Pecah / Cacat' },
+  { code: 'HILANG', label: 'Selisih / Barang Hilang' },
+  { code: 'KADALUARSA', label: 'Kadaluarsa / Expired' },
+  { code: 'PEMAKAIAN_INTERNAL', label: 'Pemakaian Internal / Operasional Hotel' },
+  { code: 'KOREKSI_ADMIN', label: 'Koreksi Administrasi / Kesalahan Input' },
+  { code: 'SAMPLE', label: 'Sample / Uji Coba' },
+];
+
+let stockAdjustmentReasonsTableEnsured = false;
+async function ensureStockAdjustmentReasonsTable(pool: Pool | any): Promise<void> {
+  if (stockAdjustmentReasonsTableEnsured) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS stock_adjustment_reasons (
+      property_id INTEGER PRIMARY KEY REFERENCES properties(id) ON DELETE CASCADE,
+      reasons_json JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  stockAdjustmentReasonsTableEnsured = true;
+}
+
+export function createStockAdjustmentReasonsGetHandler(deps: StockInventoryDeps) {
+  return async function handleGetStockAdjustmentReasons(req: Request, res: Response) {
+    try {
+      const propertyId = Number(req.query?.property_id ?? req.body?.property_id);
+      if (!Number.isInteger(propertyId) || propertyId <= 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'VALIDATION_ERROR',
+          message: 'property_id wajib berupa bilangan bulat positif',
+        });
+      }
+      await invokeAssertPropertyScope(deps.assertPropertyScope, req, res, propertyId);
+      if (res.headersSent) return;
+
+      await ensureStockAdjustmentReasonsTable(deps.pool);
+      const r = await deps.pool.query(
+        `SELECT reasons_json FROM stock_adjustment_reasons WHERE property_id = $1`,
+        [propertyId]
+      );
+      let reasons = DEFAULT_STOCK_ADJUSTMENT_REASONS_LIST;
+      if (r.rows.length > 0 && Array.isArray(r.rows[0].reasons_json) && r.rows[0].reasons_json.length > 0) {
+        reasons = r.rows[0].reasons_json;
+      }
+      return res.json({ status: 'OK', data: reasons });
+    } catch (err: any) {
+      const statusCode = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      return res.status(statusCode).json({
+        status: 'ERROR',
+        code: err?.code || 'INTERNAL_ERROR',
+        message: err?.message || 'Gagal memuat daftar alasan penyesuaian stok',
+      });
+    }
+  };
+}
+
+export function createStockAdjustmentReasonsSaveHandler(deps: StockInventoryDeps) {
+  return async function handleSaveStockAdjustmentReasons(req: Request, res: Response) {
+    try {
+      const propertyId = Number(req.body?.property_id ?? req.query?.property_id);
+      if (!Number.isInteger(propertyId) || propertyId <= 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'VALIDATION_ERROR',
+          message: 'property_id wajib berupa bilangan bulat positif',
+        });
+      }
+      await invokeAssertPropertyScope(deps.assertPropertyScope, req, res, propertyId);
+      if (res.headersSent) return;
+
+      const rawList = Array.isArray(req.body?.reasons) ? req.body.reasons : [];
+      const seenCodes = new Set<string>();
+      const cleaned: Array<{ code: string; label: string }> = [];
+      for (const item of rawList) {
+        const rawCode = String(item?.code || '')
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9_-]/g, '_')
+          .replace(/_+/g, '_')
+          .replace(/^_|_$/g, '')
+          .slice(0, 50);
+        const rawLabel = String(item?.label || '').trim().slice(0, 120);
+        if (!rawCode || !rawLabel) continue;
+        if (seenCodes.has(rawCode)) continue;
+        seenCodes.add(rawCode);
+        cleaned.push({ code: rawCode, label: rawLabel });
+      }
+      if (cleaned.length === 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'VALIDATION_ERROR',
+          message: 'Minimal harus terdapat 1 alasan penyesuaian stok yang aktif.',
+        });
+      }
+
+      await ensureStockAdjustmentReasonsTable(deps.pool);
+      await deps.pool.query(
+        `INSERT INTO stock_adjustment_reasons (property_id, reasons_json, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (property_id)
+         DO UPDATE SET reasons_json = EXCLUDED.reasons_json, updated_at = NOW()`,
+        [propertyId, JSON.stringify(cleaned)]
+      );
+
+      return res.json({ status: 'OK', data: cleaned });
+    } catch (err: any) {
+      const statusCode = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      return res.status(statusCode).json({
+        status: 'ERROR',
+        code: err?.code || 'INTERNAL_ERROR',
+        message: err?.message || 'Gagal menyimpan daftar alasan penyesuaian stok',
       });
     }
   };
@@ -5129,6 +5258,9 @@ export interface InventoryValuationItem {
   location_type: string;
   storage_sublocation?: string | null;
   base_unit_code: string;
+  default_packaging_code?: string | null;
+  default_packaging_label?: string | null;
+  default_packaging_factor?: string | null;
   quantity: string;
   unit_cost: string | null;
   last_unit_cost?: string | null;
@@ -5461,7 +5593,7 @@ export async function getStockLedgerCard(
       in_quantity: delta > 0 ? delta.toFixed(3) : '0.000',
       out_quantity: delta < 0 ? Math.abs(delta).toFixed(3) : '0.000',
       running_balance: runningNum.toFixed(3),
-      base_unit_code: row.base_unit_code,
+      base_unit_code: product.canonical_base_unit_code || product.base_unit || row.base_unit_code || 'PCS',
       packaging_id: row.packaging_id ? Number(row.packaging_id) : null,
       packaging_code: row.packaging_code ?? null,
       packaging_label: row.packaging_label ?? null,
@@ -5526,10 +5658,28 @@ export async function getStockLedgerCard(
  * Menghitung kuantitas stok per lokasi, biaya rata-rata persediaan (moving average cost) per satuan dasar,
  * dan total nilai valuasi persediaan. Tidak menggunakan harga jual sebagai fallback biaya persediaan.
  */
+let stockPerfIndexesInitialized = false;
+
+async function ensureStockMovementPerformanceIndexes(pool: Pool | PoolClient): Promise<void> {
+  if (stockPerfIndexesInitialized) return;
+  try {
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_stock_movements_prop_prod_created
+        ON stock_movements (property_id, product_id, created_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_stock_movements_prop_prod_loc_created
+        ON stock_movements (property_id, product_id, location_id, created_at ASC, id ASC);
+    `);
+    stockPerfIndexesInitialized = true;
+  } catch {
+    // Non-fatal if concurrent DDL or read-only replica
+  }
+}
+
 export async function getInventoryValuationReport(
   pool: Pool,
   params: InventoryValuationFilterParams
 ): Promise<InventoryValuationReportResult> {
+  await ensureStockMovementPerformanceIndexes(pool);
   const propertyId = Number(params.property_id);
   if (!Number.isInteger(propertyId) || propertyId <= 0) {
     throw Object.assign(new Error('property_id wajib berupa bilangan bulat positif'), {
@@ -5576,6 +5726,28 @@ export async function getInventoryValuationReport(
   }
 
   const queryStr = `
+    WITH recent_in_movements AS (
+      SELECT
+        sm.product_id,
+        sm.unit_cost,
+        ROW_NUMBER() OVER (PARTITION BY sm.product_id ORDER BY sm.created_at DESC, sm.id DESC) AS rn
+      FROM stock_movements sm
+      JOIN stock_operations so ON so.id = sm.operation_id
+      WHERE sm.property_id = $1
+        AND sm.quantity_delta > 0
+        AND sm.unit_cost IS NOT NULL
+        AND sm.unit_cost > 0
+        AND so.operation_type IN ('OPENING_BALANCE', 'PURCHASE_RECEIPT', 'STOCK_ADJUSTMENT')
+    ),
+    product_in_costs AS (
+      SELECT
+        product_id,
+        MAX(unit_cost) FILTER (WHERE rn = 1) AS last_in_cost,
+        MAX(unit_cost) FILTER (WHERE rn = 2) AS prev_in_cost
+      FROM recent_in_movements
+      WHERE rn <= 2
+      GROUP BY product_id
+    )
     SELECT
       sb.id AS balance_id,
       sb.property_id,
@@ -5676,40 +5848,25 @@ export async function getInventoryValuationReport(
         ) THEN pmi.average_cost
         ELSE NULL
       END AS unit_cost,
-      COALESCE(
-        (
-          SELECT sm_last.unit_cost
-            FROM stock_movements sm_last
-            JOIN stock_operations so_last ON so_last.id = sm_last.operation_id
-           WHERE sm_last.property_id = sb.property_id
-             AND sm_last.product_id = sb.product_id
-             AND sm_last.quantity_delta > 0
-             AND sm_last.unit_cost IS NOT NULL
-             AND sm_last.unit_cost > 0
-             AND so_last.operation_type IN ('OPENING_BALANCE', 'PURCHASE_RECEIPT', 'STOCK_ADJUSTMENT')
-           ORDER BY sm_last.created_at DESC, sm_last.id DESC
-           LIMIT 1
-        ),
-        NULLIF(pmi.last_cost, 0)
-      ) AS last_unit_cost,
-      (
-        SELECT sm_prev_in.unit_cost
-          FROM stock_movements sm_prev_in
-          JOIN stock_operations so_prev_in ON so_prev_in.id = sm_prev_in.operation_id
-         WHERE sm_prev_in.property_id = sb.property_id
-           AND sm_prev_in.product_id = sb.product_id
-           AND sm_prev_in.quantity_delta > 0
-           AND sm_prev_in.unit_cost IS NOT NULL
-           AND sm_prev_in.unit_cost > 0
-           AND so_prev_in.operation_type IN ('OPENING_BALANCE', 'PURCHASE_RECEIPT', 'STOCK_ADJUSTMENT')
-         ORDER BY sm_prev_in.created_at DESC, sm_prev_in.id DESC
-         OFFSET 1
-         LIMIT 1
-      ) AS prev_unit_cost
+      COALESCE(pic.last_in_cost, NULLIF(pmi.last_cost, 0)) AS last_unit_cost,
+      pic.prev_in_cost AS prev_unit_cost,
+      ppc_def.packaging_code AS default_packaging_code,
+      ppc_def.packaging_label AS default_packaging_label,
+      ppc_def.to_base_factor AS default_packaging_factor
     FROM stock_balances sb
     JOIN pos_menu_items pmi ON pmi.id = sb.product_id AND pmi.property_id = sb.property_id
     JOIN stock_locations sl ON sl.id = sb.location_id AND sl.property_id = sb.property_id
     LEFT JOIN pos_menu_categories pc ON pc.id = pmi.category_id AND pc.property_id = sb.property_id
+    LEFT JOIN product_in_costs pic ON pic.product_id = sb.product_id
+    LEFT JOIN LATERAL (
+      SELECT ppc.packaging_code, ppc.packaging_label, ppc.to_base_factor
+        FROM product_packaging_conversions ppc
+       WHERE ppc.property_id = sb.property_id
+         AND ppc.menu_item_id = sb.product_id
+         AND ppc.is_active = TRUE
+       ORDER BY ppc.is_default_purchase DESC, ppc.id ASC
+       LIMIT 1
+    ) ppc_def ON TRUE
     WHERE ${conditions.join(' AND ')}
     ORDER BY sl.code ASC, pmi.name ASC
   `;
@@ -5780,6 +5937,12 @@ export async function getInventoryValuationReport(
       location_type: row.location_type,
       storage_sublocation: row.storage_sublocation ?? null,
       base_unit_code: row.base_unit_code,
+      default_packaging_code: row.default_packaging_code ?? null,
+      default_packaging_label: row.default_packaging_label ?? null,
+      default_packaging_factor:
+        row.default_packaging_factor !== null && row.default_packaging_factor !== undefined
+          ? String(row.default_packaging_factor)
+          : null,
       quantity: qty.toFixed(3),
       unit_cost: unitCostStr,
       last_unit_cost: lastCostNum !== null ? lastCostNum.toFixed(2) : null,
@@ -6565,7 +6728,9 @@ export function resolveGlobalMovementOperationDisplay(params: {
     operationLabel = 'Penyesuaian Stok';
     if (meta.reason_code) {
       reasonCode = String(meta.reason_code).trim().toUpperCase();
-      reasonLabel = STOCK_ADJUSTMENT_REASON_LABELS[reasonCode] || reasonCode;
+      reasonLabel = meta.reason_label
+        ? `${reasonCode} — ${String(meta.reason_label).trim()}`
+        : STOCK_ADJUSTMENT_REASON_LABELS[reasonCode] || reasonCode;
     }
   } else if (opType === 'POS_SALE') {
     operationLabel = 'Penjualan POS';
@@ -6575,8 +6740,12 @@ export function resolveGlobalMovementOperationDisplay(params: {
       referenceNo = `POS Order #${meta.pos_order_id}`;
     }
   } else if (opType === 'ROOM_MINIBAR_POSTING') {
-    operationLabel = 'Minibar Kamar';
-    if (meta.reservation_id) {
+    operationLabel = meta.is_complimentary ? 'Complimentary Kamar (HKP)' : 'Minibar Kamar';
+    if (meta.room_number && meta.reservation_id) {
+      referenceNo = `Kamar ${meta.room_number} (Res #${meta.reservation_id})`;
+    } else if (meta.room_number) {
+      referenceNo = `Kamar ${meta.room_number}`;
+    } else if (meta.reservation_id) {
       referenceNo = `Reservasi #${meta.reservation_id}`;
     }
   }
@@ -6657,6 +6826,7 @@ export async function getGlobalStockMovements(
   pool: Pool,
   params: GlobalStockMovementsFilterParams
 ): Promise<GlobalStockMovementsReportResult> {
+  await ensureStockMovementPerformanceIndexes(pool);
   const propertyId = Number(params.property_id);
   if (!Number.isInteger(propertyId) || propertyId <= 0) {
     throw Object.assign(new Error('property_id wajib berupa bilangan bulat positif'), {
@@ -6960,7 +7130,7 @@ export async function getGlobalStockMovements(
           sm.created_at,
           TO_CHAR(sm.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS movement_date_wib,
           TO_CHAR(sm.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI:SS') AS movement_time_wib,
-          COALESCE(NULLIF(TRIM(sm.base_unit_code), ''), pmi.canonical_base_unit_code, pmi.base_unit, 'PCS') AS base_unit_code,
+          COALESCE(NULLIF(TRIM(pmi.canonical_base_unit_code), ''), NULLIF(TRIM(pmi.base_unit), ''), NULLIF(TRIM(sm.base_unit_code), ''), 'PCS') AS base_unit_code,
           sm.packaging_id,
           sm.packaging_code,
           sm.packaging_label,
@@ -7509,10 +7679,15 @@ export async function deductStockForPosSale(
   // 2. Ambil baris pesanan
   const itemsRes = await client.query(
     `SELECT poi.id, poi.menu_item_id, poi.quantity,
-            pmi.name, pmi.track_stock, pmi.track_inventory,
-            pmi.base_unit, pmi.canonical_base_unit_code
+            pmi.name, pmi.item_code, pmi.track_stock, pmi.track_inventory,
+            COALESCE(pmi.is_recipe_active, TRUE) AS is_recipe_active,
+            pmi.base_unit, pmi.canonical_base_unit_code,
+            pmi.default_location_id,
+            pmc.name AS category_name,
+            pmc.default_location_id AS category_default_location_id
        FROM pos_order_items poi
        JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id
+       LEFT JOIN pos_menu_categories pmc ON pmc.id = pmi.category_id
       WHERE poi.order_id = $1
       ORDER BY poi.id ASC`,
     [orderId]
@@ -7534,23 +7709,34 @@ export async function deductStockForPosSale(
     ingredient_product_id: number;
     recipe_quantity: number;
     ingredient_name: string;
+    ingredient_item_code: string | null;
+    ingredient_default_location_id: number | null;
+    ingredient_category_name: string | null;
+    ingredient_category_default_location_id: number | null;
     ingredient_track_stock: boolean;
     ingredient_track_inventory: boolean;
     ingredient_base_unit: string | null;
     ingredient_canonical_unit: string | null;
     uom_code: string | null;
+    recipe_notes: string | null;
   }>>();
 
   if (menuItemIds.length > 0) {
     const recRes = await client.query(
       `SELECT r.id AS recipe_id, r.product_id, r.ingredient_product_id, r.quantity AS recipe_quantity,
-              r.uom_id, i.name AS ingredient_name, i.track_stock AS ingredient_track_stock,
+              r.uom_id, r.notes AS recipe_notes,
+              i.name AS ingredient_name, i.item_code AS ingredient_item_code,
+              i.default_location_id AS ingredient_default_location_id,
+              i.track_stock AS ingredient_track_stock,
               i.track_inventory AS ingredient_track_inventory,
               i.base_unit AS ingredient_base_unit,
               i.canonical_base_unit_code AS ingredient_canonical_unit,
+              ic.name AS ingredient_category_name,
+              ic.default_location_id AS ingredient_category_default_location_id,
               u.code AS uom_code
          FROM pos_product_recipes r
          JOIN pos_menu_items i ON i.id = r.ingredient_product_id
+         LEFT JOIN pos_menu_categories ic ON ic.id = i.category_id
          LEFT JOIN pos_product_uoms u ON u.id = r.uom_id
         WHERE r.property_id = $1 AND r.product_id = ANY($2::int[])
         ORDER BY r.id ASC`,
@@ -7568,11 +7754,16 @@ export async function deductStockForPosSale(
         ingredient_product_id: Number(r.ingredient_product_id),
         recipe_quantity: parseFloat(r.recipe_quantity),
         ingredient_name: r.ingredient_name,
+        ingredient_item_code: r.ingredient_item_code || null,
+        ingredient_default_location_id: r.ingredient_default_location_id ? Number(r.ingredient_default_location_id) : null,
+        ingredient_category_name: r.ingredient_category_name || null,
+        ingredient_category_default_location_id: r.ingredient_category_default_location_id ? Number(r.ingredient_category_default_location_id) : null,
         ingredient_track_stock: Boolean(r.ingredient_track_stock),
         ingredient_track_inventory: Boolean(r.ingredient_track_inventory),
         ingredient_base_unit: r.ingredient_base_unit,
         ingredient_canonical_unit: r.ingredient_canonical_unit,
         uom_code: r.uom_code,
+        recipe_notes: r.recipe_notes || null,
       });
     }
   }
@@ -7588,6 +7779,13 @@ export async function deductStockForPosSale(
     base_unit_code: string;
     is_ingredient: boolean;
     source_notes: string[];
+    item_code: string | null;
+    default_location_id: number | null;
+    category_name: string | null;
+    category_default_location_id: number | null;
+    parent_item_code: string | null;
+    parent_category_name: string | null;
+    parent_default_location_id: number | null;
   }>();
 
   let skippedNonTracked = 0;
@@ -7596,14 +7794,25 @@ export async function deductStockForPosSale(
     const pId = Number(item.menu_item_id);
     const orderQty = Number(item.quantity);
     const recipes = recipesByProduct.get(pId);
+    const isRecipeActive = item.is_recipe_active !== false;
 
-    if (recipes && recipes.length > 0) {
-      // KASUS A: BOM Resep Bahan Baku
+    if (isRecipeActive && recipes && recipes.length > 0) {
+      // KASUS A: BOM Resep Bahan Baku (konversi otomatis ML -> LITER, GRAM -> KG sesuai satuan dasar Master Barang)
       for (const ing of recipes) {
         const ingId = ing.ingredient_product_id;
-        const requiredQty = orderQty * ing.recipe_quantity;
+        const conv = convertRecipeQtyToMasterUnit({
+          quantity: ing.recipe_quantity,
+          uom_code: ing.uom_code,
+          notes: ing.recipe_notes,
+          ingredient_base_unit: ing.ingredient_base_unit,
+          ingredient_canonical_unit: ing.ingredient_canonical_unit,
+        });
+        const requiredQty = Number((orderQty * conv.converted_quantity).toFixed(6));
         const unitCode = ing.ingredient_canonical_unit || ing.ingredient_base_unit || ing.uom_code || 'PCS';
-        const note = `BOM: ${orderQty}x ${item.name} (${ing.recipe_quantity} ${unitCode}/porsi)`;
+        const recipeUomLabel = ing.uom_code || unitCode;
+        const note = conv.is_converted
+          ? `BOM: ${orderQty}x ${item.name} (${ing.recipe_quantity} ${recipeUomLabel} = ${conv.converted_quantity} ${unitCode}/porsi)`
+          : `BOM: ${orderQty}x ${item.name} (${ing.recipe_quantity} ${unitCode}/porsi)`;
 
         const existing = aggregatedMap.get(ingId);
         if (existing) {
@@ -7617,6 +7826,13 @@ export async function deductStockForPosSale(
             base_unit_code: unitCode,
             is_ingredient: true,
             source_notes: [note],
+            item_code: ing.ingredient_item_code || null,
+            default_location_id: ing.ingredient_default_location_id || null,
+            category_name: ing.ingredient_category_name || null,
+            category_default_location_id: ing.ingredient_category_default_location_id || null,
+            parent_item_code: item.item_code || null,
+            parent_category_name: item.category_name || null,
+            parent_default_location_id: item.default_location_id ? Number(item.default_location_id) : null,
           });
         }
       }
@@ -7634,6 +7850,13 @@ export async function deductStockForPosSale(
           base_unit_code: unitCode,
           is_ingredient: false,
           source_notes: [`Penjualan produk langsung`],
+          item_code: item.item_code || null,
+          default_location_id: item.default_location_id ? Number(item.default_location_id) : null,
+          category_name: item.category_name || null,
+          category_default_location_id: item.category_default_location_id ? Number(item.category_default_location_id) : null,
+          parent_item_code: null,
+          parent_category_name: null,
+          parent_default_location_id: null,
         });
       }
     } else {
@@ -7784,6 +8007,115 @@ export async function deductStockForPosSale(
     }
   }
 
+  // 4c. Muat seluruh lokasi aktif pada properti untuk smart multi-location routing (KCH / RCP / CCR)
+  const allActiveLocsRes = await client.query(
+    `SELECT id, code, name, location_type
+       FROM stock_locations
+      WHERE property_id = $1 AND is_active = TRUE
+      ORDER BY id ASC`,
+    [propertyId]
+  );
+  const activeLocById = new Map<number, { id: number; code: string; name: string; location_type: string; display: string }>();
+  let rcpLocId: number | null = null;
+  let ccrLocId: number | null = null;
+  let kchLocId: number | null = null;
+  let hkpLocId: number | null = null;
+
+  for (const r of allActiveLocsRes.rows) {
+    const idNum = Number(r.id);
+    const codeStr = String(r.code || '').trim().toUpperCase();
+    const nameStr = String(r.name || '').trim();
+    const typeStr = String(r.location_type || '').trim().toUpperCase();
+    const display = codeStr ? `${codeStr} — ${nameStr}` : nameStr || `#${idNum}`;
+    activeLocById.set(idNum, { id: idNum, code: codeStr, name: nameStr, location_type: typeStr, display });
+
+    if (codeStr === 'RCP' || (!rcpLocId && /^RECEPTION/i.test(nameStr))) {
+      rcpLocId = idNum;
+    }
+    if (codeStr === 'CCR' || (!ccrLocId && /COFFEE|COFFE/i.test(nameStr))) {
+      ccrLocId = idNum;
+    }
+    if (codeStr === 'KCH' || (!kchLocId && typeStr === 'KITCHEN')) {
+      kchLocId = idNum;
+    }
+    if (codeStr === 'HKP' || (!hkpLocId && typeStr === 'HK_PANTRY')) {
+      hkpLocId = idNum;
+    }
+  }
+
+  const resolvePreferredLocationForItem = (item: (typeof sortedItems)[number]): { locId: number; locDisplay: string } => {
+    const pickActive = (candidateId: number | null | undefined): { locId: number; locDisplay: string } | null => {
+      if (!candidateId) return null;
+      const found = activeLocById.get(Number(candidateId));
+      return found ? { locId: found.id, locDisplay: found.display } : null;
+    };
+
+    if (explicitLocationOverride && !item.is_ingredient) {
+      return { locId: targetLocationId!, locDisplay: targetLocDisplay };
+    }
+    if (
+      params.kitchenLocationId &&
+      Number.isInteger(Number(params.kitchenLocationId)) &&
+      Number(params.kitchenLocationId) > 0 &&
+      item.is_ingredient
+    ) {
+      return { locId: ingredientLocationId, locDisplay: ingredientLocDisplay };
+    }
+
+    // Prioritas 1: default_location_id eksplisit pada produk/bahan baku atau kategorinya
+    const directDef = pickActive(item.default_location_id) || pickActive(item.category_default_location_id);
+    if (directDef) return directDef;
+
+    // Prioritas 2: Prefix SKU (CCR. -> CCR, RCP. -> RCP, KCH. -> KCH)
+    const skuUpper = String(item.item_code || '').trim().toUpperCase();
+    if ((skuUpper.startsWith('CCR.') || skuUpper.startsWith('CCR-')) && ccrLocId) {
+      const picked = pickActive(ccrLocId);
+      if (picked) return picked;
+    }
+    if ((skuUpper.startsWith('RCP.') || skuUpper.startsWith('RCP-')) && rcpLocId) {
+      const picked = pickActive(rcpLocId);
+      if (picked) return picked;
+    }
+    if ((skuUpper.startsWith('KCH.') || skuUpper.startsWith('KCH-')) && kchLocId) {
+      const picked = pickActive(kchLocId);
+      if (picked) return picked;
+    }
+    if ((skuUpper.startsWith('HKP.') || skuUpper.startsWith('HKP-')) && hkpLocId) {
+      const picked = pickActive(hkpLocId);
+      if (picked) return picked;
+    }
+
+    // Prioritas 3: Konteks menu induk (untuk bahan baku resep Coffee Corner) atau nama kategori
+    if (item.is_ingredient) {
+      const parentDef = pickActive(item.parent_default_location_id);
+      if (parentDef) return parentDef;
+      const parentSku = String(item.parent_item_code || '').trim().toUpperCase();
+      const parentCat = String(item.parent_category_name || '').trim().toUpperCase();
+      if (
+        ccrLocId &&
+        (parentSku.startsWith('CCR.') ||
+          parentSku.startsWith('CCR-') ||
+          /\b(COFFEE|COFFE|KOPI|CCR|CAFE|BARISTA)\b/.test(parentCat))
+      ) {
+        const picked = pickActive(ccrLocId);
+        if (picked) return picked;
+      }
+      return { locId: ingredientLocationId, locDisplay: ingredientLocDisplay };
+    }
+
+    const catUpper = String(item.category_name || '').trim().toUpperCase();
+    if (ccrLocId && /\b(COFFEE|COFFE|KOPI|CCR|CAFE|BARISTA)\b/.test(catUpper)) {
+      const picked = pickActive(ccrLocId);
+      if (picked) return picked;
+    }
+    if (rcpLocId && /\b(MINUMAN|DRINK|BEVERAGE|SNACK|ROKOK|RETAIL)\b/.test(catUpper)) {
+      const picked = pickActive(rcpLocId);
+      if (picked) return picked;
+    }
+
+    return { locId: targetLocationId!, locDisplay: targetLocDisplay };
+  };
+
   // Urutkan berdasarkan product_id menaik untuk mencegah deadlock saat konkurensi tinggi
   const sortedItems = Array.from(aggregatedMap.values()).sort((a, b) => a.product_id - b.product_id);
 
@@ -7800,15 +8132,55 @@ export async function deductStockForPosSale(
   }[] = [];
 
   for (const item of sortedItems) {
-    const itemLoc = item.is_ingredient ? ingredientLocationId : targetLocationId;
-    const itemLocDisplay = item.is_ingredient ? ingredientLocDisplay : targetLocDisplay;
+    const preferred = resolvePreferredLocationForItem(item);
+    let itemLoc = preferred.locId;
+    let itemLocDisplay = preferred.locDisplay;
     const balRes = await client.query(
       `SELECT quantity FROM stock_balances
         WHERE property_id = $1 AND product_id = $2 AND location_id = $3
         FOR UPDATE`,
       [propertyId, item.product_id, itemLoc]
     );
-    const currentBalance = balRes.rows.length > 0 ? parseFloat(balRes.rows[0].quantity) : 0;
+    let currentBalance = balRes.rows.length > 0 ? parseFloat(balRes.rows[0].quantity) : 0;
+
+    // Smart Auto-Fallback antar gudang operasional aktif (KCH / RCP / CCR) bila gudang utama pilihan belum memiliki saldo cukup
+    // (tidak pernah memotong dari ROOM_MINIBAR kamar tamu secara otomatis)
+    if (currentBalance < item.quantity - 0.000001 && !explicitLocationOverride) {
+      const fallbackRes = await client.query(
+        `SELECT sb.location_id, sb.quantity, sl.code, sl.name
+           FROM stock_balances sb
+           JOIN stock_locations sl ON sl.id = sb.location_id AND sl.property_id = sb.property_id
+          WHERE sb.property_id = $1
+            AND sb.product_id = $2
+            AND sb.location_id <> $3
+            AND sl.is_active = TRUE
+            AND sl.location_type <> 'ROOM_MINIBAR'
+            AND sb.quantity >= $4
+          ORDER BY
+            CASE
+              WHEN $5::boolean = TRUE AND (UPPER(BTRIM(COALESCE(sl.code, ''))) = 'KCH' OR sl.location_type = 'KITCHEN') THEN 0
+              WHEN $5::boolean = TRUE AND UPPER(BTRIM(COALESCE(sl.code, ''))) = 'CCR' THEN 1
+              WHEN $5::boolean = FALSE AND UPPER(BTRIM(COALESCE(sl.code, ''))) = 'RCP' THEN 0
+              WHEN $5::boolean = FALSE AND UPPER(BTRIM(COALESCE(sl.code, ''))) = 'CCR' THEN 1
+              WHEN sl.location_type = 'POS_OUTLET' THEN 2
+              WHEN sl.location_type = 'KITCHEN' THEN 3
+              WHEN sl.location_type = 'WAREHOUSE' THEN 4
+              ELSE 5
+            END,
+            sb.quantity DESC,
+            sl.id ASC
+          LIMIT 1
+          FOR UPDATE OF sb`,
+        [propertyId, item.product_id, itemLoc, item.quantity - 0.000001, item.is_ingredient]
+      );
+      if (fallbackRes.rows.length > 0) {
+        const fbRow = fallbackRes.rows[0];
+        itemLoc = Number(fbRow.location_id);
+        itemLocDisplay = fbRow.code ? `${fbRow.code} — ${fbRow.name}` : String(fbRow.name || `#${itemLoc}`);
+        currentBalance = parseFloat(fbRow.quantity);
+      }
+    }
+
     if (currentBalance < item.quantity - 0.000001) {
       const curFormatted = currentBalance.toFixed(3);
       const reqFormatted = item.quantity.toFixed(3);
@@ -8009,7 +8381,9 @@ export async function restoreStockForPosOrderVoid(params: {
 }): Promise<PosOrderStockRestoreResult> {
   const { client, propertyId, orderId } = params;
   const voidOpKey = `POS_VOID_ORDER_${orderId}`;
-  const saleOpKey = `POS_SALE_ORDER_${orderId}`;
+  const saleOpKey = `POS-SALE-${propertyId}-${orderId}`;
+  const legacySaleOpKey = `POS_SALE_ORDER_${orderId}`;
+  const editOpPrefix = `POS-EDIT-${propertyId}-${orderId}-%`;
 
   // 1. Cek idempotensi: apakah sudah pernah dikembalikan sebelumnya?
   const existingVoidRes = await client.query(
@@ -8024,15 +8398,18 @@ export async function restoreStockForPosOrderVoid(params: {
     };
   }
 
-  // 2. Cari operasi pemotongan stok POS_SALE untuk order ini
+  // 2. Cari operasi pemotongan stok POS_SALE / POS-EDIT untuk order ini
   const saleOpRes = await client.query(
     `SELECT id
        FROM stock_operations
       WHERE property_id = $1
-        AND operation_key = $2
-      ORDER BY id DESC
-      LIMIT 1`,
-    [propertyId, saleOpKey]
+        AND (
+          operation_key = $2
+          OR operation_key = $3
+          OR operation_key LIKE $4
+        )
+      ORDER BY id DESC`,
+    [propertyId, saleOpKey, legacySaleOpKey, editOpPrefix]
   );
   if ((saleOpRes.rowCount ?? 0) === 0) {
     return {
@@ -8040,19 +8417,25 @@ export async function restoreStockForPosOrderVoid(params: {
       items_restored: [],
     };
   }
-  const saleOpId = Number(saleOpRes.rows[0].id);
+  const saleOpIds = saleOpRes.rows.map((r: any) => Number(r.id));
+  const latestSaleOpId = saleOpIds[0];
 
-  // 3. Ambil seluruh mutasi keluar (quantity_delta < 0) dari operasi POS_SALE tersebut
+  // 3. Ambil net mutasi keluar (SUM(quantity_delta) < 0) per (product_id, location_id)
   const movsRes = await client.query(
-    `SELECT sm.product_id, sm.location_id, sm.quantity_delta, sm.base_unit_code, sm.unit_cost,
-            COALESCE(pmi.name, 'Produk #' || sm.product_id::text) AS product_name
+    `SELECT sm.product_id,
+            sm.location_id,
+            SUM(sm.quantity_delta)::numeric AS quantity_delta,
+            MAX(sm.base_unit_code) AS base_unit_code,
+            MAX(sm.unit_cost) AS unit_cost,
+            COALESCE(MAX(pmi.name), 'Produk #' || sm.product_id::text) AS product_name
        FROM stock_movements sm
        LEFT JOIN pos_menu_items pmi ON pmi.id = sm.product_id AND pmi.property_id = sm.property_id
-      WHERE sm.operation_id = $1
+      WHERE sm.operation_id = ANY($1::bigint[])
         AND sm.property_id = $2
-        AND sm.quantity_delta < 0
-      ORDER BY sm.product_id ASC, sm.location_id ASC, sm.id ASC`,
-    [saleOpId, propertyId]
+      GROUP BY sm.product_id, sm.location_id
+     HAVING SUM(sm.quantity_delta) < -0.0005
+      ORDER BY sm.product_id ASC, sm.location_id ASC`,
+    [saleOpIds, propertyId]
   );
 
   if ((movsRes.rowCount ?? 0) === 0) {
@@ -8066,7 +8449,7 @@ export async function restoreStockForPosOrderVoid(params: {
   const notes = `Pengembalian stok hapus POS Order #${orderId}`;
   const metadata = {
     pos_order_id: orderId,
-    reversed_operation_id: saleOpId,
+    reversed_operation_id: latestSaleOpId,
     reason: 'POS_ORDER_DELETED',
     actor_user_id: params.actorUserId || null,
     actor_name: params.actorName || null,
@@ -8157,6 +8540,388 @@ export async function restoreStockForPosOrderVoid(params: {
     operation_id: voidOpId,
     items_restored: itemsRestored,
   };
+}
+
+/**
+ * Rekonsiliasi delta stok (append-only) saat POS Order yang sudah PAID diedit item/qty-nya.
+ * - Jika order belum pernah dipotong stoknya (mis. masih OPEN dan belum punya POS-SALE operation), tidak melakukan apa-apa.
+ * - Jika order sudah pernah dipotong stoknya:
+ *   1. Menghitung net stok yang sudah dipotong sejauh ini untuk orderId tersebut.
+ *   2. Menghitung kebutuhan stok baru berdasarkan pos_order_items terkini (BOM resep + produk tracked).
+ *   3. Hanya mencatat selisih (delta) ke stock_movements & stock_balances:
+ *      - Item dihapus/dikurangi -> stok dikembalikan (+delta).
+ *      - Item ditambah -> stok dipotong (-delta) dengan validasi kecukupan saldo.
+ */
+export async function reconcileStockForPosOrderEdit(params: {
+  client: PoolClient;
+  propertyId: number;
+  orderId: number;
+  newVersion: number;
+  actorUserId?: string | number | null;
+  actorName?: string | null;
+}): Promise<{ replayed: boolean; adjusted_count: number }> {
+  const { client, propertyId, orderId, newVersion } = params;
+  const editOpKey = `POS-EDIT-${propertyId}-${orderId}-v${newVersion}`;
+  const saleOpKey = `POS-SALE-${propertyId}-${orderId}`;
+  const legacySaleOpKey = `POS_SALE_ORDER_${orderId}`;
+  const editOpPrefix = `POS-EDIT-${propertyId}-${orderId}-%`;
+
+  const existingEditOp = await client.query(
+    `SELECT id FROM stock_operations WHERE property_id = $1 AND operation_key = $2 LIMIT 1`,
+    [propertyId, editOpKey]
+  );
+  if ((existingEditOp.rowCount ?? 0) > 0) {
+    return { replayed: true, adjusted_count: 0 };
+  }
+
+  const prevOpsRes = await client.query(
+    `SELECT id, metadata
+       FROM stock_operations
+      WHERE property_id = $1
+        AND (
+          operation_key = $2
+          OR operation_key = $3
+          OR operation_key LIKE $4
+        )
+      ORDER BY id ASC`,
+    [propertyId, saleOpKey, legacySaleOpKey, editOpPrefix]
+  );
+  if ((prevOpsRes.rowCount ?? 0) === 0) {
+    // Order belum pernah memotong stok (mis. status OPEN)
+    return { replayed: false, adjusted_count: 0 };
+  }
+
+  const prevOpIds = prevOpsRes.rows.map((r: any) => Number(r.id));
+  const prevMovsRes = await client.query(
+    `SELECT sm.product_id,
+            sm.location_id,
+            SUM(sm.quantity_delta)::numeric AS net_delta,
+            MAX(sm.base_unit_code) AS base_unit_code,
+            MAX(sm.unit_cost) AS unit_cost,
+            COALESCE(MAX(pmi.name), 'Produk #' || sm.product_id::text) AS product_name
+       FROM stock_movements sm
+       LEFT JOIN pos_menu_items pmi ON pmi.id = sm.product_id AND pmi.property_id = sm.property_id
+      WHERE sm.operation_id = ANY($1::bigint[])
+        AND sm.property_id = $2
+      GROUP BY sm.product_id, sm.location_id
+      ORDER BY sm.product_id ASC, sm.location_id ASC`,
+    [prevOpIds, propertyId]
+  );
+
+  // Map: product_id -> { location_id, deductedQty, base_unit_code, unit_cost, product_name }
+  const prevDeductedByProduct = new Map<
+    number,
+    Array<{
+      location_id: number;
+      deductedQty: number;
+      base_unit_code: string;
+      unit_cost: number | null;
+      product_name: string;
+    }>
+  >();
+  for (const r of prevMovsRes.rows) {
+    const netDelta = parseFloat(String(r.net_delta || '0'));
+    const deductedQty = Math.max(0, -netDelta);
+    if (deductedQty <= 0.0001) continue;
+    const pid = Number(r.product_id);
+    if (!prevDeductedByProduct.has(pid)) prevDeductedByProduct.set(pid, []);
+    prevDeductedByProduct.get(pid)!.push({
+      location_id: Number(r.location_id),
+      deductedQty,
+      base_unit_code: String(r.base_unit_code || 'PCS'),
+      unit_cost: r.unit_cost != null ? parseFloat(String(r.unit_cost)) : null,
+      product_name: String(r.product_name || `Produk #${pid}`),
+    });
+  }
+
+  // Hitung kebutuhan stok baru dari pos_order_items terkini
+  const itemsRes = await client.query(
+    `SELECT poi.id, poi.menu_item_id, poi.quantity,
+            pmi.name, pmi.item_code, pmi.track_stock, pmi.track_inventory,
+            COALESCE(pmi.is_recipe_active, TRUE) AS is_recipe_active,
+            pmi.base_unit, pmi.canonical_base_unit_code,
+            pmi.default_location_id,
+            pmc.name AS category_name,
+            pmc.default_location_id AS category_default_location_id
+       FROM pos_order_items poi
+       JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id
+       LEFT JOIN pos_menu_categories pmc ON pmc.id = pmi.category_id
+      WHERE poi.order_id = $1
+      ORDER BY poi.id ASC`,
+    [orderId]
+  );
+
+  const menuItemIds = itemsRes.rows.map((r: any) => Number(r.menu_item_id));
+  const recipesByProduct = new Map<number, Array<any>>();
+  if (menuItemIds.length > 0) {
+    const recRes = await client.query(
+      `SELECT r.id AS recipe_id, r.product_id, r.ingredient_product_id, r.quantity AS recipe_quantity,
+              r.uom_id, r.notes AS recipe_notes,
+              i.name AS ingredient_name, i.item_code AS ingredient_item_code,
+              i.default_location_id AS ingredient_default_location_id,
+              i.track_stock AS ingredient_track_stock,
+              i.track_inventory AS ingredient_track_inventory,
+              i.base_unit AS ingredient_base_unit,
+              i.canonical_base_unit_code AS ingredient_canonical_unit,
+              ic.name AS ingredient_category_name,
+              ic.default_location_id AS ingredient_category_default_location_id,
+              u.code AS uom_code
+         FROM pos_product_recipes r
+         JOIN pos_menu_items i ON i.id = r.ingredient_product_id
+         LEFT JOIN pos_menu_categories ic ON ic.id = i.category_id
+         LEFT JOIN pos_product_uoms u ON u.id = r.uom_id
+        WHERE r.property_id = $1 AND r.product_id = ANY($2::int[])
+        ORDER BY r.id ASC`,
+      [propertyId, menuItemIds]
+    );
+    for (const r of recRes.rows) {
+      const pid = Number(r.product_id);
+      if (!recipesByProduct.has(pid)) recipesByProduct.set(pid, []);
+      recipesByProduct.get(pid)!.push(r);
+    }
+  }
+
+  const newRequiredMap = new Map<
+    number,
+    {
+      product_id: number;
+      name: string;
+      quantity: number;
+      base_unit_code: string;
+      is_ingredient: boolean;
+      default_location_id: number | null;
+      category_default_location_id: number | null;
+    }
+  >();
+
+  for (const item of itemsRes.rows) {
+    const pId = Number(item.menu_item_id);
+    const orderQty = Number(item.quantity);
+    const recipes = recipesByProduct.get(pId);
+    const isRecipeActive = item.is_recipe_active !== false;
+    if (isRecipeActive && recipes && recipes.length > 0) {
+      for (const ing of recipes) {
+        const ingId = Number(ing.ingredient_product_id);
+        const conv = convertRecipeQtyToMasterUnit({
+          quantity: parseFloat(ing.recipe_quantity),
+          uom_code: ing.uom_code,
+          notes: ing.recipe_notes,
+          ingredient_base_unit: ing.ingredient_base_unit,
+          ingredient_canonical_unit: ing.ingredient_canonical_unit,
+        });
+        const requiredQty = Number((orderQty * conv.converted_quantity).toFixed(6));
+        const unitCode = ing.ingredient_canonical_unit || ing.ingredient_base_unit || ing.uom_code || 'PCS';
+        const existing = newRequiredMap.get(ingId);
+        if (existing) {
+          existing.quantity += requiredQty;
+        } else {
+          newRequiredMap.set(ingId, {
+            product_id: ingId,
+            name: ing.ingredient_name,
+            quantity: requiredQty,
+            base_unit_code: unitCode,
+            is_ingredient: true,
+            default_location_id: ing.ingredient_default_location_id ? Number(ing.ingredient_default_location_id) : null,
+            category_default_location_id: ing.ingredient_category_default_location_id
+              ? Number(ing.ingredient_category_default_location_id)
+              : null,
+          });
+        }
+      }
+    } else if (item.track_stock === true || item.track_inventory === true) {
+      const unitCode = item.canonical_base_unit_code || item.base_unit || 'PCS';
+      const existing = newRequiredMap.get(pId);
+      if (existing) {
+        existing.quantity += orderQty;
+      } else {
+        newRequiredMap.set(pId, {
+          product_id: pId,
+          name: item.name,
+          quantity: orderQty,
+          base_unit_code: unitCode,
+          is_ingredient: false,
+          default_location_id: item.default_location_id ? Number(item.default_location_id) : null,
+          category_default_location_id: item.category_default_location_id
+            ? Number(item.category_default_location_id)
+            : null,
+        });
+      }
+    }
+  }
+
+  // Resolusi lokasi fallback untuk produk baru yang belum ada di prevDeductedByProduct
+  const defaultLocRes = await client.query(
+    `SELECT id, location_type, code FROM stock_locations
+      WHERE property_id = $1 AND is_active = TRUE
+      ORDER BY
+        CASE
+          WHEN UPPER(BTRIM(COALESCE(code, ''))) = 'RCP' THEN 0
+          WHEN location_type = 'POS_OUTLET' THEN 1
+          WHEN location_type = 'KITCHEN' THEN 2
+          WHEN location_type = 'WAREHOUSE' THEN 3
+          ELSE 4
+        END, id ASC`,
+    [propertyId]
+  );
+  const fallbackOutletLocId = defaultLocRes.rows[0]?.id ? Number(defaultLocRes.rows[0].id) : null;
+  const fallbackKitchenRow = defaultLocRes.rows.find(
+    (r: any) => String(r.location_type || '').toUpperCase() === 'KITCHEN' || String(r.code || '').toUpperCase() === 'KCH'
+  );
+  const fallbackKitchenLocId = fallbackKitchenRow?.id ? Number(fallbackKitchenRow.id) : fallbackOutletLocId;
+
+  // Susun daftar penyesuaian (delta > 0 berarti tambah saldo/restore, delta < 0 berarti potong saldo tambahan)
+  const allProductIds = new Set<number>([
+    ...prevDeductedByProduct.keys(),
+    ...newRequiredMap.keys(),
+  ]);
+  const sortedPids = Array.from(allProductIds).sort((a, b) => a - b);
+
+  const adjustments: Array<{
+    product_id: number;
+    product_name: string;
+    location_id: number;
+    deltaQty: number;
+    base_unit_code: string;
+    unit_cost: number | null;
+  }> = [];
+
+  for (const pid of sortedPids) {
+    const prevList = prevDeductedByProduct.get(pid) ?? [];
+    const prevTotal = prevList.reduce((s, x) => s + x.deductedQty, 0);
+    const newReq = newRequiredMap.get(pid);
+    const newTotal = newReq ? newReq.quantity : 0;
+    const diff = Number((prevTotal - newTotal).toFixed(6)); // > 0 restore, < 0 deduct more
+    if (Math.abs(diff) < 0.0005) continue;
+
+    const primaryLocId =
+      prevList[0]?.location_id ||
+      newReq?.default_location_id ||
+      newReq?.category_default_location_id ||
+      (newReq?.is_ingredient ? fallbackKitchenLocId : fallbackOutletLocId);
+    if (!primaryLocId) continue;
+
+    adjustments.push({
+      product_id: pid,
+      product_name: newReq?.name || prevList[0]?.product_name || `Produk #${pid}`,
+      location_id: primaryLocId,
+      deltaQty: diff,
+      base_unit_code: newReq?.base_unit_code || prevList[0]?.base_unit_code || 'PCS',
+      unit_cost: prevList[0]?.unit_cost ?? null,
+    });
+  }
+
+  if (adjustments.length === 0) {
+    return { replayed: false, adjusted_count: 0 };
+  }
+
+  const createdByNum =
+    params.actorUserId && Number.isInteger(Number(params.actorUserId)) && Number(params.actorUserId) > 0
+      ? Number(params.actorUserId)
+      : null;
+
+  const opIns = await client.query(
+    `INSERT INTO stock_operations (
+       property_id, operation_type, operation_key, payload_fingerprint,
+       notes, metadata, created_by, created_at
+     ) VALUES (
+       $1, 'STOCK_ADJUSTMENT', $2, $3,
+       $4, $5, $6, NOW()
+     )
+     RETURNING id`,
+    [
+      propertyId,
+      editOpKey,
+      editOpKey,
+      `Penyesuaian stok otomatis edit POS Order #${orderId} (v${newVersion})`,
+      JSON.stringify({
+        pos_order_id: orderId,
+        version: newVersion,
+        reason: 'POS_ORDER_EDITED',
+        actor_user_id: params.actorUserId || null,
+        actor_name: params.actorName || null,
+      }),
+      createdByNum,
+    ]
+  );
+  const editOpId = Number(opIns.rows[0].id);
+
+  for (const adj of adjustments) {
+    let targetLocId = adj.location_id;
+    const balRes = await client.query(
+      `SELECT id, quantity FROM stock_balances
+        WHERE property_id = $1 AND product_id = $2 AND location_id = $3
+        FOR UPDATE`,
+      [propertyId, adj.product_id, targetLocId]
+    );
+    let currentBal = (balRes.rowCount ?? 0) > 0 ? parseFloat(String(balRes.rows[0].quantity || '0')) : 0;
+
+    if (adj.deltaQty < 0) {
+      const needed = Math.abs(adj.deltaQty);
+      if (currentBal < needed - 0.0005) {
+        // Coba cari lokasi aktif lain yang punya saldo cukup (selain ROOM_MINIBAR)
+        const fbRes = await client.query(
+          `SELECT sb.location_id, sb.quantity
+             FROM stock_balances sb
+             JOIN stock_locations sl ON sl.id = sb.location_id AND sl.property_id = sb.property_id
+            WHERE sb.property_id = $1
+              AND sb.product_id = $2
+              AND sb.location_id <> $3
+              AND sl.is_active = TRUE
+              AND sl.location_type <> 'ROOM_MINIBAR'
+              AND sb.quantity >= $4
+            ORDER BY sb.quantity DESC, sl.id ASC
+            LIMIT 1
+            FOR UPDATE OF sb`,
+          [propertyId, adj.product_id, targetLocId, needed - 0.0005]
+        );
+        if ((fbRes.rowCount ?? 0) > 0) {
+          targetLocId = Number(fbRes.rows[0].location_id);
+          currentBal = parseFloat(String(fbRes.rows[0].quantity || '0'));
+        }
+      }
+    }
+
+    const nextBal = Math.max(0, currentBal + adj.deltaQty);
+    const actualDelta = nextBal - currentBal;
+    if (Math.abs(actualDelta) < 0.0005) continue;
+
+    const deltaStr = actualDelta.toFixed(3);
+    const nextBalStr = nextBal.toFixed(3);
+
+    await client.query(
+      `INSERT INTO stock_movements (
+         operation_id, property_id, product_id, location_id,
+         packaging_id, packaging_code, packaging_label,
+         quantity_delta, base_unit_code, unit_cost, created_at
+       ) VALUES (
+         $1, $2, $3, $4,
+         NULL, NULL, NULL,
+         $5, $6, $7, NOW()
+       )`,
+      [editOpId, propertyId, adj.product_id, targetLocId, deltaStr, adj.base_unit_code, adj.unit_cost]
+    );
+
+    const checkRow = await client.query(
+      `SELECT id FROM stock_balances WHERE property_id = $1 AND product_id = $2 AND location_id = $3`,
+      [propertyId, adj.product_id, targetLocId]
+    );
+    if ((checkRow.rowCount ?? 0) > 0) {
+      await client.query(
+        `UPDATE stock_balances
+            SET quantity = $1, updated_at = NOW()
+          WHERE property_id = $2 AND product_id = $3 AND location_id = $4`,
+        [nextBalStr, propertyId, adj.product_id, targetLocId]
+      );
+    } else {
+      await client.query(
+        `INSERT INTO stock_balances (property_id, product_id, location_id, quantity, updated_at)
+         VALUES ($1, $2, $3, $4, NOW())`,
+        [propertyId, adj.product_id, targetLocId, nextBalStr]
+      );
+    }
+  }
+
+  return { replayed: false, adjusted_count: adjustments.length };
 }
 
 /**

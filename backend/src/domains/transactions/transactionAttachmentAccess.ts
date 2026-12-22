@@ -20,6 +20,7 @@ export interface ScopedTransactionAttachment {
   original_name: string | null;
   file_name: string | null;
   storage_path: string;
+  file_data?: Buffer | null;
 }
 
 /**
@@ -63,7 +64,7 @@ export async function getScopedTransactionAttachment(
   }
 
   const attRes = await pool.query(
-    `SELECT id, transaction_id, property_id, mime_type, original_name, file_name, storage_path
+    `SELECT id, transaction_id, property_id, mime_type, original_name, file_name, storage_path, file_data
      FROM transaction_attachments
      WHERE id = $1 AND transaction_id = $2 AND property_id = $3`,
     [attachmentId, transactionId, propertyId]
@@ -72,5 +73,20 @@ export async function getScopedTransactionAttachment(
     return { transactionFound: true, attachment: null };
   }
 
-  return { transactionFound: true, attachment: attRes.rows[0] as ScopedTransactionAttachment };
+  const row = attRes.rows[0] as ScopedTransactionAttachment;
+  if (!row.file_data) {
+    const fallbackRes = await pool.query(
+      `SELECT id, transaction_id, property_id, mime_type, original_name, file_name, storage_path, file_data
+       FROM transaction_attachments
+       WHERE transaction_id = $1 AND property_id = $2 AND file_data IS NOT NULL
+       ORDER BY id DESC
+       LIMIT 1`,
+      [transactionId, propertyId]
+    );
+    if ((fallbackRes.rowCount ?? 0) > 0) {
+      return { transactionFound: true, attachment: fallbackRes.rows[0] as ScopedTransactionAttachment };
+    }
+  }
+
+  return { transactionFound: true, attachment: row };
 }

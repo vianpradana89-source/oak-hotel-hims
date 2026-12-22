@@ -31,6 +31,7 @@ export const CANONICAL_CHECKIN_REQUIREMENT_LABELS: Record<string, string> = {
   PAYMENT_MISSING: 'Pembayaran belum tercatat',
   PAYMENT_EVIDENCE_MISSING: 'Bukti pembayaran belum tersedia',
   GUARANTEE_MISSING: 'Jaminan belum ditambahkan',
+  OTA_VOUCHER_MISSING: 'Voucher / bukti booking OTA belum tersedia',
   ROOM_NOT_READY: 'Kamar belum siap',
   PRECHECKIN_EVALUATION_FAILED: 'Kesiapan check-in belum dapat diverifikasi',
 };
@@ -48,6 +49,7 @@ export const MET_LABELS: Record<string, string> = {
   PAYMENT_MISSING: 'Pembayaran tercatat',
   PAYMENT_EVIDENCE_MISSING: 'Bukti pembayaran tersedia',
   GUARANTEE_MISSING: 'Jaminan tersedia',
+  OTA_VOUCHER_MISSING: 'Voucher booking OTA tersedia',
   ROOM_NOT_READY: 'Kamar siap',
 };
 
@@ -251,6 +253,7 @@ export function isChecklistRequirementActionable(
       return gates.canEditGuestData;
     case 'ROOM_NOT_READY':
     case 'IDENTITY_DOCUMENT_MISSING':
+    case 'OTA_VOUCHER_MISSING':
       return true;
     case 'PAYMENT_MISSING':
       return gates.canShowPaymentForm;
@@ -298,6 +301,7 @@ export function buildCheckinReadinessRows(
     'PAYMENT_MISSING',
     'PAYMENT_EVIDENCE_MISSING',
     'GUARANTEE_MISSING',
+    'OTA_VOUCHER_MISSING',
   ]);
 
   return allCodes.map(code => {

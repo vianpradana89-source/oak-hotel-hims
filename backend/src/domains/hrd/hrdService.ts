@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type { PoolClient } from 'pg';
+import type { PoolClient, Pool } from 'pg';
 import { hashPassword } from '../auth/authService';
 import {
   type HrEmployee,
@@ -375,6 +375,18 @@ export async function getAvailableRolesForHrd(
   return roles;
 }
 
+
+export async function syncVoidedComplimentaryUsages(client: PoolClient | Pool): Promise<void> {
+  await client.query(`
+    UPDATE pos_complimentary_usages cu
+    SET status = 'CANCELLED'
+    FROM pos_orders po
+    WHERE cu.pos_order_id = po.id
+      AND po.status IN ('VOIDED', 'CANCELLED')
+      AND cu.status = 'ACTIVE'
+  `);
+}
+
 export async function getEmployees(
   client: PoolClient,
   propertyId: number,
@@ -395,7 +407,16 @@ export async function getEmployees(
            EXISTS(
              SELECT 1 FROM employee_face_enrollments fe
              WHERE fe.employee_id = e.id AND fe.property_id = e.property_id AND fe.status = 'ACTIVE'
-           ) AS has_face_photo
+           ) AS has_face_photo,
+           COALESCE((
+             SELECT SUM(cu.amount)
+             FROM pos_complimentary_usages cu
+             LEFT JOIN pos_orders po ON po.id = cu.pos_order_id
+             WHERE cu.employee_id = e.id
+               AND cu.usage_month = to_char(CURRENT_DATE, 'YYYY-MM')
+               AND cu.status = 'ACTIVE'
+               AND (po.id IS NULL OR po.status NOT IN ('VOIDED', 'CANCELLED'))
+           ), 0)::numeric AS complimentary_quota_used
     FROM hr_employees e
     LEFT JOIN hr_departments d ON d.id = e.department_id
     LEFT JOIN hr_positions p ON p.id = e.position_id
@@ -456,6 +477,14 @@ export async function getEmployees(
     account_status: row.account_status || null,
     user_is_active: row.user_id ? row.user_is_active !== false : null,
     has_face_photo: row.has_face_photo === true,
+    complimentary_quota_enabled: row.complimentary_quota_enabled === true,
+    complimentary_quota_limit: Number(row.complimentary_quota_limit || 0),
+    complimentary_pin: row.complimentary_pin || null,
+    complimentary_quota_used: Number(row.complimentary_quota_used || 0),
+    complimentary_quota_remaining: Math.max(
+      0,
+      Number(row.complimentary_quota_limit || 0) - Number(row.complimentary_quota_used || 0)
+    ),
     created_at: row.created_at,
     updated_at: row.updated_at
   }));
@@ -691,9 +720,10 @@ export async function createEmployeeAccount(
     `INSERT INTO hr_employees (
       property_id, employee_code, full_name, position, department,
       department_id, position_id,
-      role, username, email, phone, hire_date, monthly_salary, status, is_active
+      role, username, email, phone, hire_date, monthly_salary, status, is_active,
+      complimentary_quota_enabled, complimentary_quota_limit, complimentary_pin
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, TRUE)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, TRUE, $15, $16, $17)
     RETURNING *`,
     [
       propertyId,
@@ -709,7 +739,10 @@ export async function createEmployeeAccount(
       payload.phone || null,
       normalizedHireDate,
       payload.monthly_salary || 0,
-      payload.status || 'ACTIVE'
+      payload.status || 'ACTIVE',
+      Boolean(payload.complimentary_quota_enabled),
+      Number(payload.complimentary_quota_limit || 0),
+      payload.complimentary_pin ? payload.complimentary_pin.trim() : null
     ]
   );
 
@@ -957,6 +990,16 @@ export async function updateEmployeeAccount(
   const status = payload.status !== undefined ? payload.status : current.status;
   const isActive = payload.is_active !== undefined ? Boolean(payload.is_active) : (current.is_active !== false);
 
+  const complimentaryQuotaEnabled = payload.complimentary_quota_enabled !== undefined
+    ? Boolean(payload.complimentary_quota_enabled)
+    : (current.complimentary_quota_enabled === true);
+  const complimentaryQuotaLimit = payload.complimentary_quota_limit !== undefined
+    ? Number(payload.complimentary_quota_limit || 0)
+    : Number(current.complimentary_quota_limit || 0);
+  const complimentaryPin = payload.complimentary_pin !== undefined
+    ? (payload.complimentary_pin ? payload.complimentary_pin.trim() : null)
+    : (current.complimentary_pin || null);
+
   // Strictly preserve employee_code! Do not allow modification.
   const res = await client.query(
     `UPDATE hr_employees
@@ -964,14 +1007,20 @@ export async function updateEmployeeAccount(
          username = $5, email = $6, phone = $7, hire_date = $8,
          monthly_salary = $9, status = $10, is_active = $11,
          department_id = $12, position_id = $13,
+         complimentary_quota_enabled = $14,
+         complimentary_quota_limit = $15,
+         complimentary_pin = $16,
          updated_at = NOW()
-     WHERE id = $14 AND property_id = $15
+     WHERE id = $17 AND property_id = $18
      RETURNING *`,
     [
       fullName, targetPosition, targetDepartment, targetRole,
       username, email, phone, hireDate,
       monthlySalary, status, isActive,
       targetDepartmentId, targetPositionId,
+      complimentaryQuotaEnabled,
+      complimentaryQuotaLimit,
+      complimentaryPin,
       employeeId, propertyId
     ]
   );
@@ -1459,7 +1508,8 @@ export async function hardDeleteEmployeeAccount(
   client: PoolClient,
   propertyId: number,
   employeeId: number,
-  actor?: { id?: number; name?: string; role?: string }
+  actor?: { id?: number; name?: string; role?: string },
+  options: { cascade?: boolean } = {}
 ): Promise<{ success: boolean; message: string; deleted_employee: { id: number; employee_code: string; full_name: string } }> {
   // 1. Fetch employee
   const empRes = await client.query(
@@ -1474,127 +1524,196 @@ export async function hardDeleteEmployeeAccount(
   }
   const emp = empRes.rows[0];
 
-  // 2. Check operational & history references
-  // 2a. Work schedules
-  const schedRes = await client.query(
-    'SELECT COUNT(*) FROM employee_work_schedules WHERE employee_id = $1',
-    [employeeId]
-  );
-  if (Number(schedRes.rows[0].count) > 0) {
-    throw Object.assign(
-      new Error('Karyawan tidak dapat dihapus permanen karena memiliki riwayat operasional jadwal kerja. Nonaktifkan karyawan untuk mempertahankan histori.'),
-      { statusCode: 409, code: 'EMPLOYEE_HAS_SCHEDULE_HISTORY' }
-    );
-  }
+  const cascade = Boolean(options?.cascade);
 
-  // 2b. Schedule audits
-  const schedAuditRes = await client.query(
-    'SELECT COUNT(*) FROM employee_work_schedule_audits WHERE employee_id = $1',
-    [employeeId]
-  );
-  if (Number(schedAuditRes.rows[0].count) > 0) {
-    throw Object.assign(
-      new Error('Karyawan tidak dapat dihapus permanen karena memiliki riwayat audit jadwal kerja. Nonaktifkan karyawan untuk mempertahankan histori.'),
-      { statusCode: 409, code: 'EMPLOYEE_HAS_SCHEDULE_AUDIT' }
-    );
-  }
-
-  // 2c. Attendance
-  try {
-    const attRes = await client.query(
-      'SELECT COUNT(*) FROM employee_attendance WHERE employee_id = $1',
+  if (!cascade) {
+    // 2. Check operational & history references (strict mode without cascade)
+    // 2a. Work schedules
+    const schedRes = await client.query(
+      'SELECT COUNT(*) FROM employee_work_schedules WHERE employee_id = $1',
       [employeeId]
     );
-    if (Number(attRes.rows[0].count) > 0) {
+    if (Number(schedRes.rows[0].count) > 0) {
       throw Object.assign(
-        new Error('Karyawan tidak dapat dihapus permanen karena memiliki data kehadiran. Nonaktifkan karyawan untuk mempertahankan histori.'),
-        { statusCode: 409, code: 'EMPLOYEE_HAS_ATTENDANCE' }
+        new Error('Karyawan tidak dapat dihapus permanen karena memiliki riwayat operasional jadwal kerja. Nonaktifkan karyawan untuk mempertahankan histori.'),
+        { statusCode: 409, code: 'EMPLOYEE_HAS_SCHEDULE_HISTORY' }
       );
     }
-  } catch (err: any) {
-    if (err.statusCode === 409) throw err;
-  }
 
-  try {
-    const attRecRes = await client.query(
-      'SELECT COUNT(*) FROM employee_attendance_records WHERE employee_id = $1',
+    // 2b. Schedule audits
+    const schedAuditRes = await client.query(
+      'SELECT COUNT(*) FROM employee_work_schedule_audits WHERE employee_id = $1',
       [employeeId]
     );
-    if (Number(attRecRes.rows[0].count) > 0) {
+    if (Number(schedAuditRes.rows[0].count) > 0) {
       throw Object.assign(
-        new Error('Karyawan tidak dapat dihapus permanen karena memiliki riwayat catatan kehadiran. Nonaktifkan karyawan untuk mempertahankan histori.'),
-        { statusCode: 409, code: 'EMPLOYEE_HAS_ATTENDANCE' }
+        new Error('Karyawan tidak dapat dihapus permanen karena memiliki riwayat audit jadwal kerja. Nonaktifkan karyawan untuk mempertahankan histori.'),
+        { statusCode: 409, code: 'EMPLOYEE_HAS_SCHEDULE_AUDIT' }
       );
     }
-  } catch (err: any) {
-    if (err.statusCode === 409) throw err;
-  }
 
-  // 2d. Payroll
-  try {
-    const payrollRes = await client.query(
-      'SELECT COUNT(*) FROM payroll_records WHERE employee_id = $1',
+    // 2c. Attendance
+    try {
+      const attRes = await client.query(
+        'SELECT COUNT(*) FROM employee_attendance WHERE employee_id = $1',
+        [employeeId]
+      );
+      if (Number(attRes.rows[0].count) > 0) {
+        throw Object.assign(
+          new Error('Karyawan tidak dapat dihapus permanen karena memiliki data kehadiran. Nonaktifkan karyawan untuk mempertahankan histori.'),
+          { statusCode: 409, code: 'EMPLOYEE_HAS_ATTENDANCE' }
+        );
+      }
+    } catch (err: any) {
+      if (err.statusCode === 409) throw err;
+    }
+
+    try {
+      const attRecRes = await client.query(
+        'SELECT COUNT(*) FROM employee_attendance_records WHERE employee_id = $1',
+        [employeeId]
+      );
+      if (Number(attRecRes.rows[0].count) > 0) {
+        throw Object.assign(
+          new Error('Karyawan tidak dapat dihapus permanen karena memiliki riwayat catatan kehadiran. Nonaktifkan karyawan untuk mempertahankan histori.'),
+          { statusCode: 409, code: 'EMPLOYEE_HAS_ATTENDANCE' }
+        );
+      }
+    } catch (err: any) {
+      if (err.statusCode === 409) throw err;
+    }
+
+    // 2d. Payroll
+    try {
+      const payrollRes = await client.query(
+        'SELECT COUNT(*) FROM payroll_records WHERE employee_id = $1',
+        [employeeId]
+      );
+      if (Number(payrollRes.rows[0].count) > 0) {
+        throw Object.assign(
+          new Error('Karyawan tidak dapat dihapus permanen karena memiliki riwayat slip gaji/payroll. Nonaktifkan karyawan untuk mempertahankan histori.'),
+          { statusCode: 409, code: 'EMPLOYEE_HAS_PAYROLL' }
+        );
+      }
+    } catch (err: any) {
+      if (err.statusCode === 409) throw err;
+    }
+
+    // 2e. Face enrollment
+    try {
+      const faceRes = await client.query(
+        'SELECT COUNT(*) FROM employee_face_enrollments WHERE employee_id = $1',
+        [employeeId]
+      );
+      if (Number(faceRes.rows[0].count) > 0) {
+        throw Object.assign(
+          new Error('Karyawan tidak dapat dihapus permanen karena memiliki data biometrik/face enrollment. Nonaktifkan karyawan untuk mempertahankan histori.'),
+          { statusCode: 409, code: 'EMPLOYEE_HAS_FACE_ENROLLMENT' }
+        );
+      }
+    } catch (err: any) {
+      if (err.statusCode === 409) throw err;
+    }
+
+    // 3. Linked users account check
+    const userRes = await client.query(
+      'SELECT * FROM users WHERE employee_id = $1',
       [employeeId]
     );
-    if (Number(payrollRes.rows[0].count) > 0) {
-      throw Object.assign(
-        new Error('Karyawan tidak dapat dihapus permanen karena memiliki riwayat slip gaji/payroll. Nonaktifkan karyawan untuk mempertahankan histori.'),
-        { statusCode: 409, code: 'EMPLOYEE_HAS_PAYROLL' }
-      );
-    }
-  } catch (err: any) {
-    if (err.statusCode === 409) throw err;
-  }
+    if (userRes.rows.length > 0) {
+      const linkedUser = userRes.rows[0];
+      const userHistory = await checkUserHasOperationalHistory(client, linkedUser.id);
+      if (userHistory.hasHistory) {
+        throw Object.assign(
+          new Error('Karyawan tidak dapat dihapus permanen karena akun login terhubung memiliki riwayat operasional. Nonaktifkan karyawan untuk mempertahankan histori.'),
+          { statusCode: 409, code: 'EMPLOYEE_USER_HAS_HISTORY', details: userHistory.reasons }
+        );
+      }
 
-  // 2e. Face enrollment
-  try {
-    const faceRes = await client.query(
-      'SELECT COUNT(*) FROM employee_face_enrollments WHERE employee_id = $1',
-      [employeeId]
-    );
-    if (Number(faceRes.rows[0].count) > 0) {
-      throw Object.assign(
-        new Error('Karyawan tidak dapat dihapus permanen karena memiliki data biometrik/face enrollment. Nonaktifkan karyawan untuk mempertahankan histori.'),
-        { statusCode: 409, code: 'EMPLOYEE_HAS_FACE_ENROLLMENT' }
+      // Check if user is referenced in schedules as creator or publisher
+      const userSchedRes = await client.query(
+        'SELECT COUNT(*) FROM employee_work_schedules WHERE created_by_user_id = $1 OR published_by_user_id = $1 OR updated_by_user_id = $1',
+        [linkedUser.id]
       );
-    }
-  } catch (err: any) {
-    if (err.statusCode === 409) throw err;
-  }
+      if (Number(userSchedRes.rows[0].count) > 0) {
+        throw Object.assign(
+          new Error('Karyawan tidak dapat dihapus permanen karena akun login terhubung tercatat sebagai pembuat/penerbit jadwal. Nonaktifkan karyawan untuk mempertahankan histori.'),
+          { statusCode: 409, code: 'EMPLOYEE_USER_HAS_SCHEDULE_HISTORY' }
+        );
+      }
 
-  // 3. Linked users account check
-  const userRes = await client.query(
-    'SELECT * FROM users WHERE employee_id = $1',
-    [employeeId]
-  );
-  if (userRes.rows.length > 0) {
-    const linkedUser = userRes.rows[0];
-    const userHistory = await checkUserHasOperationalHistory(client, linkedUser.id);
-    if (userHistory.hasHistory) {
-      throw Object.assign(
-        new Error('Karyawan tidak dapat dihapus permanen karena akun login terhubung memiliki riwayat operasional. Nonaktifkan karyawan untuk mempertahankan histori.'),
-        { statusCode: 409, code: 'EMPLOYEE_USER_HAS_HISTORY', details: userHistory.reasons }
-      );
+      // If safe, delete user permission overrides if table exists, then delete the user
+      const tblCheck = await client.query("SELECT to_regclass('user_permission_overrides') as tbl");
+      if (tblCheck.rows[0]?.tbl) {
+        await client.query('DELETE FROM user_permission_overrides WHERE user_id = $1', [linkedUser.id]);
+      }
+      await client.query('DELETE FROM users WHERE id = $1', [linkedUser.id]);
     }
+  } else {
+    // CASCADE MODE: Safely clean up associated records before employee deletion
+    // 2a. Work schedule audits & schedules
+    await client.query('DELETE FROM employee_work_schedule_audits WHERE employee_id = $1', [employeeId]);
+    await client.query('DELETE FROM employee_work_schedules WHERE employee_id = $1', [employeeId]);
 
-    // Check if user is referenced in schedules as creator or publisher
-    const userSchedRes = await client.query(
-      'SELECT COUNT(*) FROM employee_work_schedules WHERE created_by_user_id = $1 OR published_by_user_id = $1 OR updated_by_user_id = $1',
-      [linkedUser.id]
-    );
-    if (Number(userSchedRes.rows[0].count) > 0) {
-      throw Object.assign(
-        new Error('Karyawan tidak dapat dihapus permanen karena akun login terhubung tercatat sebagai pembuat/penerbit jadwal. Nonaktifkan karyawan untuk mempertahankan histori.'),
-        { statusCode: 409, code: 'EMPLOYEE_USER_HAS_SCHEDULE_HISTORY' }
-      );
-    }
+    // 2b. Attendance records & attendance
+    try {
+      await client.query('DELETE FROM employee_attendance_records WHERE employee_id = $1', [employeeId]);
+    } catch {}
+    try {
+      await client.query('DELETE FROM employee_attendance WHERE employee_id = $1', [employeeId]);
+    } catch {}
 
-    // If safe, delete user permission overrides if table exists, then delete the user
-    const tblCheck = await client.query("SELECT to_regclass('user_permission_overrides') as tbl");
-    if (tblCheck.rows[0]?.tbl) {
-      await client.query('DELETE FROM user_permission_overrides WHERE user_id = $1', [linkedUser.id]);
+    // 2c. Payroll records
+    try {
+      await client.query('DELETE FROM payroll_records WHERE employee_id = $1', [employeeId]);
+    } catch {}
+
+    // 2d. Face enrollments
+    try {
+      await client.query('DELETE FROM employee_face_enrollments WHERE employee_id = $1', [employeeId]);
+    } catch {}
+
+    // 2e. Housekeeping / Maintenance tasks: nullify assigned_employee_id
+    try {
+      await client.query('UPDATE housekeeping_tasks SET assigned_employee_id = NULL WHERE assigned_employee_id = $1', [employeeId]);
+    } catch {}
+    try {
+      await client.query('UPDATE maintenance_tasks SET assigned_employee_id = NULL WHERE assigned_employee_id = $1', [employeeId]);
+    } catch {}
+
+    // 2f. Linked users handling
+    const userRes = await client.query('SELECT * FROM users WHERE employee_id = $1', [employeeId]);
+    if (userRes.rows.length > 0) {
+      for (const linkedUser of userRes.rows) {
+        try {
+          await client.query(
+            'UPDATE employee_work_schedules SET created_by_user_id = NULL WHERE created_by_user_id = $1',
+            [linkedUser.id]
+          );
+          await client.query(
+            'UPDATE employee_work_schedules SET published_by_user_id = NULL WHERE published_by_user_id = $1',
+            [linkedUser.id]
+          );
+          await client.query(
+            'UPDATE employee_work_schedules SET updated_by_user_id = NULL WHERE updated_by_user_id = $1',
+            [linkedUser.id]
+          );
+        } catch {}
+
+        const userHistory = await checkUserHasOperationalHistory(client, linkedUser.id);
+        if (userHistory.hasHistory) {
+          // Keep user account for operational audit trail integrity, but unlink from employee
+          await client.query('UPDATE users SET employee_id = NULL WHERE id = $1', [linkedUser.id]);
+        } else {
+          // Safe to delete user account completely
+          const tblCheck = await client.query("SELECT to_regclass('user_permission_overrides') as tbl");
+          if (tblCheck.rows[0]?.tbl) {
+            await client.query('DELETE FROM user_permission_overrides WHERE user_id = $1', [linkedUser.id]);
+          }
+          await client.query('DELETE FROM users WHERE id = $1', [linkedUser.id]);
+        }
+      }
     }
-    await client.query('DELETE FROM users WHERE id = $1', [linkedUser.id]);
   }
 
   // 4. Safe to delete hr_employees
@@ -4305,4 +4424,151 @@ export async function resetEmployeeFaceEnrollment(
       ? 'Enrollmen wajah berhasil direset. Karyawan perlu mendaftarkan ulang foto wajah.'
       : 'Tidak ada enrollmen wajah aktif yang perlu direset.'
   };
+}
+
+export async function getComplimentaryEligibleEmployees(
+  client: PoolClient,
+  propertyId: number
+): Promise<Array<{
+  id: number;
+  full_name: string;
+  department: string | null;
+  role: string | null;
+  complimentary_quota_enabled: boolean;
+  complimentary_quota_limit: number;
+  complimentary_quota_used: number;
+  complimentary_quota_remaining: number;
+  has_pin: boolean;
+}>> {
+  const sql = `
+    SELECT e.id, e.full_name, e.department, e.role,
+           e.complimentary_quota_enabled,
+           COALESCE(e.complimentary_quota_limit, 0)::numeric AS complimentary_quota_limit,
+           e.complimentary_pin,
+           COALESCE((
+             SELECT SUM(cu.amount)
+             FROM pos_complimentary_usages cu
+             LEFT JOIN pos_orders po ON po.id = cu.pos_order_id
+             WHERE cu.employee_id = e.id
+               AND cu.usage_month = to_char(CURRENT_DATE, 'YYYY-MM')
+               AND cu.status = 'ACTIVE'
+               AND (po.id IS NULL OR po.status NOT IN ('VOIDED', 'CANCELLED'))
+           ), 0)::numeric AS complimentary_quota_used
+    FROM hr_employees e
+    WHERE e.property_id = $1
+      AND COALESCE(e.is_active, TRUE) = TRUE
+      AND e.status = 'ACTIVE'
+      AND e.complimentary_quota_enabled = TRUE
+    ORDER BY e.full_name ASC
+  `;
+  const res = await client.query(sql, [propertyId]);
+  return res.rows.map((row: any) => {
+    const limit = Number(row.complimentary_quota_limit || 0);
+    const used = Number(row.complimentary_quota_used || 0);
+    return {
+      id: Number(row.id),
+      full_name: row.full_name,
+      department: row.department || null,
+      role: row.role || null,
+      complimentary_quota_enabled: true,
+      complimentary_quota_limit: limit,
+      complimentary_quota_used: used,
+      complimentary_quota_remaining: Math.max(0, limit - used),
+      has_pin: Boolean(row.complimentary_pin && row.complimentary_pin.trim().length > 0),
+    };
+  });
+}
+
+export interface EmployeeComplimentaryUsageRow {
+  id: number;
+  pos_order_id: number | null;
+  order_number: string | null;
+  order_status: string | null;
+  amount: number;
+  category: string;
+  guest_name_or_note: string | null;
+  usage_month: string;
+  status: 'ACTIVE' | 'CANCELLED';
+  created_at: string;
+  items: Array<{ name: string; quantity: number; price: number }>;
+}
+
+export async function getEmployeeComplimentaryUsages(
+  client: PoolClient | Pool,
+  propertyId: number,
+  employeeId: number,
+  month?: string
+): Promise<EmployeeComplimentaryUsageRow[]> {
+  await syncVoidedComplimentaryUsages(client).catch(() => {});
+
+  const targetMonth = month && /^\d{4}-\d{2}$/.test(month) ? month : null;
+  let sql = `
+    SELECT cu.id,
+           cu.pos_order_id,
+           cu.amount,
+           cu.category,
+           cu.guest_name_or_note,
+           cu.usage_month,
+           cu.status,
+           cu.created_at,
+           po.order_number,
+           po.status AS order_status
+    FROM pos_complimentary_usages cu
+    LEFT JOIN pos_orders po ON po.id = cu.pos_order_id
+    WHERE cu.employee_id = $1 AND cu.property_id = $2
+  `;
+  const params: any[] = [employeeId, propertyId];
+
+  if (targetMonth) {
+    params.push(targetMonth);
+    sql += ` AND cu.usage_month = $${params.length}`;
+  } else {
+    sql += ` AND cu.usage_month = to_char(CURRENT_DATE, 'YYYY-MM')`;
+  }
+
+  sql += ` ORDER BY cu.created_at DESC`;
+
+  const res = await client.query(sql, params);
+
+  const orderIds = res.rows
+    .map((r: any) => r.pos_order_id)
+    .filter((id: any) => id !== null && id !== undefined && Number(id) > 0);
+
+  const itemsByOrder: Record<number, Array<{ name: string; quantity: number; price: number }>> = {};
+  if (orderIds.length > 0) {
+    const itemsRes = await client.query(
+      `SELECT poi.order_id, poi.quantity, poi.unit_price, pmi.name
+       FROM pos_order_items poi
+       LEFT JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id
+       WHERE poi.order_id = ANY($1::int[])`,
+      [orderIds]
+    );
+    for (const item of itemsRes.rows) {
+      const oId = Number(item.order_id);
+      if (!itemsByOrder[oId]) {
+        itemsByOrder[oId] = [];
+      }
+      itemsByOrder[oId].push({
+        name: item.name || 'Item POS',
+        quantity: Number(item.quantity || 1),
+        price: Number(item.unit_price || 0),
+      });
+    }
+  }
+
+  return res.rows.map((row: any) => ({
+    id: Number(row.id),
+    pos_order_id: row.pos_order_id ? Number(row.pos_order_id) : null,
+    order_number: row.order_number || (row.pos_order_id ? `POS-${String(row.pos_order_id).padStart(6, '0')}` : null),
+    order_status: row.order_status || null,
+    amount: Number(row.amount || 0),
+    category: row.category || 'Operasional',
+    guest_name_or_note: row.guest_name_or_note || null,
+    usage_month: row.usage_month,
+    status: (row.status === 'CANCELLED' || row.order_status === 'VOIDED' || row.order_status === 'CANCELLED')
+      ? 'CANCELLED'
+      : 'ACTIVE',
+    created_at: row.created_at,
+    items: row.pos_order_id ? (itemsByOrder[Number(row.pos_order_id)] || []) : [],
+  }));
 }

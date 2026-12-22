@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import type { Pool } from 'pg';
-import { hashPassword } from '../auth/authService';
+import { hashPassword, isPlatformSuperAdmin } from '../auth/authService';
 import { requireAuth, type AuthenticatedRequest } from '../auth/authMiddleware';
 
 export function createUsersRouter(pool: Pool): Router {
@@ -93,6 +93,24 @@ export function createUsersRouter(pool: Pool): Router {
         } else {
           targetRoleId = 2; // Default to Front Office
           targetRoleName = 'Front Office';
+        }
+      } else {
+        const roleById = await client.query(`SELECT id, name FROM roles WHERE id = $1 LIMIT 1`, [targetRoleId]);
+        if (roleById.rows.length > 0) {
+          targetRoleName = roleById.rows[0].name;
+        }
+      }
+
+      if (
+        targetRoleId === 1 ||
+        String(targetRoleName || '').trim().toLowerCase() === 'super admin'
+      ) {
+        const callerIsSuperAdmin = await isPlatformSuperAdmin(client, Number(req.user?.id));
+        if (!callerIsSuperAdmin) {
+          throw Object.assign(
+            new Error('Akses ditolak: Hanya Super Admin yang dapat membuat atau menetapkan akun dengan role Super Admin.'),
+            { statusCode: 403, code: 'FORBIDDEN_SUPER_ADMIN_ROLE' }
+          );
         }
       }
 
@@ -228,6 +246,25 @@ export function createUsersRouter(pool: Pool): Router {
           targetRoleId = Number(rRes.rows[0].id);
           targetRoleName = rRes.rows[0].name;
         }
+      } else if (targetRoleId) {
+        const rById = await client.query(`SELECT id, name FROM roles WHERE id = $1 LIMIT 1`, [targetRoleId]);
+        if (rById.rows.length > 0) {
+          targetRoleName = rById.rows[0].name;
+        }
+      }
+
+      const targetIsSuperAdmin = await isPlatformSuperAdmin(client, userId);
+      const assigningSuperAdmin =
+        targetRoleId === 1 ||
+        String(targetRoleName || '').trim().toLowerCase() === 'super admin';
+      if (targetIsSuperAdmin || assigningSuperAdmin) {
+        const callerIsSuperAdmin = await isPlatformSuperAdmin(client, Number(req.user?.id));
+        if (!callerIsSuperAdmin) {
+          throw Object.assign(
+            new Error('Akses ditolak: Hanya Super Admin yang dapat mengubah akun atau menetapkan role Super Admin.'),
+            { statusCode: 403, code: 'FORBIDDEN_SUPER_ADMIN_ROLE' }
+          );
+        }
       }
 
       const updateRes = await client.query(
@@ -295,6 +332,17 @@ export function createUsersRouter(pool: Pool): Router {
         });
       }
 
+      if (await isPlatformSuperAdmin(pool, userId)) {
+        const callerIsSuperAdmin = await isPlatformSuperAdmin(pool, Number(req.user?.id));
+        if (!callerIsSuperAdmin) {
+          return res.status(403).json({
+            status: 'ERROR',
+            code: 'FORBIDDEN_SUPER_ADMIN_ROLE',
+            message: 'Akses ditolak: Hanya Super Admin yang dapat mengubah status akun Super Admin.'
+          });
+        }
+      }
+
       const resUpdate = await pool.query(
         `UPDATE users SET is_active = $1, updated_at = NOW() WHERE id = $2 RETURNING id, email, full_name, is_active`,
         [targetActive, userId]
@@ -342,6 +390,18 @@ export function createUsersRouter(pool: Pool): Router {
       if (userRes.rows.length === 0) {
         await client.query('ROLLBACK');
         return res.status(404).json({ status: 'ERROR', code: 'USER_NOT_FOUND', message: 'User tidak ditemukan.' });
+      }
+
+      if (await isPlatformSuperAdmin(client, userId)) {
+        const callerIsSuperAdmin = await isPlatformSuperAdmin(client, Number(req.user?.id));
+        if (!callerIsSuperAdmin) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({
+            status: 'ERROR',
+            code: 'FORBIDDEN_SUPER_ADMIN_ROLE',
+            message: 'Akses ditolak: Hanya Super Admin yang dapat mereset password akun Super Admin.'
+          });
+        }
       }
 
       const targetUser = userRes.rows[0];

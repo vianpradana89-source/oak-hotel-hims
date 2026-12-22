@@ -23,6 +23,7 @@ export interface GuestPickerReservation {
   guest_name: string | null;
   room_number: string | null;
   bid: string | null;
+  guest_phone?: string | null;
 }
 
 interface Props {
@@ -40,6 +41,7 @@ interface Props {
     reservation_id: number;
     guest_name: string | null;
     room_number: string | null;
+    guest_phone?: string | null;
   }) => void;
   /**
    * Bila true, input pelanggan manual (Nama Tamu / Nomor Meja) TIDAK
@@ -121,6 +123,7 @@ export default function GuestPicker({
         guest_name: r.guest_name ?? null,
         room_number: r.room_number ?? null,
         bid: r.bid ?? null,
+        guest_phone: r.guest_phone ?? r.booker_phone ?? null,
       }));
       setItems(rows);
       lastFetchPropertyRef.current = reqPropertyId;
@@ -147,6 +150,7 @@ export default function GuestPicker({
       reservation_id: guest.reservation_id,
       guest_name: guest.guest_name,
       room_number: guest.room_number,
+      guest_phone: guest.guest_phone ?? null,
     });
   };
 

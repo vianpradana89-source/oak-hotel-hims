@@ -34,6 +34,19 @@ export interface PenjualanBidChild {
   unapplied_advance_deposit?: number;
   /** KB-1: ID deposit ADVANCE_PAYMENT aktif untuk aksi Gunakan DP */
   active_advance_deposit_id?: number | null;
+  /** Minibar: jumlah transaksi minibar pada reservasi ini */
+  minibar_count?: number;
+  /** Minibar: total nominal transaksi minibar pada reservasi ini */
+  minibar_total?: number;
+  /** Minibar: ringkasan produk minibar yang dikonsumsi tamu */
+  minibar_summary?: string | null;
+  /** Minibar: daftar item transaksi minibar pada reservasi ini */
+  minibar_charges?: Array<{
+    id?: number | string;
+    transaction_no?: string;
+    description: string;
+    amount: number;
+  }>;
 }
 
 export type PenjualanTotalsScope = 'PERIOD_ACTIVITY';
@@ -133,6 +146,19 @@ export interface BookingReservationLifecycleRow {
   unapplied_advance_deposit?: number;
   /** KB-1: ID deposit ADVANCE_PAYMENT aktif untuk aksi Gunakan DP */
   active_advance_deposit_id?: number | null;
+  /** Minibar: jumlah transaksi minibar pada reservasi ini */
+  minibar_count?: number;
+  /** Minibar: total nominal transaksi minibar pada reservasi ini */
+  minibar_total?: number;
+  /** Minibar: ringkasan produk minibar yang dikonsumsi tamu */
+  minibar_summary?: string | null;
+  /** Minibar: daftar item transaksi minibar pada reservasi ini */
+  minibar_charges?: Array<{
+    id?: number | string;
+    transaction_no?: string;
+    description: string;
+    amount: number;
+  }>;
 }
 
 /**
@@ -147,6 +173,23 @@ export function isPiutangPresentedRow(row: any): boolean {
   if (!row) return false;
   const txType = String(row.transaction_type || '').toUpperCase();
   if (txType !== 'SALE') return false;
+
+  const rowTxStat = String(row.transaction_status || '').toUpperCase();
+  const rowOpSheet = String(
+    row.booking_bid_group?.operational_sheet ||
+    row.booking_bid_group?.canonical_operational_sheet ||
+    row.operational_sheet ||
+    row.canonical_operational_sheet ||
+    row.sheet ||
+    ''
+  ).toUpperCase();
+  if (
+    rowOpSheet === 'BATAL' ||
+    rowOpSheet === 'HAPUS' ||
+    ['VOIDED', 'REVERSED', 'CANCELLED'].includes(rowTxStat)
+  ) {
+    return false;
+  }
 
   const payResp = String(
     row.booking_bid_group?.payment_responsibility ||
@@ -427,9 +470,11 @@ function worstVerificationStatus(statuses: Array<string | null | undefined>): 'U
 }
 
 export function buildChild(reservationId: number | null, members: any[], includePosStats?: boolean): PenjualanBidChild {
-  const primary = members[0];
-  const gross = members.reduce((sum, row) => sum + roundIdr(row.amount), 0);
-  const discount = members.reduce((sum, row) => sum + roundIdr(row.discount_amount), 0);
+  const activeMembers = members.filter((row) => operationalSheetOf(row) !== 'BATAL');
+  const finMembers = activeMembers.length > 0 ? activeMembers : members;
+  const primary = activeMembers[0] || members[0];
+  const gross = finMembers.reduce((sum, row) => sum + Math.abs(roundIdr(row.amount)), 0);
+  const discount = finMembers.reduce((sum, row) => sum + Math.abs(roundIdr(row.discount_amount)), 0);
   const net = members.reduce((sum, row) => sum + saleNet(row), 0);
 
   // Split members into POS and room (non-POS) groups so that the room
@@ -488,6 +533,35 @@ export function buildChild(reservationId: number | null, members: any[], include
     { ...primary, verification_status: aggregatedVerification },
     canonicalSheet
   );
+
+  // Extract Minibar charges from member transactions or canonical folio summary
+  const minibarMembers = members.filter((m) => {
+    const catCode = String(m.category_code || '').toUpperCase();
+    const srcType = String(m.source_type || '').toUpperCase();
+    const desc = String(m.description || '').toUpperCase();
+    return catCode === 'MINIBAR_SALES' || srcType === 'MINIBAR' || desc.includes('MINIBAR');
+  });
+  const minibarCharges = minibarMembers.map((m) => ({
+    id: m.id,
+    transaction_no: m.transaction_no ? String(m.transaction_no) : undefined,
+    description: String(m.description || 'Pembelian Minibar Kamar').trim(),
+    amount: saleNet(m),
+  }));
+  const memberMinibarTotal = minibarCharges.reduce((s, c) => s + c.amount, 0);
+  const canonicalMinibarCount = Number(primary.minibar_count ?? 0);
+  const canonicalMinibarTotal = roundIdr(primary.minibar_total ?? 0);
+  const canonicalMinibarSummary = primary.minibar_summary ? String(primary.minibar_summary).trim() : null;
+
+  const effectiveMinibarCount = Math.max(minibarCharges.length, canonicalMinibarCount);
+  const effectiveMinibarTotal = memberMinibarTotal > 0 ? memberMinibarTotal : canonicalMinibarTotal;
+  const effectiveMinibarSummary =
+    minibarCharges.length > 0
+      ? minibarCharges
+          .map((c) => c.description.replace(/^Tagihan Minibar Kamar\s*\S*\s*:\s*/i, '').trim())
+          .filter(Boolean)
+          .join(' | ')
+      : canonicalMinibarSummary;
+
   return {
     reservation_id: reservationId,
     primary_transaction_id: primary.id,
@@ -513,6 +587,14 @@ export function buildChild(reservationId: number | null, members: any[], include
         : {}),
       ...(unappliedAdvanceDeposit > 0
         ? { unapplied_advance_deposit: unappliedAdvanceDeposit, active_advance_deposit_id: activeAdvanceDepositId }
+        : {}),
+      ...(effectiveMinibarCount > 0 || effectiveMinibarTotal > 0
+        ? {
+            minibar_count: effectiveMinibarCount,
+            minibar_total: effectiveMinibarTotal,
+            minibar_summary: effectiveMinibarSummary,
+            ...(minibarCharges.length > 0 ? { minibar_charges: minibarCharges } : {}),
+          }
         : {}),
   };
 }
@@ -611,10 +693,15 @@ function buildGroup(
     parentCanonicalSheet
   );
 
+  const groupPrimary =
+    members.find(
+      (m) => String(m.transaction_status || '').toUpperCase() === 'POSTED' && operationalSheetOf(m) !== 'BATAL'
+    ) || members[0];
+
   return {
     bid,
     booking_id: bookingId,
-    guest_name: String(members[0].party_name || members[0].guest_name_snapshot || '').trim() || '-',
+    guest_name: String(groupPrimary.party_name || groupPrimary.guest_name_snapshot || members[0].party_name || members[0].guest_name_snapshot || '').trim() || '-',
     room_count: children.length,
     stay_type_label: stayTypeLabel(children.map((child) => child.stay_type)),
     totals_scope: 'PERIOD_ACTIVITY',
@@ -631,7 +718,7 @@ function buildGroup(
     canonical_operational_sheet: parentCanonicalSheet,
     audit_verification_status: parentVerification,
     children,
-    primary: members[0],
+    primary: groupPrimary,
     members,
   };
 }
@@ -669,6 +756,13 @@ export function presentBidGroupedSales(presented: any[], options?: BidGroupingOp
             ? {
                 pos_order_count: canonicalSettlement.pos_order_count ?? 0,
                 pos_open_count:  canonicalSettlement.pos_open_count  ?? 0,
+              }
+            : {}),
+          ...((canonicalSettlement.minibar_count ?? 0) > 0 || (canonicalSettlement.minibar_total ?? 0) > 0
+            ? {
+                minibar_count: canonicalSettlement.minibar_count ?? 0,
+                minibar_total: canonicalSettlement.minibar_total ?? 0,
+                minibar_summary: canonicalSettlement.minibar_summary ?? null,
               }
             : {}),
         }
@@ -780,6 +874,14 @@ WITH net_charges AS (
     COALESCE(SUM(CASE
       WHEN fe.direction = 'DEBIT'
         AND fe.entry_type NOT IN ('PAYMENT_VOID', 'PAYMENT_REVERSAL', 'REFUND_DEBIT', 'DEPOSIT_UNAPPLY')
+        AND (
+          COALESCE(fe.is_voided, FALSE) = FALSE
+          OR EXISTS (
+            SELECT 1 FROM folio_entries rev
+            WHERE rev.reversal_of_entry_id = fe.id
+              AND rev.direction = 'CREDIT'
+          )
+        )
       THEN fe.amount ELSE 0 END), 0) AS gross_charges,
     COALESCE(SUM(CASE
       WHEN fe.direction = 'CREDIT'
@@ -801,6 +903,14 @@ WITH net_charges AS (
     COUNT(CASE
       WHEN fe.direction = 'DEBIT'
         AND fe.entry_type NOT IN ('PAYMENT_VOID', 'PAYMENT_REVERSAL', 'REFUND_DEBIT', 'DEPOSIT_UNAPPLY')
+        AND (
+          COALESCE(fe.is_voided, FALSE) = FALSE
+          OR EXISTS (
+            SELECT 1 FROM folio_entries rev
+            WHERE rev.reversal_of_entry_id = fe.id
+              AND rev.direction = 'CREDIT'
+          )
+        )
       THEN 1 END) AS charge_count
   FROM folio_entries fe
   WHERE fe.property_id = $1
@@ -876,6 +986,14 @@ hotel_collectible AS (
       WHEN fe.direction = 'DEBIT'
         AND fe.entry_type NOT IN ('PAYMENT_VOID', 'PAYMENT_REVERSAL', 'REFUND_DEBIT', 'DEPOSIT_UNAPPLY')
         AND COALESCE(fe.source_type, fe.entry_type, '') <> 'ROOM_CHARGE'
+        AND (
+          COALESCE(fe.is_voided, FALSE) = FALSE
+          OR EXISTS (
+            SELECT 1 FROM folio_entries rev
+            WHERE rev.reversal_of_entry_id = fe.id
+              AND rev.direction = 'CREDIT'
+          )
+        )
       THEN fe.amount ELSE 0 END), 0) AS gross_collectible,
     COALESCE(SUM(CASE
       WHEN fe.direction = 'CREDIT'
@@ -919,12 +1037,34 @@ folio_payment_fallback AS (
    SELECT
      po.reservation_id,
      COUNT(*) AS pos_order_count,
-     SUM(CASE WHEN po.status = 'OPEN' THEN 1 ELSE 0 END) AS pos_open_count
+     SUM(CASE WHEN po.status IN ('OPEN', 'BILLED_TO_ROOM') THEN 1 ELSE 0 END) AS pos_open_count
    FROM pos_orders po
    WHERE po.property_id = $1
      AND po.reservation_id = ANY($2)
-     AND po.status IN ('OPEN', 'PAID')
+     AND po.status IN ('OPEN', 'PAID', 'BILLED_TO_ROOM')
    GROUP BY po.reservation_id
+ ),
+ minibar_counts AS (
+   SELECT
+     fe.reservation_id,
+     COUNT(*)::int AS minibar_count,
+     COALESCE(SUM(fe.amount), 0) AS minibar_total,
+     STRING_AGG(
+       REGEXP_REPLACE(COALESCE(fe.description, ''), '^Tagihan Minibar Kamar\s*\S*\s*:\s*', '', 'i'),
+       ' | ' ORDER BY fe.id ASC
+     ) AS minibar_summary
+   FROM folio_entries fe
+   WHERE fe.property_id = $1
+     AND fe.reservation_id = ANY($2)
+     AND fe.direction = 'DEBIT'
+     AND COALESCE(fe.is_voided, FALSE) = FALSE
+     AND fe.reversal_of_entry_id IS NULL
+     AND (
+       UPPER(COALESCE(fe.entry_type, '')) = 'MINIBAR'
+       OR UPPER(COALESCE(fe.source_type, '')) = 'MINIBAR'
+       OR UPPER(COALESCE(fe.revenue_category, '')) = 'MINIBAR_SALES'
+     )
+   GROUP BY fe.reservation_id
  ),
  unapplied_deposits AS (
    SELECT
@@ -967,6 +1107,7 @@ SELECT
   r.stay_status,
   r.total_price AS fallback_total_price,
   r.subtotal_amount,
+  r.discount_amount AS persisted_discount_amount,
   r.amount_paid AS persisted_amount_paid,
   COALESCE(nc.gross_charges, 0) AS gross_charges,
   COALESCE(nc.charge_reversals, 0) AS charge_reversals,
@@ -986,6 +1127,9 @@ SELECT
   COALESCE(fpf.folio_paid, 0) AS folio_paid,
   COALESCE(pc.pos_order_count, 0) AS pos_order_count,
   COALESCE(pc.pos_open_count, 0) AS pos_open_count,
+  COALESCE(mbc.minibar_count, 0) AS minibar_count,
+  COALESCE(mbc.minibar_total, 0) AS minibar_total,
+  mbc.minibar_summary,
   COALESCE(ud.unapplied_advance_deposit, 0) AS unapplied_advance_deposit,
   ud.active_advance_deposit_id
 FROM reservations r
@@ -998,6 +1142,7 @@ LEFT JOIN hotel_collectible hc ON hc.reservation_id = r.id
 LEFT JOIN nightly_fallback nf ON nf.reservation_id = r.id
 LEFT JOIN folio_payment_fallback fpf ON fpf.reservation_id = r.id
 LEFT JOIN pos_counts pc ON pc.reservation_id = r.id
+LEFT JOIN minibar_counts mbc ON mbc.reservation_id = r.id
 LEFT JOIN unapplied_deposits ud ON ud.reservation_id = r.id
 WHERE b.property_id = $1
   AND r.id = ANY($2)
@@ -1056,15 +1201,19 @@ ORDER BY r.booking_id, r.stay_sequence, r.id
     const canonicalEffectivePaid = ordinaryAmountPaid + appliedDeposit;
 
     // Net charges calculation (parity with calculateReservationFinancials)
+    const persistedDiscountAmount = Math.round(Number(row.persisted_discount_amount || 0));
     let netTotalCharges: number;
     if (chargeCount > 0) {
       netTotalCharges = Math.max(0, grossCharges - chargeReversals);
-      if (
-        commercialDiscounts > 0
-        && subtotalAmount > 0
-        && roomChargePosted > 0
-        && Math.abs(roomChargePosted - subtotalAmount) <= 1
-      ) {
+      const shouldSubtractDiscount =
+        commercialDiscounts > 0 &&
+        roomChargePosted > 0 &&
+        (
+          (subtotalAmount > 0 && Math.abs(roomChargePosted - subtotalAmount) <= 1) ||
+          (persistedDiscountAmount > 0 && roomChargePosted > fallbackTotalPrice && Math.abs(roomChargePosted - persistedDiscountAmount - fallbackTotalPrice) <= 1) ||
+          subtotalAmount <= 0
+        );
+      if (shouldSubtractDiscount) {
         netTotalCharges = Math.max(0, netTotalCharges - commercialDiscounts);
       }
     } else {
@@ -1095,6 +1244,9 @@ ORDER BY r.booking_id, r.stay_sequence, r.id
       canonical_remaining_balance: remaining,
       pos_order_count: posOrderCount,
       pos_open_count: posOpenCount,
+      minibar_count: Math.max(0, Number(row.minibar_count || 0)),
+      minibar_total: Math.max(0, Math.round(Number(row.minibar_total || 0))),
+      minibar_summary: row.minibar_summary ? String(row.minibar_summary).trim() : null,
       unapplied_advance_deposit: unappliedAdvanceDeposit,
       active_advance_deposit_id: activeAdvanceDepositId,
     };

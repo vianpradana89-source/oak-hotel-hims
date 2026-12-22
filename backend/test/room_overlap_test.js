@@ -3,7 +3,23 @@
 // Usage: node test/room_overlap_test.js [baseUrl]
 
 const { Pool } = require('pg');
-const { generateToken } = require('../dist/domains/auth/authService');
+const {
+  assertSafeTestDatabase,
+  captureBaselineGuestFloor,
+  resolveSuperAdminActor,
+  createFrontOfficeFixtureActor,
+  cleanupFrontOfficeFixtureActor,
+  settleCollectibleFolioForCheckout,
+  captureBaselineCustodyFloor,
+  prepareReservationForPositiveCheckin,
+  prepareReservationForPositiveCheckout,
+  markPlannedStorageKeysCommitted,
+  recordCleanupRollback,
+  cleanupCommittedAndOrphanTrackedFiles,
+  planTrackedEvidenceFileDeletion,
+  executeTrackedEvidenceFileDeletion,
+  cleanupOwnedGuestRows
+} = require('./legacy_integration_fixture_support');
 
 const baseUrl = (process.argv[2] || 'http://localhost:5000').replace(/\/$/, '');
 const runId = `PHASE1C2C-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
@@ -18,7 +34,18 @@ const fixture = {
   roomTypeId: null,
   roomCategoryId: null,
   ratePlanId: null,
-  identityNumber: null
+  identityNumber: null,
+  superAdminActor: null,
+  foActor: null,
+  baselineMaxGuestId: 0,
+  baselineMaxCustodyId: 0,
+  paymentTracker: {
+    evidenceFilePaths: [],
+    evidenceIds: [],
+    paymentTransactionIds: [],
+    folioEntryIds: [],
+    auditRecordIds: []
+  }
 };
 
 let fetchFn = globalThis.fetch;
@@ -81,8 +108,9 @@ async function request(method, path, body, correlationSuffix = '', authToken = n
     'Content-Type': 'application/json',
     'X-Correlation-Id': correlationId
   };
-  if (authToken) {
-    headers['Authorization'] = `Bearer ${authToken}`;
+  const effectiveToken = authToken || fixture.superAdminActor?.token || null;
+  if (effectiveToken) {
+    headers['Authorization'] = `Bearer ${effectiveToken}`;
   }
   const resp = await fetchFn(`${baseUrl}${path}`, {
     method,
@@ -105,6 +133,8 @@ async function createOverlapFixture(client) {
   const roomTypeName = `Overlap ${runId}`.slice(0, 100);
   fixture.identityNumber = `3171${String(Date.now()).slice(-12)}`;
 
+  await client.query('BEGIN');
+  try {
   const property = await client.query(
     `INSERT INTO properties (name, property_code, timezone, currency, address, is_active)
      VALUES ($1, $2, 'Asia/Jakarta', 'IDR', 'Overlap test fixture', TRUE)
@@ -162,6 +192,21 @@ async function createOverlapFixture(client) {
      FROM generate_series(30, 419) AS day_offset`,
     [fixture.roomTypeId, roomTypeName]
   );
+
+  fixture.superAdminActor = await resolveSuperAdminActor(client, {
+    propertyId: fixture.propertyId
+  });
+  fixture.foActor = await createFrontOfficeFixtureActor(client, {
+    propertyId: fixture.propertyId,
+    runId,
+    useCallerTransaction: true
+  });
+  await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    fixture.propertyId = null;
+    throw err;
+  }
 }
 
 async function getRooms() {
@@ -223,40 +268,132 @@ async function createReservation(roomId, checkIn, checkOut, label) {
 }
 
 async function cleanupFixture(client) {
-  if (!fixture.propertyId) return;
+  if (!fixture.propertyId) {
+    await cleanupCommittedAndOrphanTrackedFiles(client, fixture.paymentTracker);
+    return;
+  }
 
+  let pendingEvidenceKeys = [];
   await client.query('BEGIN');
   try {
-    // Covers checkout-created tasks if an earlier reservation cleanup failed.
+    const propResRows = await client.query(
+      `SELECT r.id
+       FROM reservations r
+       JOIN bookings b ON b.id = r.booking_id
+       WHERE b.property_id = $1`,
+      [fixture.propertyId]
+    );
+    const propReservationIds = propResRows.rows.map((r) => Number(r.id)).filter((id) => id > 0);
+    pendingEvidenceKeys = await planTrackedEvidenceFileDeletion(
+      client,
+      propReservationIds,
+      fixture.paymentTracker
+    );
+    const propGuestRows = await client.query(
+      `SELECT DISTINCT rg.guest_id, r.guest_name
+       FROM reservation_guests rg
+       JOIN reservations r ON r.id = rg.reservation_id
+       JOIN bookings b ON b.id = r.booking_id
+       WHERE b.property_id = $1
+         AND rg.guest_id IS NOT NULL`,
+      [fixture.propertyId]
+    );
+    const trackedPropGuestIds = Array.from(new Set([
+      ...propGuestRows.rows.map((r) => Number(r.guest_id)).filter((id) => id > 0),
+      ...((fixture.paymentTracker && fixture.paymentTracker.ownedGuestIds) || []).map(Number).filter((id) => id > 0)
+    ]));
+    const trackedPropGuestNames = Array.from(new Set([
+      ...propGuestRows.rows.map((r) => String(r.guest_name || '').trim()).filter(Boolean),
+      ...((fixture.paymentTracker && fixture.paymentTracker.ownedGuestNames) || []).map((n) => String(n || '').trim()).filter(Boolean)
+    ]));
+    await client.query('DELETE FROM identity_custody WHERE property_id = $1', [fixture.propertyId]);
+    await client.query('DELETE FROM identity_document_uploads WHERE property_id = $1', [fixture.propertyId]);
+
     await client.query('DELETE FROM housekeeping_tasks WHERE property_id = $1', [fixture.propertyId]);
-    // Every successful fixture reservation projects its ROOM_CHARGE folio row
-    // into this run-exclusive property's canonical Transaction Domain.
+    await client.query(
+      `DELETE FROM payment_evidences
+       WHERE reservation_id IN (
+         SELECT r.id FROM reservations r
+         JOIN bookings b ON b.id = r.booking_id
+         WHERE b.property_id = $1
+       )`,
+      [fixture.propertyId]
+    );
+    await client.query(
+      `DELETE FROM payment_allocations
+       WHERE reservation_id IN (
+         SELECT r.id FROM reservations r
+         JOIN bookings b ON b.id = r.booking_id
+         WHERE b.property_id = $1
+       )`,
+      [fixture.propertyId]
+    );
+    await client.query(
+      `DELETE FROM folio_entries
+       WHERE reservation_id IN (
+         SELECT r.id FROM reservations r
+         JOIN bookings b ON b.id = r.booking_id
+         WHERE b.property_id = $1
+       )`,
+      [fixture.propertyId]
+    );
+    await client.query(
+      `DELETE FROM payment_transactions
+       WHERE reservation_id IN (
+         SELECT r.id FROM reservations r
+         JOIN bookings b ON b.id = r.booking_id
+         WHERE b.property_id = $1
+       )`,
+      [fixture.propertyId]
+    );
+    await client.query(
+      `DELETE FROM reservation_nightly_rates
+       WHERE property_id = $1
+          OR reservation_id IN (
+            SELECT r.id FROM reservations r
+            JOIN bookings b ON b.id = r.booking_id
+            WHERE b.property_id = $1
+          )`,
+      [fixture.propertyId]
+    );
+    await client.query('DELETE FROM reservation_room_moves WHERE property_id = $1', [fixture.propertyId]);
     await client.query('DELETE FROM transaction_attachments WHERE property_id = $1', [fixture.propertyId]);
     await client.query('DELETE FROM transaction_lines WHERE property_id = $1', [fixture.propertyId]);
     await client.query('DELETE FROM transactions WHERE property_id = $1', [fixture.propertyId]);
     await client.query('DELETE FROM transaction_daily_sequences WHERE property_id = $1', [fixture.propertyId]);
+    await client.query('DELETE FROM booking_create_requests WHERE property_id = $1 OR booking_id IN (SELECT id FROM bookings WHERE property_id = $1)', [fixture.propertyId]);
+    await client.query('DELETE FROM reservations WHERE booking_id IN (SELECT id FROM bookings WHERE property_id = $1)', [fixture.propertyId]);
+    await client.query('DELETE FROM bookings WHERE property_id = $1', [fixture.propertyId]);
+    await client.query('DELETE FROM availability_locks WHERE room_type_id = $1', [fixture.roomTypeId]);
     await client.query('DELETE FROM availability_dates WHERE room_type_id = $1', [fixture.roomTypeId]);
     await client.query('DELETE FROM rate_plans WHERE id = $1', [fixture.ratePlanId]);
     await client.query('DELETE FROM rooms WHERE property_id = $1', [fixture.propertyId]);
     await client.query('DELETE FROM room_types WHERE id = $1', [fixture.roomTypeId]);
     await client.query('DELETE FROM room_categories WHERE id = $1', [fixture.roomCategoryId]);
-    await client.query(
-      `DELETE FROM guests
-       WHERE created_property_id = $1
-         AND full_name LIKE $2`,
-      [fixture.propertyId, `${runId}%`]
-    );
+    await cleanupFrontOfficeFixtureActor(client, fixture.foActor);
+    await cleanupOwnedGuestRows(client, trackedPropGuestIds, {
+      ownedGuestIds: trackedPropGuestIds,
+      ownedGuestNames: trackedPropGuestNames,
+      baselineMaxGuestId: fixture.baselineMaxGuestId,
+      ownedGuestNamePrefixes: [runId],
+      propertyId: fixture.propertyId
+    });
     await client.query('DELETE FROM property_housekeeping_settings WHERE property_id = $1', [fixture.propertyId]);
     await client.query('DELETE FROM property_pricing_settings WHERE property_id = $1', [fixture.propertyId]);
-    // The generated property is exclusive to this test run, including audit
-    // entries emitted by checkout housekeeping flows without this correlation ID.
+    await client.query('DELETE FROM property_quick_booking_rules WHERE property_id = $1', [fixture.propertyId]);
     await client.query('DELETE FROM audit_logs WHERE property_id = $1', [fixture.propertyId]);
     await client.query('DELETE FROM properties WHERE id = $1', [fixture.propertyId]);
     await client.query('COMMIT');
+    markPlannedStorageKeysCommitted(fixture.paymentTracker, pendingEvidenceKeys);
   } catch (err) {
     await client.query('ROLLBACK');
+    recordCleanupRollback(fixture.paymentTracker, [], pendingEvidenceKeys);
     throw err;
   }
+  await executeTrackedEvidenceFileDeletion(pendingEvidenceKeys, {
+    paymentTracker: fixture.paymentTracker,
+    committedConfirmed: true
+  });
 }
 
 function trackCancellationRelease(reservationId) {
@@ -536,6 +673,7 @@ async function getAvailabilitySnapshot(client, roomTypes, startDate, endDateExcl
 }
 
 async function cleanupRun(client, roomStatusBaseline, availabilityBaseline) {
+  let pendingEvidenceKeys = [];
   await client.query('BEGIN');
   try {
     const trackedIds = Array.from(createdReservationIds.values());
@@ -572,6 +710,8 @@ async function cleanupRun(client, roomStatusBaseline, availabilityBaseline) {
       .map((r) => Number(r.id))
       .filter((v) => Number.isFinite(v));
 
+    const candidateGuestIds = [];
+    const candidateGuestNames = [];
     if (bookingIds.length > 0) {
       await client.query(
         `SELECT id
@@ -593,6 +733,31 @@ async function cleanupRun(client, roomStatusBaseline, availabilityBaseline) {
         [reservationIds]
       );
 
+      const rgRes = await client.query(
+        `SELECT DISTINCT rg.guest_id, r.guest_name
+         FROM reservation_guests rg
+         JOIN reservations r ON r.id = rg.reservation_id
+         WHERE rg.reservation_id = ANY($1::int[])
+           AND rg.guest_id IS NOT NULL`,
+        [reservationIds]
+      );
+      for (const row of rgRes.rows) {
+        candidateGuestIds.push(Number(row.guest_id));
+        if (row.guest_name && String(row.guest_name).trim()) {
+          candidateGuestNames.push(String(row.guest_name).trim());
+        }
+      }
+
+      await client.query(
+        `DELETE FROM transaction_attachments
+         WHERE transaction_id IN (SELECT id FROM transactions WHERE reservation_id = ANY($1::int[]))`,
+        [reservationIds]
+      );
+      await client.query(
+        `DELETE FROM transaction_lines
+         WHERE transaction_id IN (SELECT id FROM transactions WHERE reservation_id = ANY($1::int[]))`,
+        [reservationIds]
+      );
       await client.query(
         `DELETE FROM transactions WHERE reservation_id = ANY($1::int[])`,
         [reservationIds]
@@ -698,13 +863,40 @@ async function cleanupRun(client, roomStatusBaseline, availabilityBaseline) {
         [reservationIds]
       );
 
+      await client.query('DELETE FROM identity_custody WHERE reservation_id = ANY($1::int[])', [reservationIds]);
+      pendingEvidenceKeys = await planTrackedEvidenceFileDeletion(
+        client,
+        reservationIds,
+        fixture.paymentTracker
+      );
+
+      await client.query(
+        'DELETE FROM payment_evidences WHERE reservation_id = ANY($1::int[])',
+        [reservationIds]
+      );
+
+      await client.query(
+        'DELETE FROM payment_allocations WHERE reservation_id = ANY($1::int[])',
+        [reservationIds]
+      );
+
+      await client.query(
+        'DELETE FROM folio_entries WHERE reservation_id = ANY($1::int[])',
+        [reservationIds]
+      );
+
       await client.query(
         'DELETE FROM payment_transactions WHERE reservation_id = ANY($1::int[])',
         [reservationIds]
       );
 
       await client.query(
-        'DELETE FROM folio_entries WHERE reservation_id = ANY($1::int[])',
+        'DELETE FROM reservation_nightly_rates WHERE reservation_id = ANY($1::int[])',
+        [reservationIds]
+      );
+
+      await client.query(
+        'DELETE FROM reservation_room_moves WHERE reservation_id = ANY($1::int[])',
         [reservationIds]
       );
 
@@ -725,9 +917,12 @@ async function cleanupRun(client, roomStatusBaseline, availabilityBaseline) {
       );
     }
 
-    // Delete booking headers only AFTER their child reservations are gone.
-    // The correlation/guest prefix guard prevents deletion of unrelated bookings.
     if (bookingIds.length > 0) {
+      await client.query(
+        'DELETE FROM booking_create_requests WHERE booking_id = ANY($1::bigint[])',
+        [bookingIds]
+      );
+      await client.query('DELETE FROM identity_custody WHERE booking_id = ANY($1::bigint[])', [bookingIds]);
       const deletedBookings = await client.query(
         `DELETE FROM bookings b
          WHERE b.id = ANY($1::bigint[])
@@ -764,6 +959,24 @@ async function cleanupRun(client, roomStatusBaseline, availabilityBaseline) {
       }
     }
 
+    for (const gid of (fixture.paymentTracker && fixture.paymentTracker.ownedGuestIds) || []) {
+      if (Number(gid) > 0) candidateGuestIds.push(Number(gid));
+    }
+    for (const gname of (fixture.paymentTracker && fixture.paymentTracker.ownedGuestNames) || []) {
+      if (gname && String(gname).trim()) candidateGuestNames.push(String(gname).trim());
+    }
+    if (fixture.propertyId) {
+      await client.query('DELETE FROM identity_document_uploads WHERE property_id = $1', [fixture.propertyId]);
+    }
+    await cleanupOwnedGuestRows(client, {
+      candidateGuestIds,
+      ownedGuestIds: candidateGuestIds,
+      ownedGuestNames: candidateGuestNames,
+      baselineMaxGuestId: fixture.baselineMaxGuestId,
+      ownedNamePrefixes: [runId],
+      propertyId: fixture.propertyId
+    });
+
     for (const [roomId, status] of roomStatusBaseline.entries()) {
       await client.query(
         'UPDATE rooms SET status = $1 WHERE id = $2',
@@ -778,10 +991,16 @@ async function cleanupRun(client, roomStatusBaseline, availabilityBaseline) {
     );
 
     await client.query('COMMIT');
+    markPlannedStorageKeysCommitted(fixture.paymentTracker, pendingEvidenceKeys);
   } catch (err) {
     await client.query('ROLLBACK');
+    recordCleanupRollback(fixture.paymentTracker, [], pendingEvidenceKeys);
     throw err;
   }
+  await executeTrackedEvidenceFileDeletion(pendingEvidenceKeys, {
+    paymentTracker: fixture.paymentTracker,
+    committedConfirmed: true
+  });
 }
 
 async function verifyPostCleanup(client, baseline, roomStatusBaseline, availabilityBaseline) {
@@ -850,6 +1069,10 @@ async function run() {
 
   let scenarioFailure = null;
   try {
+    await assertSafeTestDatabase(client);
+    fixture.baselineMaxGuestId = await captureBaselineGuestFloor(client);
+    fixture.baselineMaxCustodyId = await captureBaselineCustodyFloor(client);
+
     await client.query('BEGIN');
     try {
       await createOverlapFixture(client);
@@ -885,15 +1108,7 @@ async function run() {
     const baselineRoomTypes = [...new Set([String(roomA.name), String(roomB.name), String(scenarioDRoom.name)])];
     availabilityBaseline = await getAvailabilitySnapshot(client, baselineRoomTypes, availabilityStart, availabilityEnd);
 
-    const foAuthToken = generateToken({
-      id: 77001,
-      email: `fo-${runId}@test.oak`,
-      username: `fo-${runId}`,
-      full_name: 'Front Office Tester',
-      role: 'Front Office',
-      role_id: null,
-      property_id: fixture.propertyId
-    });
+    const foAuthToken = fixture.foActor.token;
 
     // A. overlapping create -> 409
     {
@@ -931,6 +1146,13 @@ async function run() {
       await establishSellableRoomStatus(client, scenarioDRoom.id);
       const base = await createReservation(scenarioDRoom.id, day(15), day(17), 'D1');
       expect(base.status === 201, `D1 create failed: ${base.status} ${base.text}`);
+      await prepareReservationForPositiveCheckout(pool, {
+        reservationId: Number(base.json?.data?.id),
+        propertyId: Number(scenarioDRoom.property_id),
+        actor: fixture.superAdminActor,
+        paymentTracker: fixture.paymentTracker,
+        baselineMaxCustodyId: fixture.baselineMaxCustodyId
+      });
       const checkout = await request('POST', `/api/reservations/${base.json?.data?.id}/checkout`, { property_id: scenarioDRoom.property_id, skip_inspection: true }, 'D1-checkout');
       expect(checkout.status === 200, `D1 checkout failed: ${checkout.status} ${checkout.text}`);
       trackCheckoutRelease(base.json?.data?.id);
@@ -944,6 +1166,15 @@ async function run() {
     {
       const base = await createReservation(roomA.id, day(20), day(22), 'E1');
       expect(base.status === 201, `E1 create failed: ${base.status} ${base.text}`);
+      await prepareReservationForPositiveCheckin(pool, {
+        reservationId: Number(base.json?.data?.id),
+        propertyId: Number(roomA.property_id),
+        actor: fixture.superAdminActor,
+        paymentTracker: fixture.paymentTracker,
+        baselineMaxGuestId: fixture.baselineMaxGuestId,
+        baselineMaxCustodyId: fixture.baselineMaxCustodyId,
+        runId
+      });
       const checkin = await request('POST', `/api/reservations/${base.json?.data?.id}/checkin`, { property_id: roomA.property_id, force: true, override_guest_identity: true, override_housekeeping: true }, 'E1-checkin');
       expect(checkin.status === 200, `E1 checkin failed: ${checkin.status} ${checkin.text}`);
       const overlapCheckedIn = await createReservation(roomA.id, day(21), day(23), 'E2');
@@ -989,6 +1220,15 @@ async function run() {
       await establishSellableRoomStatus(client, roomA.id);
       const occupied = await createReservation(roomA.id, day(35), day(37), 'H1');
       expect(occupied.status === 201, `H1 occupied create failed: ${occupied.status} ${occupied.text}`);
+      await prepareReservationForPositiveCheckin(pool, {
+        reservationId: Number(occupied.json?.data?.id),
+        propertyId: Number(roomA.property_id),
+        actor: fixture.superAdminActor,
+        paymentTracker: fixture.paymentTracker,
+        baselineMaxGuestId: fixture.baselineMaxGuestId,
+        baselineMaxCustodyId: fixture.baselineMaxCustodyId,
+        runId
+      });
       const checkinOccupied = await request('POST', `/api/reservations/${occupied.json?.data?.id}/checkin`, { property_id: roomA.property_id, force: true, override_guest_identity: true, override_housekeeping: true }, 'H1-checkin');
       expect(checkinOccupied.status === 200, `H1 checkin failed: ${checkinOccupied.status} ${checkinOccupied.text}`);
 
@@ -1067,6 +1307,11 @@ async function run() {
     } finally {
       client.release();
       await pool.end();
+    }
+    if (scenarioFailure && cleanupError) {
+      scenarioFailure.cleanupError = cleanupError;
+      scenarioFailure.message = `${scenarioFailure.message} | Cleanup also failed: ${cleanupError.message}`;
+      throw scenarioFailure;
     }
     if (cleanupError) throw cleanupError;
   }

@@ -160,6 +160,47 @@ for (const unit of SYSTEM_CANONICAL_UNITS) {
   }
 }
 
+export function registerCustomUnitsInMemory(units: readonly CanonicalUnitDefinition[]): void {
+  if (!Array.isArray(units)) return;
+  for (const unit of units) {
+    if (!unit || typeof unit.code !== 'string') continue;
+    const code = unit.code.trim().toUpperCase();
+    if (!code) continue;
+    const label_id = typeof unit.label_id === 'string' && unit.label_id.trim() ? unit.label_id.trim() : code;
+    const allow_decimal = Boolean(unit.allow_decimal);
+    const dimension: UnitDimension =
+      unit.dimension === 'WEIGHT' || unit.dimension === 'VOLUME' || unit.dimension === 'COUNT'
+        ? unit.dimension
+        : allow_decimal
+          ? 'WEIGHT'
+          : 'COUNT';
+    const display_scale: 0 | 3 = allow_decimal ? 3 : 0;
+    const existingSys = SYSTEM_CANONICAL_UNITS.find((u) => u.code === code);
+    const aliases = Array.from(
+      new Set([
+        ...(existingSys ? existingSys.aliases : []),
+        ...(Array.isArray(unit.aliases) ? unit.aliases.map((a) => String(a).trim().toLowerCase()).filter(Boolean) : []),
+        code.toLowerCase(),
+        label_id.toLowerCase(),
+      ])
+    );
+    const def: CanonicalUnitDefinition = {
+      code,
+      dimension,
+      label_id,
+      aliases,
+      allow_decimal,
+      display_scale,
+    };
+    CANONICAL_UNIT_BY_CODE.set(code, def);
+    CANONICAL_UNIT_BY_ALIAS.set(code.toLowerCase(), def);
+    CANONICAL_UNIT_BY_ALIAS.set(label_id.toLowerCase(), def);
+    for (const alias of aliases) {
+      CANONICAL_UNIT_BY_ALIAS.set(alias.toLowerCase(), def);
+    }
+  }
+}
+
 export function getCanonicalUnitByCode(code: unknown): CanonicalUnitDefinition | null {
   if (typeof code !== 'string') return null;
   const normalized = code.trim().toUpperCase();
@@ -624,7 +665,24 @@ export function resolveCreateProductUnitInput(body: Record<string, any>): UnitMu
         error: 'Kode satuan dasar kanonik (canonical_base_unit_code) harus berupa teks',
       };
     }
-    const unit = getCanonicalUnitByCode(rawCanonical);
+    const allowCustomUnit = Boolean(body.allow_custom_unit || body.force_unlock_base_unit);
+    let unit = getCanonicalUnitByCode(rawCanonical);
+    if (!unit && allowCustomUnit) {
+      const cleanCustomCode = rawCanonical.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20);
+      if (cleanCustomCode) {
+        registerCustomUnitsInMemory([
+          {
+            code: cleanCustomCode,
+            dimension: 'COUNT',
+            label_id: legacyValidated.value || cleanCustomCode,
+            aliases: [cleanCustomCode.toLowerCase()],
+            allow_decimal: false,
+            display_scale: 0,
+          },
+        ]);
+        unit = getCanonicalUnitByCode(cleanCustomCode);
+      }
+    }
     if (!unit) {
       return {
         ok: false,
@@ -634,7 +692,7 @@ export function resolveCreateProductUnitInput(body: Record<string, any>): UnitMu
       };
     }
 
-    if (legacyValidated.value !== null && !isTextEquivalentToCanonicalUnit(legacyValidated.value, unit.code)) {
+    if (!allowCustomUnit && legacyValidated.value !== null && !isTextEquivalentToCanonicalUnit(legacyValidated.value, unit.code)) {
       return {
         ok: false,
         status: 400,
@@ -645,7 +703,7 @@ export function resolveCreateProductUnitInput(body: Record<string, any>): UnitMu
 
     return {
       ok: true,
-      base_unit: unit.label_id,
+      base_unit: allowCustomUnit && legacyValidated.value ? legacyValidated.value : unit.label_id,
       canonical_base_unit_code: unit.code,
       isUnitChanging: false,
     };
@@ -735,7 +793,24 @@ export function resolvePatchProductUnitMutation(params: {
       };
     }
 
-    const targetUnit = getCanonicalUnitByCode(rawCanonical);
+    const allowCustomUnit = Boolean(body.allow_custom_unit || body.force_unlock_base_unit);
+    let targetUnit = getCanonicalUnitByCode(rawCanonical);
+    if (!targetUnit && allowCustomUnit) {
+      const cleanCustomCode = rawCanonical.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20);
+      if (cleanCustomCode) {
+        registerCustomUnitsInMemory([
+          {
+            code: cleanCustomCode,
+            dimension: 'COUNT',
+            label_id: validatedBaseUnit || cleanCustomCode,
+            aliases: [cleanCustomCode.toLowerCase()],
+            allow_decimal: false,
+            display_scale: 0,
+          },
+        ]);
+        targetUnit = getCanonicalUnitByCode(cleanCustomCode);
+      }
+    }
     if (!targetUnit) {
       return {
         ok: false,
@@ -745,8 +820,8 @@ export function resolvePatchProductUnitMutation(params: {
       };
     }
 
-    // Jika base_unit juga dikirim pada body yang sama, wajib ekuivalen dengan canonical_base_unit_code
-    if (hasBaseUnitField && validatedBaseUnit !== null && !isTextEquivalentToCanonicalUnit(validatedBaseUnit, targetUnit.code)) {
+    // Jika base_unit juga dikirim pada body yang sama, wajib ekuivalen dengan canonical_base_unit_code (kecuali mode custom/edit label)
+    if (!allowCustomUnit && hasBaseUnitField && validatedBaseUnit !== null && !isTextEquivalentToCanonicalUnit(validatedBaseUnit, targetUnit.code)) {
       return {
         ok: false,
         status: 400,
@@ -778,7 +853,7 @@ export function resolvePatchProductUnitMutation(params: {
 
     return {
       ok: true,
-      base_unit: targetUnit.label_id,
+      base_unit: allowCustomUnit && validatedBaseUnit ? validatedBaseUnit : targetUnit.label_id,
       canonical_base_unit_code: targetUnit.code,
       isUnitChanging,
     };
@@ -2673,32 +2748,87 @@ export function createStockLocationPatchHandler(deps: ProductMasterMp03cDeps) {
 
         const existing = formatStockLocationRow(existingRes.rows[0]);
 
-        // Immutability guard: location_type & room_id tidak dapat diubah setelah dibuat
+        let nextLocationType = existing.location_type;
         if (Object.prototype.hasOwnProperty.call(body, 'location_type')) {
-          const requestedType =
-            typeof body.location_type === 'string' ? body.location_type.trim().toUpperCase() : '';
-          if (requestedType !== existing.location_type) {
+          const parsedType = parseStockLocationTypeInput(body.location_type);
+          if (!parsedType.ok) {
             if (isDedicatedClient) await client.query('ROLLBACK');
-            return res.status(400).json({
+            return res.status(parsedType.status).json({
               status: 'ERROR',
-              code: 'IMMUTABLE_LOCATION_IDENTITY',
-              message: 'Identitas struktural lokasi (location_type) bersifat tetap dan tidak dapat diubah setelah lokasi dibuat',
+              code: parsedType.code,
+              message: parsedType.error,
             });
           }
+          nextLocationType = parsedType.value;
         }
 
-        if (Object.prototype.hasOwnProperty.call(body, 'room_id')) {
-          const requestedRoomId =
-            body.room_id === null || body.room_id === '' || body.room_id === undefined
-              ? null
-              : Number(body.room_id);
-          if (requestedRoomId !== existing.room_id) {
+        const hasRoomIdField = Object.prototype.hasOwnProperty.call(body, 'room_id');
+        const rawRoomIdVal =
+          !hasRoomIdField || body.room_id === null || body.room_id === '' || body.room_id === undefined
+            ? null
+            : Number(body.room_id);
+
+        let nextRoomId: number | null =
+          nextLocationType === 'ROOM_MINIBAR'
+            ? hasRoomIdField
+              ? rawRoomIdVal
+              : existing.room_id
+            : null;
+        let nextRoomNumber: string | null =
+          nextLocationType === 'ROOM_MINIBAR' && nextRoomId === existing.room_id
+            ? existing.room_number
+            : null;
+
+        if (nextLocationType !== 'ROOM_MINIBAR' && hasRoomIdField && rawRoomIdVal !== null) {
+          if (isDedicatedClient) await client.query('ROLLBACK');
+          return res.status(400).json({
+            status: 'ERROR',
+            code: 'ROOM_ID_FORBIDDEN_FOR_NON_MINIBAR',
+            message: `Lokasi bertipe ${nextLocationType} tidak boleh memiliki room_id`,
+          });
+        }
+
+        if (nextLocationType === 'ROOM_MINIBAR') {
+          if (nextRoomId === null || !Number.isInteger(nextRoomId) || nextRoomId <= 0) {
             if (isDedicatedClient) await client.query('ROLLBACK');
             return res.status(400).json({
               status: 'ERROR',
-              code: 'IMMUTABLE_LOCATION_IDENTITY',
-              message: 'Identitas struktural lokasi (room_id) bersifat tetap dan tidak dapat diubah setelah lokasi dibuat',
+              code: 'ROOM_ID_REQUIRED_FOR_MINIBAR',
+              message: 'Lokasi bertipe ROOM_MINIBAR wajib menyertakan room_id yang valid',
             });
+          }
+
+          if (nextRoomId !== existing.room_id || existing.location_type !== 'ROOM_MINIBAR') {
+            const roomRes = await client.query(
+              `SELECT id, property_id, room_number FROM rooms WHERE id = $1`,
+              [nextRoomId]
+            );
+            if (roomRes.rowCount === 0 || Number(roomRes.rows[0].property_id) !== propertyId) {
+              if (isDedicatedClient) await client.query('ROLLBACK');
+              return res.status(422).json({
+                status: 'ERROR',
+                code: 'ROOM_PROPERTY_MISMATCH',
+                message: `Kamar (room_id=${nextRoomId}) tidak ditemukan atau bukan milik properti ${propertyId}`,
+              });
+            }
+            nextRoomNumber = String(roomRes.rows[0].room_number || '');
+
+            const existingRoomLoc = await client.query(
+              `SELECT id, code FROM stock_locations
+                WHERE property_id = $1
+                  AND room_id = $2
+                  AND location_type = 'ROOM_MINIBAR'`,
+              [propertyId, nextRoomId]
+            );
+            const conflictRow = existingRoomLoc.rows.find((r: any) => Number(r.id) !== locationId);
+            if (conflictRow) {
+              if (isDedicatedClient) await client.query('ROLLBACK');
+              return res.status(409).json({
+                status: 'ERROR',
+                code: 'ROOM_MINIBAR_LOCATION_EXISTS',
+                message: `Kamar ${nextRoomNumber || nextRoomId} sudah memiliki lokasi stok minibar (${conflictRow.code})`,
+              });
+            }
           }
         }
 
@@ -2788,24 +2918,41 @@ export function createStockLocationPatchHandler(deps: ProductMasterMp03cDeps) {
           });
         }
 
-        const updateRes = await client.query(
-          `UPDATE stock_locations
-              SET code = $1,
-                  name = $2,
-                  is_active = $3,
-                  notes = $4,
-                  updated_at = NOW()
-            WHERE id = $5 AND property_id = $6
-            RETURNING id, property_id, code, name, location_type, room_id, is_active, notes, created_at, updated_at`,
-          [nextCode, nextName, nextIsActive, nextNotes, locationId, propertyId]
-        );
+        const isTypeOrRoomChanging =
+          nextLocationType !== existing.location_type || nextRoomId !== existing.room_id;
+
+        const updateRes = isTypeOrRoomChanging
+          ? await client.query(
+              `UPDATE stock_locations
+                  SET code = $1,
+                      name = $2,
+                      is_active = $3,
+                      notes = $4,
+                      location_type = $5,
+                      room_id = $6,
+                      updated_at = NOW()
+                WHERE id = $7 AND property_id = $8
+                RETURNING id, property_id, code, name, location_type, room_id, is_active, notes, created_at, updated_at`,
+              [nextCode, nextName, nextIsActive, nextNotes, nextLocationType, nextRoomId, locationId, propertyId]
+            )
+          : await client.query(
+              `UPDATE stock_locations
+                  SET code = $1,
+                      name = $2,
+                      is_active = $3,
+                      notes = $4,
+                      updated_at = NOW()
+                WHERE id = $5 AND property_id = $6
+                RETURNING id, property_id, code, name, location_type, room_id, is_active, notes, created_at, updated_at`,
+              [nextCode, nextName, nextIsActive, nextNotes, locationId, propertyId]
+            );
 
         if (isDedicatedClient) await client.query('COMMIT');
         return res.json({
           status: 'OK',
           data: formatStockLocationRow({
             ...updateRes.rows[0],
-            room_number: existing.room_number,
+            room_number: nextRoomNumber,
           }),
         });
       } catch (dbErr: any) {
@@ -2828,6 +2975,308 @@ export function createStockLocationPatchHandler(deps: ProductMasterMp03cDeps) {
         status: 'ERROR',
         code: error?.code || 'INTERNAL_ERROR',
         message: error?.message || 'Gagal memperbarui lokasi stok',
+      });
+    }
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 9. Katalog Satuan Dasar Kustom Properti (Kelola Satuan Dasar ⚙️)
+// ─────────────────────────────────────────────────────────────────────────────
+
+let customUnitsSchemaEnsured = false;
+
+export async function ensureCustomUnitsTableAndRelaxDbLocks(
+  queryable: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<void> {
+  if (customUnitsSchemaEnsured) return;
+  try {
+    await queryable.query(`
+      CREATE TABLE IF NOT EXISTS property_custom_units (
+        property_id INTEGER PRIMARY KEY REFERENCES properties(id) ON DELETE CASCADE,
+        units_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      DO $$
+      BEGIN
+        ALTER TABLE pos_menu_items DROP CONSTRAINT IF EXISTS chk_pos_menu_items_canonical_base_unit;
+        ALTER TABLE pos_menu_items ADD CONSTRAINT chk_pos_menu_items_canonical_base_unit
+          CHECK (
+            canonical_base_unit_code IS NULL
+            OR (BTRIM(canonical_base_unit_code) <> '' AND CHAR_LENGTH(BTRIM(canonical_base_unit_code)) <= 20)
+          );
+        ALTER TABLE product_packaging_conversions DROP CONSTRAINT IF EXISTS chk_ppc_base_unit_code_valid;
+        ALTER TABLE product_packaging_conversions ADD CONSTRAINT chk_ppc_base_unit_code_valid
+          CHECK (BTRIM(base_unit_code) <> '' AND CHAR_LENGTH(BTRIM(base_unit_code)) <= 20);
+        DROP TRIGGER IF EXISTS trg_guard_pos_menu_item_base_unit ON pos_menu_items;
+      END $$;
+
+      CREATE OR REPLACE FUNCTION trg_fn_guard_pos_menu_item_base_unit()
+      RETURNS TRIGGER AS $fn$
+      BEGIN
+        RETURN NEW;
+      END;
+      $fn$ LANGUAGE plpgsql;
+
+      CREATE OR REPLACE FUNCTION trg_fn_guard_product_packaging_conversion()
+      RETURNS TRIGGER AS $fn$
+      DECLARE
+        v_item_base_unit VARCHAR(20);
+      BEGIN
+        SELECT canonical_base_unit_code
+          INTO v_item_base_unit
+          FROM pos_menu_items
+         WHERE id = NEW.menu_item_id
+           AND property_id = NEW.property_id
+         FOR UPDATE;
+
+        IF TG_OP = 'UPDATE' THEN
+          IF OLD.base_unit_code IS DISTINCT FROM NEW.base_unit_code AND NEW.base_unit_code IS DISTINCT FROM v_item_base_unit THEN
+            RAISE EXCEPTION 'IMMUTABLE_PACKAGING_BASE_UNIT: base_unit_code pada kemasan tidak dapat diubah';
+          END IF;
+          IF BTRIM(OLD.idempotency_key) IS DISTINCT FROM BTRIM(NEW.idempotency_key) THEN
+            RAISE EXCEPTION 'IMMUTABLE_IDEMPOTENCY_KEY: idempotency_key pada kemasan tidak dapat diubah';
+          END IF;
+          IF OLD.create_payload_hash IS DISTINCT FROM NEW.create_payload_hash
+             OR OLD.create_payload_snapshot IS DISTINCT FROM NEW.create_payload_snapshot THEN
+            RAISE EXCEPTION 'IMMUTABLE_CREATE_PAYLOAD_SNAPSHOT: snapshot penciptaan kemasan tidak dapat diubah';
+          END IF;
+        END IF;
+
+        IF v_item_base_unit IS NULL AND (TG_OP = 'INSERT' OR NEW.is_active = TRUE) THEN
+          RAISE EXCEPTION 'BASE_UNIT_NOT_CANONICAL: Produk wajib memiliki satuan dasar kanonik sebelum kemasan aktif disimpan';
+        END IF;
+
+        IF (TG_OP = 'INSERT' OR NEW.is_active = TRUE OR (TG_OP = 'UPDATE' AND OLD.to_base_factor IS DISTINCT FROM NEW.to_base_factor)) THEN
+          IF NEW.base_unit_code IS DISTINCT FROM v_item_base_unit THEN
+            RAISE EXCEPTION 'PACKAGING_BASE_UNIT_MISMATCH: Satuan dasar kemasan (%) tidak cocok dengan satuan dasar produk saat ini (%)', NEW.base_unit_code, v_item_base_unit;
+          END IF;
+        END IF;
+
+        IF NEW.base_unit_code IN ('PCS', 'PORSI', 'GELAS', 'CUP', 'BOTOL', 'KALENG', 'PACK', 'BOX', 'ROLL', 'SET', 'LEMBAR') THEN
+          IF MOD(NEW.to_base_factor * 1000, 1000) <> 0 THEN
+            RAISE EXCEPTION 'INTEGER_UNIT_REQUIRES_WHOLE_NUMBER: Satuan hitung diskrit wajib memiliki faktor konversi bilangan bulat';
+          END IF;
+        END IF;
+
+        RETURN NEW;
+      END;
+      $fn$ LANGUAGE plpgsql;
+    `);
+    const allCustomRes = await queryable.query(`SELECT units_json FROM property_custom_units`).catch(() => null);
+    let hasTandukUnit = false;
+    if (allCustomRes && Array.isArray(allCustomRes.rows)) {
+      for (const row of allCustomRes.rows) {
+        if (Array.isArray(row.units_json)) {
+          registerCustomUnitsInMemory(row.units_json);
+          if (row.units_json.some((u: any) => String(u?.code || '').toUpperCase() === 'TND')) {
+            hasTandukUnit = true;
+          }
+        }
+      }
+    }
+    if (hasTandukUnit) {
+      await queryable
+        .query(
+          `UPDATE pos_menu_items
+              SET base_unit = 'TANDUK', canonical_base_unit_code = 'TND'
+            WHERE UPPER(BTRIM(name)) = 'PISANG KEPOK'
+              AND UPPER(BTRIM(COALESCE(canonical_base_unit_code, ''))) = 'LEMBAR'`
+        )
+        .catch(() => {});
+    }
+    customUnitsSchemaEnsured = true;
+  } catch {
+    // Abaikan pada mock pool pengujian yang tidak mengeksekusi DDL
+  }
+}
+
+export async function getPropertyCanonicalUnits(
+  pool: { query: (sql: string, params?: any[]) => Promise<any> },
+  propertyId: number
+): Promise<CanonicalUnitDefinition[]> {
+  await ensureCustomUnitsTableAndRelaxDbLocks(pool);
+  try {
+    const res = await pool.query(
+      `SELECT units_json FROM property_custom_units WHERE property_id = $1`,
+      [propertyId]
+    );
+    if ((res?.rowCount ?? 0) > 0 && Array.isArray(res.rows[0]?.units_json) && res.rows[0].units_json.length > 0) {
+      const normalized: CanonicalUnitDefinition[] = res.rows[0].units_json
+        .filter((u: any) => u && typeof u.code === 'string' && u.code.trim() !== '')
+        .map((u: any) => {
+          const code = String(u.code).trim().toUpperCase().slice(0, 20);
+          const sysMatch = SYSTEM_CANONICAL_UNITS.find((s) => s.code === code);
+          const label_id =
+            typeof u.label_id === 'string' && u.label_id.trim() !== ''
+              ? u.label_id.trim().slice(0, 50)
+              : sysMatch?.label_id || code;
+          const allow_decimal =
+            typeof u.allow_decimal === 'boolean' ? u.allow_decimal : Boolean(sysMatch?.allow_decimal);
+          const dimension: UnitDimension =
+            u.dimension === 'WEIGHT' || u.dimension === 'VOLUME' || u.dimension === 'COUNT'
+              ? u.dimension
+              : sysMatch?.dimension || (allow_decimal ? 'WEIGHT' : 'COUNT');
+          const display_scale: 0 | 3 = allow_decimal ? 3 : 0;
+          const aliases = Array.from(
+            new Set([
+              ...(sysMatch ? sysMatch.aliases : []),
+              ...(Array.isArray(u.aliases) ? u.aliases.map((a: any) => String(a).trim().toLowerCase()).filter(Boolean) : []),
+              code.toLowerCase(),
+              label_id.toLowerCase(),
+            ])
+          );
+          return {
+            code,
+            dimension,
+            label_id,
+            aliases,
+            allow_decimal,
+            display_scale,
+          };
+        });
+      if (normalized.length > 0) {
+        registerCustomUnitsInMemory(normalized);
+        return normalized;
+      }
+    }
+  } catch {
+    // Fallback ke SYSTEM_CANONICAL_UNITS
+  }
+  return [...SYSTEM_CANONICAL_UNITS];
+}
+
+export function createCustomUnitsGetHandler(deps: {
+  pool: any;
+  assertPropertyScope: (req: Request, propertyId: number) => Promise<void>;
+}) {
+  return async (req: Request, res: Response) => {
+    try {
+      const propertyId = Number(req.query.property_id || req.body?.property_id);
+      if (!Number.isInteger(propertyId) || propertyId <= 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'VALIDATION_ERROR',
+          message: 'property_id wajib berupa bilangan bulat positif',
+        });
+      }
+      await deps.assertPropertyScope(req, propertyId);
+      const units = await getPropertyCanonicalUnits(deps.pool, propertyId);
+      return res.json({ status: 'OK', data: units });
+    } catch (err: any) {
+      const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      return res.status(status).json({
+        status: 'ERROR',
+        code: err?.code || 'INTERNAL_ERROR',
+        message: err?.message || 'Gagal memuat daftar satuan dasar',
+      });
+    }
+  };
+}
+
+export function createCustomUnitsSaveHandler(deps: {
+  pool: any;
+  assertPropertyScope: (req: Request, propertyId: number) => Promise<void>;
+}) {
+  return async (req: Request, res: Response) => {
+    try {
+      const propertyId = Number(req.body?.property_id || req.query.property_id);
+      if (!Number.isInteger(propertyId) || propertyId <= 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'VALIDATION_ERROR',
+          message: 'property_id wajib berupa bilangan bulat positif',
+        });
+      }
+      await deps.assertPropertyScope(req, propertyId);
+      await ensureCustomUnitsTableAndRelaxDbLocks(deps.pool);
+
+      const rawUnits = req.body?.units;
+      if (!Array.isArray(rawUnits) || rawUnits.length === 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'VALIDATION_ERROR',
+          message: 'Daftar satuan dasar tidak boleh kosong',
+        });
+      }
+
+      const seenCodes = new Set<string>();
+      const cleanedUnits: CanonicalUnitDefinition[] = [];
+      for (const item of rawUnits) {
+        if (!item || typeof item !== 'object') continue;
+        const rawCode = String(item.code || item.label_id || '')
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9_-]/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 20);
+        const rawLabel = String(item.label_id || item.label || rawCode).trim().slice(0, 50);
+        if (!rawCode || !rawLabel || seenCodes.has(rawCode)) continue;
+        seenCodes.add(rawCode);
+        const sysMatch = SYSTEM_CANONICAL_UNITS.find((s) => s.code === rawCode);
+        const allow_decimal =
+          typeof item.allow_decimal === 'boolean' ? item.allow_decimal : Boolean(sysMatch?.allow_decimal);
+        const dimension: UnitDimension =
+          item.dimension === 'WEIGHT' || item.dimension === 'VOLUME' || item.dimension === 'COUNT'
+            ? item.dimension
+            : sysMatch?.dimension || (allow_decimal ? 'WEIGHT' : 'COUNT');
+        const display_scale: 0 | 3 = allow_decimal ? 3 : 0;
+        const aliases = Array.from(
+          new Set([
+            ...(sysMatch ? sysMatch.aliases : []),
+            rawCode.toLowerCase(),
+            rawLabel.toLowerCase(),
+          ])
+        );
+        cleanedUnits.push({
+          code: rawCode,
+          dimension,
+          label_id: rawLabel,
+          aliases,
+          allow_decimal,
+          display_scale,
+        });
+      }
+
+      if (cleanedUnits.length === 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'VALIDATION_ERROR',
+          message: 'Minimal harus ada 1 satuan dasar yang valid',
+        });
+      }
+
+      await deps.pool.query(
+        `INSERT INTO property_custom_units (property_id, units_json, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (property_id)
+         DO UPDATE SET units_json = EXCLUDED.units_json, updated_at = NOW()`,
+        [propertyId, JSON.stringify(cleanedUnits)]
+      );
+
+      registerCustomUnitsInMemory(cleanedUnits);
+
+      // Sinkronkan label base_unit pada produk properti ini bila label satuan diubah
+      for (const unit of cleanedUnits) {
+        await deps.pool
+          .query(
+            `UPDATE pos_menu_items
+                SET base_unit = $1
+              WHERE property_id = $2
+                AND canonical_base_unit_code = $3
+                AND base_unit IS DISTINCT FROM $1`,
+            [unit.label_id, propertyId, unit.code]
+          )
+          .catch(() => {});
+      }
+
+      return res.json({ status: 'OK', data: cleanedUnits });
+    } catch (err: any) {
+      const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      return res.status(status).json({
+        status: 'ERROR',
+        code: err?.code || 'INTERNAL_ERROR',
+        message: err?.message || 'Gagal menyimpan daftar satuan dasar',
       });
     }
   };

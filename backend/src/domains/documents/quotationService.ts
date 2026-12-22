@@ -35,6 +35,7 @@ export interface QuotationDraftPayload {
   customer_email?: string | null;
   customer_phone?: string | null;
   customer_address?: string | null;
+  contact_person?: string | null;
   check_in_date?: string | null;
   check_out_date?: string | null;
   items: QuotationItem[];
@@ -43,6 +44,15 @@ export interface QuotationDraftPayload {
   terms_conditions?: string | null;
   bank_details?: any;
   change_summary?: string | null;
+  doc_type?: 'quotation' | 'proforma';
+  show_financial_summary?: boolean;
+  show_payment_instructions?: boolean;
+  room_number?: string | null;
+  room_type?: string | null;
+  guest_count?: number | null;
+  subject?: string | null;
+  reference?: string | null;
+  valid_until?: string | null;
 }
 
 /**
@@ -192,6 +202,16 @@ export async function createQuotation(
       quotation_number: quotationNumber,
       revision_number: 1,
       revision_label: 'R1',
+      doc_type: payload.doc_type || 'quotation',
+      show_financial_summary: payload.show_financial_summary !== undefined ? Boolean(payload.show_financial_summary) : false,
+      show_payment_instructions: payload.show_payment_instructions !== undefined ? Boolean(payload.show_payment_instructions) : false,
+      room_number: payload.room_number?.trim() || null,
+      room_type: payload.room_type?.trim() || null,
+      guest_count: payload.guest_count !== undefined ? payload.guest_count : null,
+      subject: payload.subject?.trim() || null,
+      reference: payload.reference?.trim() || null,
+      valid_until: payload.valid_until?.trim() || null,
+      contact_person: payload.contact_person?.trim() || null,
       customer: {
         name: payload.customer_name.trim(),
         email: payload.customer_email?.trim() || null,
@@ -356,6 +376,16 @@ export async function updateQuotationRevision(
       quotation_number: updatedQuotation.quotation_number,
       revision_number: nextRevNum,
       revision_label: nextRevLabel,
+      doc_type: payload.doc_type || 'quotation',
+      show_financial_summary: payload.show_financial_summary !== undefined ? Boolean(payload.show_financial_summary) : false,
+      show_payment_instructions: payload.show_payment_instructions !== undefined ? Boolean(payload.show_payment_instructions) : false,
+      room_number: payload.room_number?.trim() || null,
+      room_type: payload.room_type?.trim() || null,
+      guest_count: payload.guest_count !== undefined ? payload.guest_count : null,
+      subject: payload.subject?.trim() || null,
+      reference: payload.reference?.trim() || null,
+      valid_until: payload.valid_until?.trim() || null,
+      contact_person: payload.contact_person?.trim() || null,
       customer: {
         name: payload.customer_name.trim(),
         email: payload.customer_email?.trim() || null,

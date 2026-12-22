@@ -221,7 +221,7 @@ export function deriveReservationLinkedSaleSheet(row: {
   if (!hasReservation && !reservationStatus && !stayStatus) return null;
   if (!reservationStatus && !stayStatus) return null;
 
-  if (reservationStatus === 'CANCELLED' || stayStatus === 'CANCELLED') return 'BATAL';
+  if (reservationStatus === 'CANCELLED' || stayStatus === 'CANCELLED' || stayStatus === 'NO_SHOW') return 'BATAL';
   if (reservationStatus === 'CHECKED_OUT' || stayStatus === 'CHECKED_OUT') return 'SELESAI';
   if (
     reservationStatus === 'BOOKED'
@@ -243,8 +243,7 @@ export function deriveLifecycleSheet(row: LifecycleMemberInput): OperationalShee
   if (reservationSheet) return reservationSheet;
   const type = upper(row.transaction_type);
   if (type === 'PURCHASE') {
-    // PURCHASE-2A1: must match deriveOperationalSheet + PURCHASE_WORKFLOW_SHEET_SQL.
-    // Receiving / verification do not directly drive the sheet.
+    if (upper((row as any).verification_status) === 'VERIFIED') return 'SELESAI';
     const workflow = upper(row.purchase_workflow_status) || 'PROSES';
     return workflow === 'SELESAI' ? 'SELESAI' : 'PROSES';
   }

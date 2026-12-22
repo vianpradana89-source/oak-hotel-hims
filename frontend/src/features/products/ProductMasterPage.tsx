@@ -310,6 +310,7 @@ export interface ProductItem {
   is_sellable_pos?: boolean;
   track_stock?: boolean;
   track_inventory?: boolean;
+  is_recipe_active?: boolean;
   default_location_id?: number | null;
   storage_sublocation?: string | null;
   variants?: ProductVariantDto[] | null;
@@ -375,6 +376,7 @@ export interface ProductFormState {
   canonicalBaseUnitCode?: string;
   isSellablePos: boolean;
   trackStock?: boolean;
+  itemDestination?: 'INVENTORY' | 'ASSET' | 'EXPENSE';
   defaultLocationId?: string;
   storageSublocation?: string;
   variants?: ProductVariantFormDraft[];
@@ -394,6 +396,7 @@ export const EMPTY_PRODUCT_FORM: ProductFormState = {
   canonicalBaseUnitCode: '',
   isSellablePos: true,
   trackStock: false,
+  itemDestination: 'INVENTORY',
   defaultLocationId: '',
   storageSublocation: '',
   variants: [],
@@ -655,6 +658,11 @@ export function buildEditProductForm(item: ProductItem): ProductFormState {
     canonicalBaseUnitCode: item.canonical_base_unit_code || '',
     isSellablePos: item.is_sellable_pos !== false,
     trackStock: effectiveTrackStock,
+    itemDestination:
+      typeof (item as any).item_destination === 'string' &&
+      ['INVENTORY', 'ASSET', 'EXPENSE'].includes(String((item as any).item_destination).trim().toUpperCase())
+        ? (String((item as any).item_destination).trim().toUpperCase() as 'INVENTORY' | 'ASSET' | 'EXPENSE')
+        : 'INVENTORY',
     defaultLocationId: item.default_location_id != null ? String(item.default_location_id) : '',
     storageSublocation: typeof item.storage_sublocation === 'string' ? item.storage_sublocation : '',
     variants: Array.isArray(item.variants)
@@ -1256,6 +1264,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
 
   const closeRecipeModal = () => {
     setRecipeModalItem(null);
+    void loadProducts();
   };
 
   // ── MPUI-F01: Handler portal-based three-dot menu ──────────────────────────
@@ -1964,6 +1973,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
         is_sellable_pos: newProduct.isSellablePos,
         track_stock: Boolean(newProduct.trackStock),
         track_inventory: Boolean(newProduct.trackStock),
+        item_destination: newProduct.itemDestination || 'INVENTORY',
         product_type: newProduct.productType === '' ? null : newProduct.productType,
         product_kind: newProduct.productKind === '' ? null : newProduct.productKind,
         base_unit: baseUnitClean === '' ? null : baseUnitClean,
@@ -2168,6 +2178,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
         is_sellable_pos: editProduct.isSellablePos,
         track_stock: Boolean(editProduct.trackStock),
         track_inventory: Boolean(editProduct.trackStock),
+        item_destination: editProduct.itemDestination || 'INVENTORY',
         product_type: editProduct.productType === '' ? null : editProduct.productType,
         product_kind: editProduct.productKind === '' ? null : editProduct.productKind,
       };
@@ -4999,6 +5010,57 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                     </label>
                   </div>
                 </div>
+
+                {/* Tujuan Pencatatan Saat Penerimaan (Inventory / Aset / Expense) */}
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                  <div className="text-xs font-bold text-slate-900">
+                    Tujuan Pencatatan Saat Penerimaan Barang (Receiving / GRN)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {[
+                      {
+                        key: 'INVENTORY',
+                        label: '🟢 Stok Gudang (Inventory)',
+                        desc: 'Sabun, kopi, bahan baku, minibar → Menambah saldo stok gudang',
+                      },
+                      {
+                        key: 'ASSET',
+                        label: '🟡 Inventaris Aset (Asset)',
+                        desc: 'TV, sprei/linen, gelas kamar → Masuk Daftar Inventaris Aset',
+                      },
+                      {
+                        key: 'EXPENSE',
+                        label: '🔵 Pengeluaran / Biaya',
+                        desc: 'Akrilik menu, ATK, servis → Langsung ke Biaya tanpa mengotori stok',
+                      },
+                    ].map((opt) => {
+                      const active = (newProduct.itemDestination || 'INVENTORY') === opt.key;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() =>
+                            setNewProduct((prev) => ({
+                              ...prev,
+                              itemDestination: opt.key as 'INVENTORY' | 'ASSET' | 'EXPENSE',
+                              trackStock: opt.key === 'INVENTORY' ? true : prev.trackStock,
+                            }))
+                          }
+                          className={`text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
+                            active
+                              ? 'bg-emerald-900 text-white border-emerald-900 shadow-xs'
+                              : 'bg-white text-slate-800 border-slate-200 hover:border-emerald-400'
+                          }`}
+                        >
+                          <div className="text-xs font-bold">{opt.label}</div>
+                          <div className={`text-[10px] mt-0.5 ${active ? 'text-emerald-100' : 'text-slate-500'}`}>
+                            {opt.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
 
               <div className="shrink-0 flex justify-end gap-2 px-6 py-4 border-t border-gray-100 bg-white">
@@ -5281,7 +5343,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                             onClick={() => openRecipeModal(editingItem)}
                             className="text-xs font-semibold text-amber-800 hover:text-amber-950 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50"
                           >
-                            Resep (BOM)
+                            Resep (BOM){editingItem?.is_recipe_active === false ? ' (Nonaktif)' : ''}
                           </button>
                         )}
                         <button
@@ -5801,6 +5863,57 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                           </div>
                         </div>
                       </label>
+                    </div>
+                  </div>
+
+                  {/* Tujuan Pencatatan Saat Penerimaan (Inventory / Aset / Expense) */}
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="text-xs font-bold text-slate-900">
+                      Tujuan Pencatatan Saat Penerimaan Barang (Receiving / GRN)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {[
+                        {
+                          key: 'INVENTORY',
+                          label: '🟢 Stok Gudang (Inventory)',
+                          desc: 'Sabun, kopi, bahan baku, minibar → Menambah saldo stok gudang',
+                        },
+                        {
+                          key: 'ASSET',
+                          label: '🟡 Inventaris Aset (Asset)',
+                          desc: 'TV, sprei/linen, gelas kamar → Masuk Daftar Inventaris Aset',
+                        },
+                        {
+                          key: 'EXPENSE',
+                          label: '🔵 Pengeluaran / Biaya',
+                          desc: 'Akrilik menu, ATK, servis → Langsung ke Biaya tanpa mengotori stok',
+                        },
+                      ].map((opt) => {
+                        const active = (editProduct.itemDestination || 'INVENTORY') === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() =>
+                              setEditProduct((prev) => ({
+                                ...prev,
+                                itemDestination: opt.key as 'INVENTORY' | 'ASSET' | 'EXPENSE',
+                                trackStock: opt.key === 'INVENTORY' ? true : prev.trackStock,
+                              }))
+                            }
+                            className={`text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
+                              active
+                                ? 'bg-emerald-900 text-white border-emerald-900 shadow-xs'
+                                : 'bg-white text-slate-800 border-slate-200 hover:border-emerald-400'
+                            }`}
+                          >
+                            <div className="text-xs font-bold">{opt.label}</div>
+                            <div className={`text-[10px] mt-0.5 ${active ? 'text-emerald-100' : 'text-slate-500'}`}>
+                              {opt.desc}
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -6623,7 +6736,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
         propertyId={propertyId}
         isOpen={Boolean(recipeModalItem)}
         onClose={closeRecipeModal}
-        canEdit={capabilities.canEdit}
+        canEdit={capabilities.canEdit || capabilities.canCreate}
       />
 
       {/* Import Produk dari Excel (.xlsx) Modal — 4 Template */}
@@ -7241,7 +7354,7 @@ export default function ProductMasterPage({ propertyId, items: initialItems, onR
                       disabled={saving}
                       className="w-full text-left px-3 py-1.5 text-xs text-amber-800 hover:bg-amber-50 cursor-pointer disabled:opacity-50"
                     >
-                      Resep / BOM
+                      Resep / BOM{activeItem.is_recipe_active === false ? ' (Nonaktif)' : ''}
                     </button>
                   )}
                   <button

@@ -66,6 +66,7 @@ export interface PosProductRecipeDetail {
     is_raw_material: boolean;
     track_stock: boolean;
     track_inventory: boolean;
+    is_recipe_active: boolean;
   };
   ingredients: PosRecipeIngredientRecord[];
 }
@@ -119,7 +120,8 @@ export async function getProductRecipe(
   const prodRes = await poolOrClient.query(
     `SELECT id, property_id, name, item_code, price, base_unit,
             canonical_base_unit_code, product_type, is_raw_material,
-            track_stock, track_inventory
+            track_stock, track_inventory,
+            COALESCE(is_recipe_active, TRUE) AS is_recipe_active
        FROM pos_menu_items
       WHERE id = $1 AND property_id = $2`,
     [productId, propertyId]
@@ -163,6 +165,7 @@ export async function getProductRecipe(
       is_raw_material: Boolean(p.is_raw_material),
       track_stock: Boolean(p.track_stock),
       track_inventory: Boolean(p.track_inventory),
+      is_recipe_active: Boolean(p.is_recipe_active ?? true),
     },
     ingredients: ingRes.rows.map((r: any) => ({
       id: Number(r.id),
@@ -430,18 +433,34 @@ export async function getRawMaterialCandidates(
   is_raw_material: boolean;
   track_stock: boolean;
   track_inventory: boolean;
+  item_destination: 'INVENTORY' | 'ASSET' | 'EXPENSE';
+  last_cost: number;
+  current_stock_qty: number;
 }>> {
   const onlyStockTracked = Boolean(options?.onlyStockTracked);
   const querySql = `
     SELECT pmi.id, pmi.name, pmi.item_code, pmi.base_unit, pmi.canonical_base_unit_code,
-           pmi.product_type, pmc.name AS category_name, pmi.is_raw_material, pmi.track_stock, pmi.track_inventory
+           pmi.product_type, pmc.name AS category_name, pmi.is_raw_material, pmi.track_stock, pmi.track_inventory,
+           COALESCE(pmi.item_destination, 'INVENTORY') AS item_destination,
+           COALESCE(pmi.last_cost, pmi.average_cost, 0) AS last_cost,
+           COALESCE(sb_agg.total_qty, 0) AS current_stock_qty
       FROM pos_menu_items pmi
       LEFT JOIN pos_menu_categories pmc ON pmc.id = pmi.category_id
+      LEFT JOIN LATERAL (
+        SELECT COALESCE(SUM(sb.quantity), 0) AS total_qty
+          FROM stock_balances sb
+         WHERE sb.property_id = pmi.property_id
+           AND sb.product_id = pmi.id
+      ) sb_agg ON TRUE
      WHERE pmi.property_id = $1
        AND pmi.is_active = TRUE
        AND COALESCE(pmi.is_deleted, FALSE) = FALSE
        AND ($2::int IS NULL OR pmi.id != $2::int)
-       AND ($3::boolean = FALSE OR (COALESCE(pmi.track_stock, FALSE) = TRUE AND COALESCE(pmi.track_inventory, FALSE) = TRUE))
+       AND (
+         $3::boolean = FALSE
+         OR (COALESCE(pmi.track_stock, FALSE) = TRUE AND COALESCE(pmi.track_inventory, FALSE) = TRUE)
+         OR COALESCE(pmi.item_destination, 'INVENTORY') IN ('ASSET', 'EXPENSE')
+       )
      ORDER BY
        CASE WHEN pmi.track_stock = TRUE AND pmi.track_inventory = TRUE THEN 1 ELSE 2 END,
        CASE WHEN pmi.is_raw_material = TRUE OR pmi.product_type = 'RAW_MATERIAL' THEN 1 ELSE 2 END,
@@ -449,18 +468,25 @@ export async function getRawMaterialCandidates(
   `;
 
   const res = await poolOrClient.query(querySql, [propertyId, excludeProductId || null, onlyStockTracked]);
-  return res.rows.map((r: any) => ({
-    id: Number(r.id),
-    name: r.name,
-    item_code: r.item_code || null,
-    base_unit: r.base_unit || null,
-    canonical_base_unit_code: r.canonical_base_unit_code || null,
-    product_type: r.product_type || null,
-    category_name: r.category_name || null,
-    is_raw_material: Boolean(r.is_raw_material),
-    track_stock: Boolean(r.track_stock),
-    track_inventory: Boolean(r.track_inventory),
-  }));
+  return res.rows.map((r: any) => {
+    const rawDest = String(r.item_destination || 'INVENTORY').trim().toUpperCase();
+    const itemDestination = (['INVENTORY', 'ASSET', 'EXPENSE'].includes(rawDest) ? rawDest : 'INVENTORY') as 'INVENTORY' | 'ASSET' | 'EXPENSE';
+    return {
+      id: Number(r.id),
+      name: r.name,
+      item_code: r.item_code || null,
+      base_unit: r.base_unit || null,
+      canonical_base_unit_code: r.canonical_base_unit_code || null,
+      product_type: r.product_type || null,
+      category_name: r.category_name || null,
+      is_raw_material: Boolean(r.is_raw_material),
+      track_stock: Boolean(r.track_stock),
+      track_inventory: Boolean(r.track_inventory),
+      item_destination: itemDestination,
+      last_cost: Number(r.last_cost) || 0,
+      current_stock_qty: Number(r.current_stock_qty) || 0,
+    };
+  });
 }
 
 /**
@@ -701,6 +727,121 @@ export function createRawMaterialsListHandler(deps: PosProductRecipeDeps) {
         status: 'ERROR',
         code: err?.code || 'INTERNAL_ERROR',
         message: err?.message || 'Gagal mengambil daftar bahan baku',
+      });
+    }
+  };
+}
+
+/**
+ * Mengubah status aktif formula resep (BOM) untuk suatu produk.
+ * Jika isActive === false, penjualan produk ini di POS akan mem-bypass pemotongan stok bahan baku.
+ * Seluruh daftar bahan baku formula tetap tersimpan utuh dan tidak dihapus.
+ */
+export async function toggleProductRecipeStatus(
+  poolOrClient: Pool | PoolClient,
+  propertyId: number,
+  productId: number,
+  isActive: boolean
+): Promise<{ productId: number; product_id: number; is_recipe_active: boolean; message: string }> {
+  await ensureRecipeUomAutoRepair(poolOrClient);
+  const res = await poolOrClient.query(
+    `UPDATE pos_menu_items
+        SET is_recipe_active = $1,
+            updated_at = NOW()
+      WHERE id = $2 AND property_id = $3
+      RETURNING id, name, is_recipe_active`,
+    [isActive, productId, propertyId]
+  );
+  if (res.rowCount === 0) {
+    // Fallback pencarian tanpa property_id jika menu item terdaftar di property_id yang berbeda
+    const fallbackRes = await poolOrClient.query(
+      `UPDATE pos_menu_items
+          SET is_recipe_active = $1,
+              updated_at = NOW()
+        WHERE id = $2
+        RETURNING id, name, is_recipe_active`,
+      [isActive, productId]
+    );
+    if (fallbackRes.rowCount === 0) {
+      throw Object.assign(
+        new Error(`Produk menu #${productId} tidak ditemukan`),
+        { statusCode: 404, code: 'PRODUCT_NOT_FOUND' }
+      );
+    }
+    const row = fallbackRes.rows[0];
+    const activeBool = Boolean(row.is_recipe_active);
+    await syncMenuProductHppFromRecipe(poolOrClient, propertyId, productId);
+    return {
+      productId,
+      product_id: productId,
+      is_recipe_active: activeBool,
+      message: activeBool
+        ? `Formula resep untuk "${row.name}" berhasil diaktifkan. Penjualan POS akan memotong stok bahan baku.`
+        : `Formula resep untuk "${row.name}" berhasil dinonaktifkan. Penjualan POS tidak akan memotong stok bahan baku.`,
+    };
+  }
+  const row = res.rows[0];
+  const activeBool = Boolean(row.is_recipe_active);
+  await syncMenuProductHppFromRecipe(poolOrClient, propertyId, productId);
+  return {
+    productId,
+    product_id: productId,
+    is_recipe_active: activeBool,
+    message: activeBool
+      ? `Formula resep untuk "${row.name}" berhasil diaktifkan. Penjualan POS akan memotong stok bahan baku.`
+      : `Formula resep untuk "${row.name}" berhasil dinonaktifkan. Penjualan POS tidak akan memotong stok bahan baku.`,
+  };
+}
+
+/**
+ * Handler: PATCH /api/pos/products/:id/recipe/toggle & PATCH /api/pos/menu/items/:id/recipe/toggle
+ */
+export function createProductRecipeToggleHandler(deps: PosProductRecipeDeps) {
+  return async function handleProductRecipeToggle(req: Request, res: Response) {
+    try {
+      const productId = Number(req.params.id);
+      if (!Number.isInteger(productId) || productId <= 0) {
+        return res.status(400).json({
+          status: 'ERROR',
+          code: 'VALIDATION_ERROR',
+          message: 'id produk wajib berupa bilangan bulat positif',
+        });
+      }
+
+      let propertyId = req.query?.property_id ? Number(req.query.property_id) : 0;
+      if (!propertyId || propertyId <= 0) {
+        const itemPropRes = await deps.pool.query(
+          `SELECT property_id FROM pos_menu_items WHERE id = $1`,
+          [productId]
+        );
+        if (itemPropRes.rows.length === 0) {
+          return res.status(404).json({
+            status: 'ERROR',
+            code: 'PRODUCT_NOT_FOUND',
+            message: `Produk menu #${productId} tidak ditemukan`,
+          });
+        }
+        propertyId = Number(itemPropRes.rows[0].property_id);
+      }
+
+      await invokeAssertPropertyScope(deps.assertPropertyScope, req, res, propertyId);
+      if (res.headersSent) return;
+
+      const rawActive =
+        req.body?.is_recipe_active !== undefined
+          ? req.body.is_recipe_active
+          : req.body?.is_active !== undefined
+          ? req.body.is_active
+          : req.body?.isActive;
+      const isActive = rawActive !== undefined ? Boolean(rawActive) : true;
+      const result = await toggleProductRecipeStatus(deps.pool, propertyId, productId, isActive);
+      return res.status(200).json({ status: 'OK', data: result });
+    } catch (err: any) {
+      const sc = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      return res.status(sc).json({
+        status: 'ERROR',
+        code: err?.code || 'INTERNAL_ERROR',
+        message: err?.message || 'Gagal mengubah status aktif resep',
       });
     }
   };

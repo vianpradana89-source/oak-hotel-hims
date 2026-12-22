@@ -91,6 +91,14 @@ export async function ensureAccountingSchema(pool: Pool, propertyId = 1): Promis
         ADD COLUMN IF NOT EXISTS serial_number VARCHAR(160) NULL DEFAULT '-';
       ALTER TABLE accounting_fixed_assets
         ADD COLUMN IF NOT EXISTS photo_data_url TEXT NULL;
+      ALTER TABLE accounting_fixed_assets
+        ADD COLUMN IF NOT EXISTS disposal_date DATE NULL;
+      ALTER TABLE accounting_fixed_assets
+        ADD COLUMN IF NOT EXISTS disposal_price NUMERIC(16, 2) NULL DEFAULT 0;
+      ALTER TABLE accounting_fixed_assets
+        ADD COLUMN IF NOT EXISTS disposal_payment_method VARCHAR(60) NULL;
+      ALTER TABLE accounting_fixed_assets
+        ADD COLUMN IF NOT EXISTS disposal_reason TEXT NULL;
 
       UPDATE accounting_fixed_assets
       SET
@@ -105,6 +113,40 @@ export async function ensureAccountingSchema(pool: Pool, propertyId = 1): Promis
         asset_name IS DISTINCT FROM UPPER(asset_name)
         OR category IS DISTINCT FROM UPPER(category)
         OR (storage_location IS NOT NULL AND storage_location IS DISTINCT FROM UPPER(storage_location));
+
+      WITH ranked_asset_photos AS (
+        SELECT id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY property_id,
+                              UPPER(BTRIM(asset_name)),
+                              UPPER(BTRIM(category)),
+                              UPPER(BTRIM(COALESCE(NULLIF(BTRIM(brand), ''), '-'))),
+                              UPPER(BTRIM(COALESCE(NULLIF(BTRIM(storage_location), ''), '-'))),
+                              UPPER(BTRIM(COALESCE(status, 'ACTIVE')))
+                 ORDER BY (photo_data_url IS NOT NULL) DESC, id ASC
+               ) AS rn
+        FROM accounting_fixed_assets
+        WHERE photo_data_url IS NOT NULL
+      )
+      UPDATE accounting_fixed_assets a
+         SET photo_data_url = NULL
+        FROM ranked_asset_photos rap
+       WHERE a.id = rap.id
+         AND rap.rn > 1;
+
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'cleanup_baterai_aa_duplicate_codes_v1') THEN
+          DELETE FROM accounting_fixed_assets
+           WHERE property_id = 1
+             AND UPPER(BTRIM(asset_name)) = 'BATERAI AA'
+             AND id BETWEEN 591 AND 674;
+
+          INSERT INTO schema_migrations (version)
+          VALUES ('cleanup_baterai_aa_duplicate_codes_v1')
+          ON CONFLICT (version) DO NOTHING;
+        END IF;
+      END $$;
 
       CREATE TABLE IF NOT EXISTS accounting_asset_categories (
         id SERIAL PRIMARY KEY,
@@ -839,13 +881,27 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
               asset_name, category,
               COALESCE(NULLIF(BTRIM(brand), ''), '-') AS brand,
               COALESCE(NULLIF(BTRIM(serial_number), ''), '-') AS serial_number,
-              photo_data_url,
+              CASE
+                WHEN ROW_NUMBER() OVER (
+                  PARTITION BY UPPER(BTRIM(asset_name)),
+                               UPPER(BTRIM(category)),
+                               UPPER(BTRIM(COALESCE(NULLIF(BTRIM(brand), ''), '-'))),
+                               UPPER(BTRIM(COALESCE(NULLIF(BTRIM(storage_location), ''), '-'))),
+                               UPPER(BTRIM(COALESCE(status, 'ACTIVE')))
+                  ORDER BY (photo_data_url IS NOT NULL) DESC, id ASC
+                ) = 1 THEN photo_data_url
+                ELSE NULL
+              END AS photo_data_url,
               COALESCE(NULLIF(BTRIM(storage_location), ''), '-') AS storage_location,
               to_char(purchase_date, 'YYYY-MM-DD') AS purchase_date,
               purchase_price::numeric(16,2) AS purchase_price,
               current_value::numeric(16,2) AS current_value,
               depreciation_rate::numeric(6,2) AS depreciation_rate,
-              status, notes
+              status, notes,
+              to_char(disposal_date, 'YYYY-MM-DD') AS disposal_date,
+              COALESCE(disposal_price, 0)::numeric(16,2) AS disposal_price,
+              disposal_payment_method,
+              disposal_reason
        FROM accounting_fixed_assets
        WHERE property_id = $1
        ORDER BY purchase_date DESC, id DESC`,
@@ -1240,16 +1296,44 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       depreciation_rate: depRate,
       status: String(a.status || 'ACTIVE').toUpperCase(),
       notes: a.notes ? String(a.notes) : null,
+      disposal_date: a.disposal_date ? String(a.disposal_date) : null,
+      disposal_price: Number(a.disposal_price || 0),
+      disposal_payment_method: a.disposal_payment_method ? String(a.disposal_payment_method) : null,
+      disposal_reason: a.disposal_reason ? String(a.disposal_reason) : null,
     };
   });
 
   const activeAssets = assetsItems.filter(
-    (a) => a.status === 'ACTIVE' || a.status === 'AKTIF'
+    (a) =>
+      a.status === 'ACTIVE' ||
+      a.status === 'AKTIF' ||
+      a.status === 'MAINTENANCE' ||
+      a.status === 'DALAM PERBAIKAN' ||
+      a.status === 'DALAM_PERBAIKAN'
   );
   const activeAssetsTotalValue = activeAssets.reduce((s, a) => s + a.current_value, 0);
   const periodAssetPurchases = assetsItems
     .filter((a) => a.purchase_date >= ctx.startDate && a.purchase_date <= ctx.endDate)
     .reduce((s, a) => s + a.purchase_price, 0);
+
+  let soldAssetCashIn = 0;
+  let soldAssetTransferIn = 0;
+  let soldAssetQrisIn = 0;
+  for (const a of assetsItems) {
+    if (a.status !== 'SOLD') continue;
+    const price = Math.max(0, Number(a.disposal_price) || 0);
+    if (price <= 0) continue;
+    const dDate = a.disposal_date || a.purchase_date || ctx.endDate;
+    if (dDate > ctx.endDate) continue;
+    const methodUpper = String(a.disposal_payment_method || 'CASH').toUpperCase();
+    if (methodUpper.includes('QRIS')) {
+      soldAssetQrisIn += price;
+    } else if (methodUpper.includes('TRANSFER') || methodUpper.includes('BANK') || methodUpper.includes('BCA') || methodUpper.includes('MANDIRI') || methodUpper.includes('BRI') || methodUpper.includes('BNI')) {
+      soldAssetTransferIn += price;
+    } else {
+      soldAssetCashIn += price;
+    }
+  }
 
   // 3. Payables (HIMS Purchases + Manual Payables)
   const payablesItems: Array<{
@@ -1626,16 +1710,17 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     let liveMovement = 0;
 
     if (accNum === '11101') {
-      liveMovement = ctx.cashOnHand - (transfersBySource.get('CASH') || 0);
+      liveMovement = ctx.cashOnHand + soldAssetCashIn - (transfersBySource.get('CASH') || 0);
     } else if (accNum === '11102') {
       liveMovement = ctx.bankAccount + manualBanksTotal - (transfersBySource.get('BANK') || 0);
     } else if (accNum === '11105') {
       liveMovement =
-        ctx.transferBank -
+        ctx.transferBank +
+        soldAssetTransferIn -
         (transfersBySource.get('TRANSFER_BANK') || 0) -
         (transfersBySource.get('TRANSFER BANK') || 0);
     } else if (accNum === '11106') {
-      liveMovement = ctx.qrisBalance - (transfersBySource.get('QRIS') || 0);
+      liveMovement = ctx.qrisBalance + soldAssetQrisIn - (transfersBySource.get('QRIS') || 0);
     } else if (accNum === '11300') {
       liveMovement = receivablesUnpaidTotal;
     } else if (accNum === '11400') {
@@ -1670,7 +1755,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       balance: Math.max(
         0,
         Math.round(
-          ctx.cashOnHand -
+          ctx.cashOnHand +
+            soldAssetCashIn -
             (transfersBySource.get('CASH') || 0) -
             (transfersBySource.get('11101') || 0)
         )
@@ -1686,7 +1772,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       balance: Math.max(
         0,
         Math.round(
-          ctx.transferBank -
+          ctx.transferBank +
+            soldAssetTransferIn -
             (transfersBySource.get('TRANSFER_BANK') || 0) -
             (transfersBySource.get('TRANSFER BANK') || 0) -
             (transfersBySource.get('11105') || 0)
@@ -1703,7 +1790,8 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       balance: Math.max(
         0,
         Math.round(
-          ctx.qrisBalance -
+          ctx.qrisBalance +
+            soldAssetQrisIn -
             (transfersBySource.get('QRIS') || 0) -
             (transfersBySource.get('11106') || 0)
         )
@@ -1904,6 +1992,26 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       payment_method: String(tr.source_account || 'Kas & Bank'),
       cash_in: 0,
       cash_out: amount,
+    });
+  }
+
+  for (const a of assetsItems) {
+    if (a.status !== 'SOLD') continue;
+    const price = Math.round(Number(a.disposal_price) || 0);
+    if (price <= 0) continue;
+    const dDate = String(a.disposal_date || a.purchase_date || '').slice(0, 10);
+    if (!dDate || dDate < ctx.startDate || dDate > ctx.endDate) continue;
+    rawJournal.push({
+      sortKey: `${dDate}_3_AST_${a.id}`,
+      id: `JRN-AST-SOLD-${a.id}`,
+      bid_or_ref: String(a.asset_code || `AST-${a.id}`),
+      badge_type: 'Pemasukan',
+      tx_date: dDate,
+      tx_datetime: `${dDate}, 12.00`,
+      description: `Penjualan Aset Tetap: ${a.asset_name} (${a.asset_code})${a.disposal_reason ? ` — ${a.disposal_reason}` : ''}`,
+      payment_method: String(a.disposal_payment_method || 'Cash'),
+      cash_in: price,
+      cash_out: 0,
     });
   }
 

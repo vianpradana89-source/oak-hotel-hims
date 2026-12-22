@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   SectionTitle,
   LoadingState,
@@ -9,29 +9,144 @@ import {
   formatNumber,
 } from './laporanUi';
 import { IconCreditCard } from './LaporanIcons';
-import type { FinancialsData } from './laporanTypes';
+import type { AnalyticsHubData, FinancialsData, PaymentMethodSummaryRow } from './laporanTypes';
 import type { LaporanError } from './useLaporanWorkspace';
 
 export interface LaporanTabMetodeBayarProps {
   data: FinancialsData | null;
+  analytics?: AnalyticsHubData | null;
   loading: boolean;
   error: LaporanError | null;
   onRetry: () => void;
 }
 
+export function buildCanonicalPaymentMethodSummary(
+  data: FinancialsData | null,
+  analytics?: AnalyticsHubData | null
+): PaymentMethodSummaryRow[] {
+  const hasAnalyticsSales = Boolean(analytics?.room_sales || analytics?.pos_item_sales);
+  if (!hasAnalyticsSales) {
+    return (data?.payment_method_summary || [])
+      .filter((m) => String(m.method || '').toUpperCase() !== 'COMPLIMENTARY')
+      .map((m) => {
+        const salesAndIncomeTotal =
+          Number(m.booking_total || 0) + Number(m.pos_total || 0) + Number(m.income_total || 0);
+        const salesAndIncomeCount =
+          Number(m.booking_count || 0) + Number(m.pos_count || 0) + Number(m.income_count || 0);
+        return {
+          ...m,
+          grand_total: Math.round(salesAndIncomeTotal),
+          grand_count: salesAndIncomeCount,
+        };
+      })
+      .filter((m) => m.grand_count > 0 || m.grand_total > 0);
+  }
+
+  const map = new Map<string, PaymentMethodSummaryRow>();
+  const ensureMethod = (rawMethod: string): PaymentMethodSummaryRow => {
+    const key = String(rawMethod || 'BELUM BAYAR / PIUTANG').trim().toUpperCase() || 'BELUM BAYAR / PIUTANG';
+    let row = map.get(key);
+    if (!row) {
+      row = {
+        method: key,
+        booking_total: 0,
+        booking_count: 0,
+        pos_total: 0,
+        pos_count: 0,
+        income_total: 0,
+        income_count: 0,
+        purchase_total: 0,
+        purchase_count: 0,
+        expense_total: 0,
+        expense_count: 0,
+        grand_total: 0,
+        grand_count: 0,
+      };
+      map.set(key, row);
+    }
+    return row;
+  };
+
+  // 1. Canonical Room Sales (active non-complimentary reservations in period)
+  const activeRoomSalesRows = (analytics?.room_sales || []).filter((r) => !r.is_complimentary);
+  for (const r of activeRoomSalesRows) {
+    const method = String(r.payment_method || 'BELUM BAYAR / PIUTANG').trim().toUpperCase();
+    if (method === 'COMPLIMENTARY') continue;
+    const row = ensureMethod(method);
+    row.booking_total += Number(r.total_price || 0);
+    row.booking_count = (row.booking_count || 0) + 1;
+  }
+
+  // 2. Canonical POS & Minibar Sales (active non-complimentary items in period)
+  const activePosSalesRows = (analytics?.pos_item_sales || []).filter((p) => !p.is_complimentary);
+  const seenPosOrdersPerMethod = new Set<string>();
+  for (const p of activePosSalesRows) {
+    const method = String(p.payment_method || 'CASH').trim().toUpperCase();
+    if (method === 'COMPLIMENTARY') continue;
+    const row = ensureMethod(method);
+    row.pos_total += Number(p.line_total || 0);
+    const orderKey = `${method}::${p.order_id}`;
+    if (!seenPosOrdersPerMethod.has(orderKey)) {
+      seenPosOrdersPerMethod.add(orderKey);
+      row.pos_count = (row.pos_count || 0) + 1;
+    }
+  }
+
+  // 3. Other Income by payment method
+  for (const inc of data?.other_income?.by_payment_method || []) {
+    const method = String(inc.method || 'CASH').trim().toUpperCase();
+    if (method === 'COMPLIMENTARY' || Number(inc.total || 0) <= 0) continue;
+    const row = ensureMethod(method);
+    row.income_total += Number(inc.total || 0);
+    row.income_count = (row.income_count || 0) + Number(inc.count || 0);
+  }
+
+  // 4. Attach Purchase & Expense outflow info on existing methods (informational only, NOT added to grand_total)
+  for (const finRow of data?.payment_method_summary || []) {
+    const method = String(finRow.method || '').trim().toUpperCase();
+    const existing = map.get(method);
+    if (existing) {
+      existing.purchase_total = Number(finRow.purchase_total || 0);
+      existing.purchase_count = Number(finRow.purchase_count || 0);
+      existing.expense_total = Number(finRow.expense_total || 0);
+      existing.expense_count = Number(finRow.expense_count || 0);
+    }
+  }
+
+  // 5. Finalize totals and sort descending by grand_total
+  const result: PaymentMethodSummaryRow[] = [];
+  for (const row of map.values()) {
+    row.booking_total = Math.round(row.booking_total);
+    row.pos_total = Math.round(row.pos_total);
+    row.income_total = Math.round(row.income_total);
+    row.grand_total = Math.round(row.booking_total + row.pos_total + row.income_total);
+    row.grand_count = (row.booking_count || 0) + (row.pos_count || 0) + (row.income_count || 0);
+    if (row.grand_count > 0 || row.grand_total > 0) {
+      result.push(row);
+    }
+  }
+
+  result.sort((a, b) => b.grand_total - a.grand_total || b.grand_count - a.grand_count);
+  return result;
+}
+
 export const LaporanTabMetodeBayar: React.FC<LaporanTabMetodeBayarProps> = ({
   data,
+  analytics,
   loading,
   error,
   onRetry,
 }) => {
   const [methodFilter, setMethodFilter] = useState<string>('all');
 
-  if (loading && !data) return <LoadingState label="Memuat rekap metode pembayaran..." />;
-  if (error && !data) return <ErrorState message={error.message} onRetry={onRetry} />;
-  if (!data) return <EmptyState title="Belum ada data" message="Pilih periode untuk memuat laporan." />;
+  const allSummary = useMemo(
+    () => buildCanonicalPaymentMethodSummary(data, analytics),
+    [data, analytics]
+  );
 
-  const allSummary = data.payment_method_summary || [];
+  if (loading && !data && !analytics) return <LoadingState label="Memuat rekap metode pembayaran..." />;
+  if (error && !data && !analytics) return <ErrorState message={error.message} onRetry={onRetry} />;
+  if (!data && !analytics) return <EmptyState title="Belum ada data" message="Pilih periode untuk memuat laporan." />;
   const methodOptions = [
     {
       value: 'all',
@@ -65,19 +180,19 @@ export const LaporanTabMetodeBayar: React.FC<LaporanTabMetodeBayarProps> = ({
           variant="primary"
         />
         <div className="text-xs text-slate-500">
-          Periode: {data.start_date} s/d {data.end_date}
+          Periode: {data?.start_date || analytics?.start_date} s/d {data?.end_date || analytics?.end_date}
         </div>
       </div>
 
       {/* Grand Total Banner (Gaya Anka Management) */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs flex items-center justify-between">
         <div>
-          <div className="text-xs font-medium text-slate-500">Grand Total Semua Metode</div>
+          <div className="text-xs font-medium text-slate-500">Grand Total Penjualan &amp; Pemasukan (Semua Metode)</div>
           <div className="text-3xl font-extrabold text-blue-700 mt-1 tabular-nums">
             {formatIdr(grandTotal)}
           </div>
           <div className="text-xs text-slate-400 mt-1">
-            {summary.length} metode pembayaran • {formatNumber(grandCount)} transaksi
+            {summary.length} metode pembayaran • {formatNumber(grandCount)} transaksi penjualan
           </div>
         </div>
         <span className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-500">
@@ -146,7 +261,7 @@ export const LaporanTabMetodeBayar: React.FC<LaporanTabMetodeBayarProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-slate-500">
-                    <span>POS & F&B:</span>
+                    <span>POS, F&amp;B &amp; Minibar:</span>
                     <span className="font-semibold text-slate-700 tabular-nums">
                       {posCount} ({formatIdr(m.pos_total)})
                     </span>
@@ -158,10 +273,10 @@ export const LaporanTabMetodeBayar: React.FC<LaporanTabMetodeBayarProps> = ({
                     </span>
                   </div>
                   {(m.purchase_total > 0 || m.expense_total > 0) && (
-                    <div className="flex items-center justify-between text-slate-500">
-                      <span>Pengeluaran & Pembelian:</span>
+                    <div className="flex items-center justify-between text-slate-500 pt-1.5 border-t border-dashed border-slate-200">
+                      <span>Info Uang Keluar (Beli/Biaya):</span>
                       <span className="font-semibold text-rose-700 tabular-nums">
-                        {purchaseCount + expenseCount} ({formatIdr(m.purchase_total + m.expense_total)})
+                        {purchaseCount + expenseCount} (-{formatIdr(m.purchase_total + m.expense_total)})
                       </span>
                     </div>
                   )}

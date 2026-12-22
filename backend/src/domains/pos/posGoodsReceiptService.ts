@@ -1,6 +1,6 @@
 /**
  * Service & Domain Logic: Goods Receipt Note (GRN) / Penerimaan Barang POS (MP-04D / Inventori 01)
- * OAK Hotel Integrated Management System (HIMS)
+ * OAK HIMS - Integrated Management System
  *
  * Mendukung:
  * - Siklus Penerimaan: DRAFT -> POSTED (atomik ke stok/ledger/biaya)
@@ -402,6 +402,8 @@ interface ValidatedItemData {
   receipt_item_id: number | null;
   product_id: number;
   product_name: string;
+  item_destination?: 'INVENTORY' | 'ASSET' | 'EXPENSE';
+  category_name?: string | null;
   base_unit_code: string;
   ordered_unit: string;
   po_item_id: number | null;
@@ -644,12 +646,15 @@ async function validateAndPrepareReceiptItems(
       throw Object.assign(new Error('Harga satuan penerimaan (unit_cost) tidak boleh negatif'), { statusCode: 400 });
     }
 
-    // Validasi produk terdaftar di properti, aktif, dan melacak stok
+    // Validasi produk terdaftar di properti, aktif, dan melacak stok (atau bertipe ASSET / EXPENSE)
     const prodRes = await client.query(
-      `SELECT id, name, canonical_base_unit_code, base_unit, average_cost, last_cost,
-              is_active, track_stock, track_inventory, product_type
-         FROM pos_menu_items
-        WHERE id = $1 AND property_id = $2`,
+      `SELECT pmi.id, pmi.name, pmi.canonical_base_unit_code, pmi.base_unit, pmi.average_cost, pmi.last_cost,
+              pmi.is_active, pmi.track_stock, pmi.track_inventory, pmi.product_type,
+              COALESCE(pmi.item_destination, 'INVENTORY') AS item_destination,
+              pmc.name AS category_name
+         FROM pos_menu_items pmi
+         LEFT JOIN pos_menu_categories pmc ON pmc.id = pmi.category_id
+        WHERE pmi.id = $1 AND pmi.property_id = $2`,
       [prodId, propertyId]
     );
     if (prodRes.rows.length === 0) {
@@ -663,14 +668,17 @@ async function validateAndPrepareReceiptItems(
       );
     }
     const productType = String(productRow.product_type || '').trim().toUpperCase();
+    const rawItemDest = String(productRow.item_destination || 'INVENTORY').trim().toUpperCase();
+    const itemDestination = (['INVENTORY', 'ASSET', 'EXPENSE'].includes(rawItemDest) ? rawItemDest : 'INVENTORY') as 'INVENTORY' | 'ASSET' | 'EXPENSE';
     if (
-      productRow.track_stock === false ||
-      productRow.track_inventory === false ||
-      ['NON_STOCK', 'NONE', 'SERVICE'].includes(productType)
+      itemDestination === 'INVENTORY' &&
+      (productRow.track_stock === false ||
+        productRow.track_inventory === false ||
+        ['NON_STOCK', 'NONE', 'SERVICE'].includes(productType))
     ) {
       throw Object.assign(
         new Error(
-          `Produk "${productRow.name || prodId}" tidak menggunakan metode pelacakan stok (non-stock/service). Aktifkan opsi "Lacak Stok & Penerimaan Gudang (GRN)" pada Master Produk terlebih dahulu.`
+          `Produk "${productRow.name || prodId}" tidak menggunakan metode pelacakan stok (non-stock/service). Aktifkan opsi "Lacak Stok & Penerimaan Gudang (GRN)" atau ubah peruntukan menjadi Aset/Biaya pada Master Produk terlebih dahulu.`
         ),
         { statusCode: 400, code: 'PRODUCT_NOT_STOCK_TRACKED' }
       );
@@ -889,6 +897,8 @@ async function validateAndPrepareReceiptItems(
       receipt_item_id: item.id ? Number(item.id) : null,
       product_id: prodId,
       product_name: productRow.name,
+      item_destination: itemDestination,
+      category_name: productRow.category_name || null,
       base_unit_code: baseUnitCode,
       ordered_unit: orderedUnit,
       po_item_id: poItemId,
@@ -1547,7 +1557,8 @@ async function executeGoodsReceiptPosting(
 
     // 2c. Kunci baris pos_menu_items FOR UPDATE terlebih dahulu (mencegah race condition moving-average di PostgreSQL)
     let prodCostRes = await client.query(
-      `SELECT average_cost, last_cost FROM pos_menu_items WHERE id = $1 AND property_id = $2 FOR UPDATE`,
+      `SELECT average_cost, last_cost, COALESCE(item_destination, 'INVENTORY') AS item_destination
+         FROM pos_menu_items WHERE id = $1 AND property_id = $2 FOR UPDATE`,
       [vItem.product_id, propertyId]
     );
 
@@ -1563,80 +1574,143 @@ async function executeGoodsReceiptPosting(
       await prevLock;
       // Baca ulang setelah lock dilepaskan oleh transaksi paralel sebelumnya
       prodCostRes = await client.query(
-        `SELECT average_cost, last_cost FROM pos_menu_items WHERE id = $1 AND property_id = $2 FOR UPDATE`,
+        `SELECT average_cost, last_cost, COALESCE(item_destination, 'INVENTORY') AS item_destination
+           FROM pos_menu_items WHERE id = $1 AND property_id = $2 FOR UPDATE`,
         [vItem.product_id, propertyId]
       );
     }
 
     try {
-      const curStockRes = await client.query(
-        `SELECT COALESCE(SUM(quantity), 0) AS total_qty
-           FROM stock_balances
-          WHERE property_id = $1 AND product_id = $2`,
-        [propertyId, vItem.product_id]
-      );
-      const existingQty = parseFloat(curStockRes.rows[0]?.total_qty || '0');
-
-      const rawExistingAvgCost = prodCostRes.rows[0]?.average_cost;
-      const hasKnownAvgCost = rawExistingAvgCost !== null && rawExistingAvgCost !== undefined && !isNaN(parseFloat(rawExistingAvgCost));
-      const existingAvgCost = hasKnownAvgCost ? parseFloat(rawExistingAvgCost) : 0;
+      const effectiveDestRaw = String(vItem.item_destination || prodCostRes.rows[0]?.item_destination || 'INVENTORY').trim().toUpperCase();
+      const effectiveDest = (['INVENTORY', 'ASSET', 'EXPENSE'].includes(effectiveDestRaw) ? effectiveDestRaw : 'INVENTORY') as 'INVENTORY' | 'ASSET' | 'EXPENSE';
 
       // unit cost satuan dasar (jika kemasan, sesuaikan per unit dasar)
       const effectiveBaseUnitCost = vItem.base_quantity > 0
         ? (vItem.received_qty * vItem.unit_cost) / vItem.base_quantity
         : vItem.unit_cost;
 
-      let newAvgCost: number;
-      if (existingQty <= 0 || !hasKnownAvgCost) {
-        newAvgCost = effectiveBaseUnitCost;
+      // Catat tujuan routing akuntansi pada baris GRN
+      await client
+        .query(
+          `UPDATE pos_goods_receipt_items
+              SET accounting_routed_to = $1
+            WHERE receipt_id = $2 AND product_id = $3`,
+          [effectiveDest, grn.id, vItem.product_id]
+        )
+        .catch(() => {});
+
+      if (effectiveDest === 'ASSET') {
+        // Kategori Aset -> Masuk ke Daftar Inventaris Aset Hotel (tanpa mengotori stok gudang bahan baku)
+        await client.query(
+          `UPDATE pos_menu_items
+              SET last_cost = $1,
+                  updated_at = NOW()
+            WHERE id = $2`,
+          [effectiveBaseUnitCost.toFixed(2), vItem.product_id]
+        );
+        const assetCode = `AST-${propertyId}-${Date.now().toString().slice(-6)}-${vItem.product_id}`;
+        const deptName = String(targetPo?.department || 'Housekeeping');
+        await client
+          .query(
+            `INSERT INTO pos_asset_register (
+               property_id, asset_code, product_id, asset_name, category_name,
+               department, placement_location, quantity, unit_code,
+               unit_cost, total_value, condition_status,
+               source_po_id, source_grn_id, received_date, notes
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'BAIK', $12, $13, CURRENT_DATE, $14)`,
+            [
+              propertyId,
+              assetCode,
+              vItem.product_id,
+              vItem.product_name || `Aset #${vItem.product_id}`,
+              vItem.category_name || 'Inventaris Hotel',
+              deptName,
+              `Sirkulasi ${deptName}`,
+              vItem.base_quantity,
+              vItem.base_unit_code || 'PCS',
+              effectiveBaseUnitCost.toFixed(2),
+              (vItem.base_quantity * effectiveBaseUnitCost).toFixed(2),
+              targetPo ? Number(targetPo.id) : null,
+              grn.id,
+              `Otomatis dari Penerimaan GRN ${grn.grn_number}${targetPo?.po_number ? ` (${targetPo.po_number})` : ''}`,
+            ]
+          )
+          .catch(() => {});
+      } else if (effectiveDest === 'EXPENSE') {
+        // Kategori Expense -> Langsung tercatat sebagai beban tanpa mengotori saldo stok gudang
+        await client.query(
+          `UPDATE pos_menu_items
+              SET last_cost = $1,
+                  updated_at = NOW()
+            WHERE id = $2`,
+          [effectiveBaseUnitCost.toFixed(2), vItem.product_id]
+        );
       } else {
-        const totalOldValuation = existingQty * existingAvgCost;
-        const totalNewValuation = vItem.base_quantity * effectiveBaseUnitCost;
-        const totalNewQty = existingQty + vItem.base_quantity;
-        newAvgCost = totalNewQty > 0 ? (totalOldValuation + totalNewValuation) / totalNewQty : effectiveBaseUnitCost;
+        // Kategori Inventory -> Menambah saldo stok gudang & kartu mutasi
+        const curStockRes = await client.query(
+          `SELECT COALESCE(SUM(quantity), 0) AS total_qty
+             FROM stock_balances
+            WHERE property_id = $1 AND product_id = $2`,
+          [propertyId, vItem.product_id]
+        );
+        const existingQty = parseFloat(curStockRes.rows[0]?.total_qty || '0');
+
+        const rawExistingAvgCost = prodCostRes.rows[0]?.average_cost;
+        const hasKnownAvgCost = rawExistingAvgCost !== null && rawExistingAvgCost !== undefined && !isNaN(parseFloat(rawExistingAvgCost));
+        const existingAvgCost = hasKnownAvgCost ? parseFloat(rawExistingAvgCost) : 0;
+
+        let newAvgCost: number;
+        if (existingQty <= 0 || !hasKnownAvgCost) {
+          newAvgCost = effectiveBaseUnitCost;
+        } else {
+          const totalOldValuation = existingQty * existingAvgCost;
+          const totalNewValuation = vItem.base_quantity * effectiveBaseUnitCost;
+          const totalNewQty = existingQty + vItem.base_quantity;
+          newAvgCost = totalNewQty > 0 ? (totalOldValuation + totalNewValuation) / totalNewQty : effectiveBaseUnitCost;
+        }
+
+        await client.query(
+          `UPDATE pos_menu_items
+              SET average_cost = $1,
+                  last_cost = $2,
+                  updated_at = NOW()
+            WHERE id = $3`,
+          [newAvgCost.toFixed(2), effectiveBaseUnitCost.toFixed(2), vItem.product_id]
+        );
+
+        // 2d. Append ke stock_movements (Ledger)
+        await client.query(
+          `INSERT INTO stock_movements (
+             operation_id, property_id, product_id, location_id,
+             packaging_id, packaging_code, packaging_label,
+             quantity_delta, base_unit_code, unit_cost, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
+          [
+            opRow.id,
+            propertyId,
+            vItem.product_id,
+            vItem.location_id,
+            vItem.packaging_id,
+            vItem.packaging_code,
+            vItem.packaging_label,
+            vItem.base_quantity,
+            vItem.base_unit_code,
+            effectiveBaseUnitCost.toFixed(2),
+          ]
+        );
+
+        // 2e. Update stock_balances (Atomic Upsert)
+        await client.query(
+          `INSERT INTO stock_balances (
+             property_id, product_id, location_id, quantity, updated_at
+           ) VALUES ($1, $2, $3, $4, NOW())
+           ON CONFLICT (property_id, product_id, location_id)
+           DO UPDATE SET
+             quantity = stock_balances.quantity + EXCLUDED.quantity,
+             updated_at = NOW()`,
+          [propertyId, vItem.product_id, vItem.location_id, vItem.base_quantity]
+        );
       }
-
-      await client.query(
-        `UPDATE pos_menu_items
-            SET average_cost = $1,
-                last_cost = $2,
-                updated_at = NOW()
-          WHERE id = $3`,
-        [newAvgCost.toFixed(2), effectiveBaseUnitCost.toFixed(2), vItem.product_id]
-      );
-
-      // 2d. Append ke stock_movements (Ledger)
-      await client.query(
-        `INSERT INTO stock_movements (
-           operation_id, property_id, product_id, location_id,
-           packaging_id, packaging_code, packaging_label,
-           quantity_delta, base_unit_code, unit_cost, created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
-        [
-          opRow.id,
-          propertyId,
-          vItem.product_id,
-          vItem.location_id,
-          vItem.packaging_id,
-          vItem.packaging_code,
-          vItem.packaging_label,
-          vItem.base_quantity,
-          vItem.base_unit_code,
-          effectiveBaseUnitCost.toFixed(2),
-        ]
-      );
-
-      // 2e. Update stock_balances (Atomic Upsert)
-      await client.query(
-        `INSERT INTO stock_balances (
-           property_id, product_id, location_id, quantity, updated_at
-         ) VALUES ($1, $2, $3, $4, NOW())
-         ON CONFLICT (property_id, product_id, location_id)
-         DO UPDATE SET
-           quantity = stock_balances.quantity + EXCLUDED.quantity,
-           updated_at = NOW()`,
-        [propertyId, vItem.product_id, vItem.location_id, vItem.base_quantity]
-      );
     } finally {
       releaseLock();
       if (costLockRegistry.get(lockKey) === currentLock) {
@@ -1664,12 +1738,34 @@ async function executeGoodsReceiptPosting(
       : (anyPoReceived ? 'DITERIMA_SEBAGIAN' : 'BELUM_DITERIMA');
     await client.query(
       `UPDATE pos_purchase_orders
-          SET status = $1,
-              receiving_status = $2,
+          SET status = $1::varchar,
+              receiving_status = $2::varchar,
+              handover_status = CASE
+                WHEN $1::varchar = 'COMPLETED' AND COALESCE(handover_status, 'OPEN') = 'OPEN' THEN 'READY_FOR_HANDOVER'
+                ELSE COALESCE(handover_status, 'OPEN')
+              END,
               updated_at = NOW()
         WHERE id = $3`,
       [updatedPoStatus, updatedPoReceivingStatus, targetPo.id]
     );
+
+    // Sinkronkan status Permintaan Barang (Requisition) jika PO ini berasal dari pengajuan departemen
+    await client
+      .query(
+        `UPDATE pos_item_requisitions
+            SET status = $1,
+                updated_at = NOW()
+          WHERE property_id = $2
+            AND (linked_po_id = $3 OR id = $4)
+            AND status NOT IN ('COMPLETED', 'REJECTED', 'CANCELLED')`,
+        [
+          isAllReceived ? 'RECEIVED_READY_HANDOVER' : 'PARTIAL_RECEIVED',
+          propertyId,
+          targetPo.id,
+          targetPo.requisition_id || -1,
+        ]
+      )
+      .catch(() => {});
 
     // Sinkronkan receiving_status pada semua transaksi pembelian aktif yang terhubung ke PO ini
     const linkedTxRes = await client.query(

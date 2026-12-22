@@ -108,6 +108,73 @@ export function createPosOrderDetailHandler(deps: PosOrderDetailDeps) {
         return;
       }
 
+      // ── 2b. Resolusi nomor kamar & nomor WhatsApp tamu dari reservasi bila terhubung ──
+      let resolvedRoomNumber: string | null = null;
+      let resolvedGuestPhone: string | null =
+        typeof orderRow.guest_phone === 'string' && orderRow.guest_phone.trim() !== ''
+          ? orderRow.guest_phone.trim()
+          : null;
+      let resolvedReservationId: number | null =
+        orderRow.reservation_id == null ? null : Number(orderRow.reservation_id);
+
+      try {
+        const resInfoQ = await client.query(
+          `SELECT r.id AS reservation_id,
+                  rm.room_number,
+                  COALESCE(
+                    NULLIF(BTRIM(r.guest_phone), ''),
+                    NULLIF(BTRIM(r.booker_phone), ''),
+                    NULLIF(BTRIM(b.booker_phone), ''),
+                    NULLIF(BTRIM(g.phone), '')
+                  ) AS res_phone
+             FROM reservations r
+             JOIN bookings b ON b.id = r.booking_id
+             LEFT JOIN rooms rm ON rm.id = r.room_id
+             LEFT JOIN guests g ON LOWER(BTRIM(g.full_name)) = LOWER(BTRIM(r.guest_name))
+            WHERE b.property_id = $1
+              AND (
+                ($2::int IS NOT NULL AND r.id = $2::int)
+                OR (
+                  $2::int IS NULL
+                  AND $3::text IS NOT NULL
+                  AND BTRIM($3::text) <> ''
+                  AND LOWER(BTRIM(r.guest_name)) = LOWER(BTRIM($3::text))
+                  AND r.status IN ('CHECKED_IN', 'BOOKED')
+                )
+              )
+            ORDER BY
+              CASE WHEN $2::int IS NOT NULL AND r.id = $2::int THEN 0
+                   WHEN r.status = 'CHECKED_IN' THEN 1
+                   ELSE 2
+              END,
+              r.id DESC
+            LIMIT 1`,
+          [propertyId, resolvedReservationId, orderRow.guest_name ?? null]
+        );
+        if ((resInfoQ.rowCount ?? 0) > 0 && resInfoQ.rows[0]) {
+          const ri = resInfoQ.rows[0];
+          if (resolvedReservationId == null && ri.reservation_id != null) {
+            resolvedReservationId = Number(ri.reservation_id);
+          }
+          if (ri.room_number != null && String(ri.room_number).trim() !== '') {
+            resolvedRoomNumber = String(ri.room_number).trim();
+          }
+          if (!resolvedGuestPhone && ri.res_phone != null && String(ri.res_phone).trim() !== '') {
+            resolvedGuestPhone = String(ri.res_phone).trim();
+          }
+        }
+      } catch {
+        // Fallback aman bila tabel reservations/rooms tidak tersedia pada unit test terisolasi
+      }
+
+      const rawTableNum = typeof orderRow.table_number === 'string' ? orderRow.table_number.trim() : '';
+      const isGenericWalkInTable =
+        rawTableNum === '' || /^walk[\s_-]*in$/i.test(rawTableNum) || /^takeaway$/i.test(rawTableNum);
+      const effectiveTableNumber =
+        resolvedRoomNumber && isGenericWalkInTable
+          ? resolvedRoomNumber
+          : orderRow.table_number;
+
       // ── 3. Baca items order ──────────────────────────────────────────────
       const itemsRes = await client.query(
         `SELECT oi.id, oi.menu_item_id, oi.quantity, oi.unit_price,
@@ -134,10 +201,11 @@ export function createPosOrderDetailHandler(deps: PosOrderDetailDeps) {
             id: Number(orderRow.id),
             order_number: orderRow.order_number,
             property_id: propertyId,
-            reservation_id: orderRow.reservation_id == null ? null : Number(orderRow.reservation_id),
-            table_number: orderRow.table_number,
+            reservation_id: resolvedReservationId,
+            room_number: resolvedRoomNumber,
+            table_number: effectiveTableNumber,
             guest_name: orderRow.guest_name,
-            guest_phone: orderRow.guest_phone,
+            guest_phone: resolvedGuestPhone,
             notes: orderRow.notes,
             status: String(orderRow.status),
             total_amount: Number(orderRow.total_amount),

@@ -12,30 +12,63 @@ import {
 import { requireAuth, requirePmsAccess, type AuthenticatedRequest } from './authMiddleware';
 import { enrollFace } from './faceEnrollmentService';
 
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const MAX_FAILED_LOGIN_ATTEMPTS = 10;
+const loginAttemptTracker = new Map<string, { count: number; firstAttemptAt: number }>();
+
 export function createAuthRouter(pool: Pool): Router {
   const router = Router();
 
   // 1. POST /api/auth/login
   router.post('/login', async (req: Request, res: Response) => {
-    try {
-      const { email, username, password } = req.body;
-      const emailOrUsername = email || username;
+    const { email, username, password } = req.body || {};
+    const emailOrUsername = email || username;
 
-      if (!emailOrUsername || !password) {
-        return res.status(400).json({
+    if (!emailOrUsername || !password) {
+      return res.status(400).json({
+        status: 'ERROR',
+        code: 'INVALID_INPUT',
+        message: 'Email/username dan password wajib diisi.'
+      });
+    }
+
+    const clientIp = String(
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+        req.socket?.remoteAddress ||
+        'unknown'
+    );
+    const attemptKey = `${clientIp}::${String(emailOrUsername).trim().toLowerCase()}`;
+    const now = Date.now();
+    const existingAttempt = loginAttemptTracker.get(attemptKey);
+    if (existingAttempt) {
+      if (now - existingAttempt.firstAttemptAt > LOGIN_WINDOW_MS) {
+        loginAttemptTracker.delete(attemptKey);
+      } else if (existingAttempt.count >= MAX_FAILED_LOGIN_ATTEMPTS) {
+        return res.status(429).json({
           status: 'ERROR',
-          code: 'INVALID_INPUT',
-          message: 'Email/username dan password wajib diisi.'
+          code: 'TOO_MANY_LOGIN_ATTEMPTS',
+          message: 'Terlalu banyak percobaan login gagal. Silakan tunggu 5 menit lalu coba kembali.'
         });
       }
+    }
 
+    try {
       const result = await loginUser(pool, { emailOrUsername, password });
+      loginAttemptTracker.delete(attemptKey);
       return res.json({
         status: 'OK',
         message: 'Login berhasil.',
         data: result
       });
     } catch (err: any) {
+      if (err?.code === 'INVALID_CREDENTIALS') {
+        const cur = loginAttemptTracker.get(attemptKey);
+        if (!cur || now - cur.firstAttemptAt > LOGIN_WINDOW_MS) {
+          loginAttemptTracker.set(attemptKey, { count: 1, firstAttemptAt: now });
+        } else {
+          cur.count += 1;
+        }
+      }
       const statusCode = err.statusCode || 500;
       return res.status(statusCode).json({
         status: 'ERROR',

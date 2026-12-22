@@ -54,6 +54,11 @@ import {
 } from './bookingBidGrouping';
 import { presentedListKey, queryPresentedPage } from './transactionListQuery';
 import { explicitPosOrderIdFromFolioEntry, shouldSkipFolioKeyedPosSale } from './saleSourceIdentity';
+import {
+  restoreAllReservationEffectsOnCancelOrVoid,
+  restoreMinibarStockAndDeposit,
+} from '../reservations/reservationCancellationRestoreService';
+import { restoreStockForPosOrderVoid } from '../pos/stockInventoryService';
 import { generatePurchaseDescription } from './purchaseSummary';
 export { generatePurchaseDescription } from './purchaseSummary';
 import {
@@ -160,6 +165,7 @@ export function deriveOperationalSheet(row: {
   receiving_status?: string | null;
   purchase_workflow_status?: string | null;
   expense_workflow_status?: string | null;
+  approval_status?: string | null;
   deleted_at?: string | null;
   source_type?: string | null;
   reservation_id?: unknown;
@@ -180,12 +186,18 @@ export function deriveOperationalSheet(row: {
   }
   const type = String(row.transaction_type || '').toUpperCase();
   if (type === 'PURCHASE') {
+    if (String((row as any).verification_status || '').toUpperCase() === 'VERIFIED') {
+      return 'SELESAI';
+    }
     return resolvePurchaseWorkflowStatus(row.purchase_workflow_status) === 'SELESAI'
       ? 'SELESAI'
       : 'PROSES';
   }
-  // EXPENSE-1B: Expense workflow status takes precedence for EXPENSE type.
+  // EXPENSE-1B: Expense workflow status & approval status for EXPENSE type.
   if (type === 'EXPENSE') {
+    if (String(row.approval_status || '').toUpperCase() === 'REJECTED') {
+      return 'BATAL';
+    }
     if (row.expense_workflow_status === 'SELESAI') {
       return 'SELESAI';
     }
@@ -740,6 +752,15 @@ export async function projectPosOrderToTransaction(
   const status = String(order.status || '').toUpperCase();
 
   if (['VOIDED', 'CANCELLED', 'REFUNDED'].includes(status)) {
+    await client.query(
+      `UPDATE pos_complimentary_usages
+       SET status = 'CANCELLED'
+       WHERE pos_order_id = $1
+         AND property_id = $2
+         AND status = 'ACTIVE'`,
+      [orderId, propertyId]
+    );
+
     const origTxRes = await client.query(
       `SELECT * FROM transactions 
        WHERE property_id = $1 AND source_type IN ('POS_ORDER', 'POS') AND source_id = $2 AND reversal_of_transaction_id IS NULL
@@ -946,12 +967,6 @@ export async function projectPosOrderToTransaction(
     net = gross;
   }
 
-  const paymentMethod = options.paymentMethod || 'CASH';
-  const txDate = getHotelDateToday(order.created_at);
-  const guestName = order.guest_name || order.res_guest_name || order.booking_guest_name || 'Walk-in Guest';
-  const tableLabel = order.table_number ? ` (Meja ${order.table_number})` : '';
-  const description = `Pesanan Restoran / POS #${order.order_number}${tableLabel}`;
-
   const existingTx = await client.query(
     `SELECT * FROM transactions 
      WHERE property_id = $1 
@@ -961,6 +976,12 @@ export async function projectPosOrderToTransaction(
      LIMIT 1`,
     [propertyId, String(orderId)]
   );
+
+  const paymentMethod = options.paymentMethod || existingTx.rows[0]?.payment_method || 'CASH';
+  const txDate = getHotelDateToday(order.created_at);
+  const guestName = order.guest_name || order.res_guest_name || order.booking_guest_name || 'Walk-in Guest';
+  const tableLabel = order.table_number ? ` (Meja ${order.table_number})` : '';
+  const description = `Pesanan Restoran / POS #${order.order_number}${tableLabel}`;
 
   if ((existingTx.rowCount ?? 0) > 0) {
     const updated = await client.query(
@@ -976,8 +997,9 @@ export async function projectPosOrderToTransaction(
          party_name = COALESCE($9, party_name),
          guest_name_snapshot = COALESCE($9, guest_name_snapshot),
          room_number_snapshot = COALESCE($10, room_number_snapshot),
+         metadata = $11,
          updated_at = CURRENT_TIMESTAMP
-       WHERE id = $11
+       WHERE id = $12
        RETURNING *`,
       [
         gross,
@@ -990,6 +1012,12 @@ export async function projectPosOrderToTransaction(
         paymentMethod,
         guestName,
         order.room_number ? String(order.room_number) : null,
+        JSON.stringify({
+          pos_order_id: orderId,
+          order_number: order.order_number,
+          table_number: order.table_number,
+          items_count: itemsCount
+        }),
         existingTx.rows[0].id
       ]
     );
@@ -3019,6 +3047,49 @@ export async function updatePurchaseTransaction(
 /**
  * TRANSACTION-2D: Dedicated Pengeluaran (Expense) Creation Workflow.
  */
+async function resolveHrDepartmentSnapshot(
+  poolOrClient: Pool | PoolClient,
+  propertyId: number,
+  rawDeptCode: string | null | undefined
+): Promise<{ department_id: number | null; department_name_snapshot: string | null }> {
+  const code = String(rawDeptCode || 'GENERAL').trim();
+  const upperCode = code.toUpperCase();
+  const legacyToHrMap: Record<string, string> = {
+    FRONT_OFFICE: 'FO',
+    HOUSEKEEPING: 'HK',
+    FNB: 'FB',
+    MAINTENANCE: 'EN',
+    ADMIN: 'FA',
+    HRD: 'HR',
+    GENERAL: 'GA',
+  };
+  const altCode = legacyToHrMap[upperCode] || upperCode;
+  try {
+    const res = await poolOrClient.query(
+      `SELECT id, name
+         FROM hr_departments
+        WHERE property_id = $1
+          AND (UPPER(code) = $2 OR UPPER(code) = $3 OR UPPER(name) = $2)
+        ORDER BY CASE WHEN UPPER(code) = $2 THEN 0 ELSE 1 END, id ASC
+        LIMIT 1`,
+      [propertyId, upperCode, altCode]
+    );
+    if ((res.rowCount ?? 0) > 0) {
+      return {
+        department_id: Number(res.rows[0].id),
+        department_name_snapshot: String(res.rows[0].name),
+      };
+    }
+  } catch {
+    // ignore if hr_departments not present
+  }
+  const fallbackName = DEPARTMENTS.find((d) => d.code.toUpperCase() === upperCode)?.name || null;
+  return {
+    department_id: null,
+    department_name_snapshot: fallbackName,
+  };
+}
+
 export async function createExpenseTransaction(
   pool: Pool,
   dto: CreateExpenseTransactionDto
@@ -3056,6 +3127,7 @@ export async function createExpenseTransaction(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await client.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recipient_email VARCHAR(160) DEFAULT NULL`);
 
     let partyName = dto.party_name?.trim() || null;
     let supplierId = dto.supplier_id ? Number(dto.supplier_id) : null;
@@ -3073,30 +3145,32 @@ export async function createExpenseTransaction(
     const txDate = dto.transaction_date || getHotelDateToday();
     const txNumber = await generateTransactionNumber(client, propertyId, txDate);
     const paymentMethod = dto.payment_method || 'CASH';
-    const isPaid = dto.is_paid !== false; // Default: true (immediate payment)
+    const isPaid = dto.is_paid === true; // Default: false (Pengajuan dulu -> Menunggu Persetujuan & Belum Bayar)
     const paymentStatus = isPaid ? 'PAID' : 'UNPAID';
+    const initialApprovalStatus = isPaid ? 'APPROVED' : 'PENDING_APPROVAL';
+    const resolvedDept = await resolveHrDepartmentSnapshot(client, propertyId, departmentCode);
 
     const insertTx = await client.query(
       `INSERT INTO transactions (
         property_id, transaction_no, transaction_date, transaction_time,
         transaction_type, source_type, source_reference, party_name,
-        category_code, category_name, department_code, description,
+        category_code, category_name, department_code, department_id, department_name_snapshot, description,
         amount, discount_amount, service_amount, tax_amount, rounding_amount, net_amount,
         payment_status, payment_method, transaction_status,
         supplier_id, receiving_status, received_at, verification_status,
         notes, metadata, created_by,
-        recipient_bank_name, recipient_bank_account, recipient_bank_holder,
-        expense_workflow_status
+        recipient_bank_name, recipient_bank_account, recipient_bank_holder, recipient_email,
+        expense_workflow_status, approval_status
       ) VALUES (
         $1, $2, $3, CURRENT_TIMESTAMP,
         'EXPENSE', 'MANUAL_EXPENSE', $4, $5,
-        $6, $7, $8, $9,
+        $6, $7, $8, $22, $23, $9,
         $10, 0, 0, 0, 0, $10,
         $11, $12, 'POSTED',
         $13, NULL, NULL, 'UNVERIFIED',
         $14, $15, $16,
-        $17, $18, $19,
-        'PROSES'
+        $17, $18, $19, $20,
+        'PROSES', $21
       ) RETURNING *`,
       [
         propertyId,
@@ -3118,6 +3192,10 @@ export async function createExpenseTransaction(
         dto.recipient_bank_name?.trim() || null,
         dto.recipient_bank_account?.trim() || null,
         dto.recipient_bank_holder?.trim() || null,
+        dto.recipient_email?.trim() || null,
+        initialApprovalStatus,
+        resolvedDept.department_id,
+        resolvedDept.department_name_snapshot,
       ]
     );
 
@@ -3220,15 +3298,17 @@ export async function updateExpenseTransaction(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await client.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recipient_email VARCHAR(160) DEFAULT NULL`);
 
     // 1. Row-lock and validate
     const prevRes = await client.query(
       `SELECT id, transaction_no, transaction_type, transaction_status,
+              payment_status, approval_status,
               verification_status, expense_workflow_status,
               verified_by_user_id, verified_by_name_snapshot, verified_at, deleted_at,
               party_name, description, amount, payment_method,
               category_code, department_code, source_reference, notes,
-              recipient_bank_name, recipient_bank_account, recipient_bank_holder
+              recipient_bank_name, recipient_bank_account, recipient_bank_holder, recipient_email
        FROM transactions
        WHERE id = $1 AND property_id = $2 FOR UPDATE`,
       [id, propertyId]
@@ -3330,14 +3410,18 @@ export async function updateExpenseTransaction(
       recipient_bank_name: prev.recipient_bank_name,
       recipient_bank_account: prev.recipient_bank_account,
       recipient_bank_holder: prev.recipient_bank_holder,
+      recipient_email: prev.recipient_email,
     };
 
     // 5. Update transaction header
+    const resolvedDept = await resolveHrDepartmentSnapshot(client, propertyId, departmentCode);
     const updateRes = await client.query(
       `UPDATE transactions SET
           category_code = $1,
           category_name = $2,
           department_code = $3,
+          department_id = $18,
+          department_name_snapshot = $19,
           supplier_id = $4,
           party_name = $5,
           description = $6,
@@ -3349,13 +3433,14 @@ export async function updateExpenseTransaction(
           recipient_bank_name = $11,
           recipient_bank_account = $12,
           recipient_bank_holder = $13,
-          transaction_date = $14,
+          recipient_email = $14,
+          transaction_date = $15,
           verification_status = 'UNVERIFIED',
           verified_by_user_id = NULL,
           verified_by_name_snapshot = NULL,
           verified_at = NULL,
           updated_at = NOW()
-        WHERE id = $15 AND property_id = $16
+        WHERE id = $16 AND property_id = $17
         RETURNING *`,
       [
         dto.category_code,
@@ -3371,9 +3456,12 @@ export async function updateExpenseTransaction(
         dto.recipient_bank_name?.trim() || null,
         dto.recipient_bank_account?.trim() || null,
         dto.recipient_bank_holder?.trim() || null,
+        dto.recipient_email?.trim() || null,
         newTransactionDate,
         id,
         propertyId,
+        resolvedDept.department_id,
+        resolvedDept.department_name_snapshot,
       ]
     );
 
@@ -3777,6 +3865,15 @@ export async function verifyTransaction(
       );
     }
 
+    // Purchase-specific workflow auto-transition: VERIFIED => SELESAI, UNVERIFIED/REJECTED => PROSES
+    if (prevRow.transaction_type.toUpperCase() === 'PURCHASE') {
+      const newWorkflow = status === 'VERIFIED' ? 'SELESAI' : 'PROSES';
+      await client.query(
+        `UPDATE transactions SET purchase_workflow_status = $1, updated_at = NOW() WHERE id = $2 AND property_id = $3`,
+        [newWorkflow, id, propertyId]
+      );
+    }
+
     // Audit log — TRANSACTION_VERIFIED action (preserved from committed contract)
     await client.query(
       `INSERT INTO audit_logs (
@@ -3905,7 +4002,7 @@ export async function settleTransactionPayment(
 
     const txRes = await client.query(
       `SELECT t.id, t.transaction_no, t.transaction_type, t.net_amount, t.payment_status,
-              t.source_type,
+              t.source_type, t.approval_status,
               t.reservation_id, t.booking_id,
               COALESCE(pmt.total_paid, 0)::bigint AS paid_amount,
               COALESCE(b.payment_responsibility, 'HOTEL_COLLECT') AS payment_responsibility
@@ -3928,6 +4025,20 @@ export async function settleTransactionPayment(
     }
 
     const tx = txRes.rows[0];
+
+    // Guard for EXPENSE & PURCHASE: must be APPROVED before payment can be settled.
+    const txTypeUpper = String(tx.transaction_type || '').trim().toUpperCase();
+    if (txTypeUpper === 'EXPENSE' || txTypeUpper === 'PURCHASE') {
+      const appUpper = String(tx.approval_status || 'APPROVED').trim().toUpperCase();
+      if (appUpper !== 'APPROVED') {
+        const err: any = new Error(
+          `Transaksi ${tx.transaction_no} belum disetujui (status: ${appUpper === 'REJECTED' ? 'Ditolak' : 'Menunggu Persetujuan'}). Silakan setujui (Approve) terlebih dahulu sebelum mencatat pembayaran.`
+        );
+        err.statusCode = 409;
+        err.code = 'APPROVAL_REQUIRED_BEFORE_PAYMENT';
+        throw err;
+      }
+    }
 
     // A. Guard: POS_ORDER/POS tidak boleh dilunasi manual — harus melalui pembayaran POS.
     const txSourceType = String(tx.source_type || '').trim().toUpperCase();
@@ -4046,13 +4157,40 @@ export async function settleTransactionPayment(
       newPaymentStatus = newPaid >= netAmount ? 'PAID' : (newPaid > 0 ? 'PARTIALLY_PAID' : 'UNPAID');
     }
 
-    await client.query(
-      `UPDATE transactions
-       SET payment_status = $1,
-           updated_at = NOW()
-       WHERE id = $2 AND property_id = $3`,
-      [newPaymentStatus, id, propertyId]
-    );
+    if (txTypeUpper === 'EXPENSE' && newPaymentStatus === 'PAID') {
+      await client.query(
+        `UPDATE transactions
+         SET payment_status = $1,
+             approval_status = 'APPROVED',
+             approved_by_name_snapshot = COALESCE(approved_by_name_snapshot, $4),
+             approved_at = COALESCE(approved_at, NOW()),
+             verification_status = 'VERIFIED',
+             verified_by_name_snapshot = COALESCE(verified_by_name_snapshot, $4),
+             verified_at = COALESCE(verified_at, NOW()),
+             purchase_workflow_status = 'SELESAI',
+             expense_workflow_status = 'SELESAI',
+             updated_at = NOW()
+         WHERE id = $2 AND property_id = $3`,
+        [newPaymentStatus, id, propertyId, dto.actor_name || 'Akuntansi']
+      );
+    } else if (txTypeUpper === 'PURCHASE' && newPaymentStatus === 'PAID') {
+      await client.query(
+        `UPDATE transactions
+         SET payment_status = $1,
+             approval_status = 'APPROVED',
+             updated_at = NOW()
+         WHERE id = $2 AND property_id = $3`,
+        [newPaymentStatus, id, propertyId]
+      );
+    } else {
+      await client.query(
+        `UPDATE transactions
+         SET payment_status = $1,
+             updated_at = NOW()
+         WHERE id = $2 AND property_id = $3`,
+        [newPaymentStatus, id, propertyId]
+      );
+    }
 
     // Audit log
     await client.query(
@@ -4212,12 +4350,34 @@ export async function voidTransaction(
       throw err;
     }
 
-    const tx = txRes.rows[0];
+    let tx = txRes.rows[0];
 
     if (tx.transaction_status === 'VOIDED' || tx.transaction_status === 'REVERSED') {
-      const err: any = new Error(`Transaksi #${tx.transaction_no} sudah dalam status ${tx.transaction_status} dan tidak dapat dibatalkan lagi.`);
-      err.statusCode = 400;
-      throw err;
+      if (tx.booking_id && String(tx.transaction_type || '').toUpperCase() === 'SALE') {
+        const activeSibRes = await client.query(
+          `SELECT * FROM transactions
+            WHERE property_id = $1
+              AND booking_id = $2
+              AND transaction_type = 'SALE'
+              AND deleted_at IS NULL
+              AND COALESCE(transaction_status, 'POSTED') NOT IN ('VOIDED', 'REVERSED', 'CANCELLED')
+            ORDER BY id ASC
+            LIMIT 1
+            FOR UPDATE`,
+          [propertyId, tx.booking_id]
+        );
+        if ((activeSibRes.rowCount ?? 0) > 0) {
+          tx = activeSibRes.rows[0];
+        } else {
+          const err: any = new Error(`Transaksi #${tx.transaction_no} sudah dalam status ${tx.transaction_status} dan tidak dapat dibatalkan lagi.`);
+          err.statusCode = 400;
+          throw err;
+        }
+      } else {
+        const err: any = new Error(`Transaksi #${tx.transaction_no} sudah dalam status ${tx.transaction_status} dan tidak dapat dibatalkan lagi.`);
+        err.statusCode = 400;
+        throw err;
+      }
     }
 
     const txDate = getHotelDateToday();
@@ -4287,6 +4447,155 @@ export async function voidTransaction(
        RETURNING *`,
       [options.reason.trim(), tx.id]
     );
+
+    // If voiding a booking-grouped room SALE transaction, also void any remaining POSTED SALE members
+    // of that same booking_id so the entire BID group moves cleanly to Sheet BATAL.
+    if (
+      String(tx.transaction_type || '').toUpperCase() === 'SALE' &&
+      tx.booking_id &&
+      !['POS_ORDER', 'POS'].includes(String(tx.source_type || '').toUpperCase())
+    ) {
+      const siblingSalesRes = await client.query(
+        `SELECT * FROM transactions
+         WHERE property_id = $1
+           AND booking_id = $2
+           AND id <> $3
+           AND transaction_type = 'SALE'
+           AND deleted_at IS NULL
+           AND COALESCE(transaction_status, 'POSTED') NOT IN ('VOIDED', 'REVERSED', 'CANCELLED')
+         FOR UPDATE`,
+        [propertyId, tx.booking_id, tx.id]
+      );
+      for (const sib of siblingSalesRes.rows) {
+        const sibTxNo = await generateTransactionNumber(client, propertyId, txDate);
+        await client.query(
+          `INSERT INTO transactions (
+            property_id, transaction_no, transaction_date, transaction_time,
+            transaction_type, source_type, source_id, source_reference,
+            category_code, category_name, department_code, description,
+            amount, discount_amount, service_amount, tax_amount, net_amount,
+            payment_status, payment_method, transaction_status,
+            guest_id, guest_name_snapshot, room_number_snapshot,
+            reservation_id, booking_id, reversal_of_transaction_id,
+            notes, metadata, created_by
+          ) VALUES (
+            $1, $2, $3, CURRENT_TIMESTAMP,
+            $4, $5, $6, $7,
+            $8, $9, $10, $11,
+            $12, 0, $13, $14, $15,
+            $16, $17, 'REVERSED',
+            $18, $19, $20,
+            $21, $22, $23,
+            $24, $25, $26
+          )`,
+          [
+            propertyId,
+            sibTxNo,
+            txDate,
+            sib.transaction_type,
+            sib.source_type,
+            sib.source_id ? `REV-${sib.source_id}` : null,
+            sib.source_reference,
+            sib.category_code,
+            sib.category_name,
+            sib.department_code,
+            `Pembatalan: ${sib.description}`,
+            -Math.abs(Number(sib.amount || 0)),
+            -Math.abs(Number(sib.service_amount || 0)),
+            -Math.abs(Number(sib.tax_amount || 0)),
+            -Math.abs(Number(sib.net_amount || 0)),
+            sib.payment_status,
+            sib.payment_method,
+            sib.guest_id,
+            sib.guest_name_snapshot,
+            sib.room_number_snapshot,
+            sib.reservation_id,
+            sib.booking_id,
+            sib.id,
+            options.reason.trim(),
+            JSON.stringify({ voided_transaction_no: sib.transaction_no, void_reason: options.reason.trim() }),
+            options.actorName || options.actorUserId || 'Staff'
+          ]
+        );
+        await client.query(
+          `UPDATE transactions SET
+             transaction_status = 'VOIDED',
+             notes = COALESCE(notes || ' | ', '') || 'Dibatalkan: ' || $1,
+             updated_at = CURRENT_TIMESTAMP
+           WHERE id = $2`,
+          [options.reason.trim(), sib.id]
+        );
+      }
+    }
+
+    if (tx.source_type === 'POS_ORDER' || tx.source_type === 'POS') {
+      const posOrderId = Number(tx.source_id);
+      if (Number.isInteger(posOrderId) && posOrderId > 0) {
+        await restoreStockForPosOrderVoid({
+          client,
+          propertyId,
+          orderId: posOrderId,
+          actorUserId: options.actorUserId || null,
+          actorName: options.actorName || 'Staff',
+        });
+        await client.query(
+          `UPDATE pos_orders
+              SET status = 'CANCELLED',
+                  updated_at = NOW()
+            WHERE id = $1 AND property_id = $2`,
+          [posOrderId, propertyId]
+        );
+        await client.query(
+          `UPDATE folio_entries
+              SET is_voided = TRUE,
+                  status = 'VOIDED',
+                  voided_at = NOW(),
+                  voided_by = $3,
+                  void_reason = 'POS Order dibatalkan dari Pusat Transaksi'
+            WHERE property_id = $1
+              AND source_type = 'POS_ORDER'
+              AND source_id = $2
+              AND COALESCE(is_voided, FALSE) = FALSE`,
+          [propertyId, String(posOrderId), options.actorName || 'Staff']
+        );
+        await client.query(
+          `UPDATE pos_complimentary_usages
+              SET status = 'CANCELLED'
+            WHERE pos_order_id = $1
+              AND property_id = $2
+              AND status = 'ACTIVE'`,
+          [posOrderId, propertyId]
+        );
+      }
+    } else if (
+      String(tx.transaction_type || '').toUpperCase() === 'SALE' &&
+      (tx.booking_id || tx.reservation_id)
+    ) {
+      const targetResIds = new Set<number>();
+      if (Number.isInteger(Number(tx.reservation_id)) && Number(tx.reservation_id) > 0) {
+        targetResIds.add(Number(tx.reservation_id));
+      }
+      if (tx.booking_id) {
+        const resChildren = await client.query(
+          `SELECT id FROM reservations WHERE booking_id = $1`,
+          [tx.booking_id]
+        );
+        for (const r of resChildren.rows) {
+          if (Number.isInteger(Number(r.id)) && Number(r.id) > 0) {
+            targetResIds.add(Number(r.id));
+          }
+        }
+      }
+      for (const resId of targetResIds) {
+        await restoreAllReservationEffectsOnCancelOrVoid({
+          client,
+          propertyId,
+          reservationId: resId,
+          actorUserId: options.actorUserId || null,
+          actorName: options.actorName || 'Staff',
+        });
+      }
+    }
 
     await client.query(
       `INSERT INTO audit_logs (
@@ -4424,10 +4733,169 @@ function buildHapusConditionsAndValues(
     idx++;
   }
   conditions.push('t.deleted_at IS NOT NULL');
+  conditions.push(`NOT (
+    t.reversal_of_transaction_id IS NOT NULL
+    AND UPPER(COALESCE(t.transaction_status, '')) = 'REVERSED'
+    AND EXISTS (
+      SELECT 1 FROM transactions t_orig
+      WHERE t_orig.id = t.reversal_of_transaction_id
+        AND t_orig.property_id = t.property_id
+        AND t_orig.deleted_at IS NOT NULL
+    )
+  )`);
 
   return { conditions, values };
 }
 
+
+const _healedPartialVoidProps = new Set<number>();
+
+async function healPartiallyVoidedBookingsFromAudit(pool: Pool, propertyId: number): Promise<void> {
+  if (_healedPartialVoidProps.has(propertyId)) return;
+  _healedPartialVoidProps.add(propertyId);
+  try {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Find any booking_id where a non-POS SALE transaction was manually voided via voidTransaction (recorded in audit_logs)
+      // while other SALE transactions of the same booking_id remained POSTED.
+      const stuckRes = await client.query(
+        `SELECT s.*
+         FROM transactions s
+         WHERE s.property_id = $1
+           AND s.booking_id IS NOT NULL
+           AND s.transaction_type = 'SALE'
+           AND s.deleted_at IS NULL
+           AND COALESCE(s.transaction_status, 'POSTED') NOT IN ('VOIDED', 'REVERSED', 'CANCELLED')
+           AND EXISTS (
+             SELECT 1
+             FROM transactions v
+             JOIN audit_logs al
+               ON al.property_id = v.property_id
+              AND al.module = 'TRANSACTIONS'
+              AND al.action = 'TRANSACTION_VOIDED'
+              AND al.record_id = v.id::text
+             WHERE v.property_id = s.property_id
+               AND v.booking_id = s.booking_id
+               AND v.transaction_type = 'SALE'
+               AND COALESCE(v.source_type, '') NOT IN ('POS_ORDER', 'POS')
+               AND v.transaction_status = 'VOIDED'
+           )
+         FOR UPDATE`,
+        [propertyId]
+      );
+      if ((stuckRes.rowCount ?? 0) > 0) {
+        const txDate = getHotelDateToday();
+        for (const sib of stuckRes.rows) {
+          const sibTxNo = await generateTransactionNumber(client, propertyId, txDate);
+          await client.query(
+            `INSERT INTO transactions (
+              property_id, transaction_no, transaction_date, transaction_time,
+              transaction_type, source_type, source_id, source_reference,
+              category_code, category_name, department_code, description,
+              amount, discount_amount, service_amount, tax_amount, net_amount,
+              payment_status, payment_method, transaction_status,
+              guest_id, guest_name_snapshot, room_number_snapshot,
+              reservation_id, booking_id, reversal_of_transaction_id,
+              notes, metadata, created_by
+            ) VALUES (
+              $1, $2, $3, CURRENT_TIMESTAMP,
+              $4, $5, $6, $7,
+              $8, $9, $10, $11,
+              $12, 0, $13, $14, $15,
+              $16, $17, 'REVERSED',
+              $18, $19, $20,
+              $21, $22, $23,
+              $24, $25, 'System'
+            )`,
+            [
+              propertyId,
+              sibTxNo,
+              txDate,
+              sib.transaction_type,
+              sib.source_type,
+              sib.source_id ? `REV-${sib.source_id}` : null,
+              sib.source_reference,
+              sib.category_code,
+              sib.category_name,
+              sib.department_code,
+              `Pembatalan: ${sib.description}`,
+              -Math.abs(Number(sib.amount || 0)),
+              -Math.abs(Number(sib.service_amount || 0)),
+              -Math.abs(Number(sib.tax_amount || 0)),
+              -Math.abs(Number(sib.net_amount || 0)),
+              sib.payment_status,
+              sib.payment_method,
+              sib.guest_id,
+              sib.guest_name_snapshot,
+              sib.room_number_snapshot,
+              sib.reservation_id,
+              sib.booking_id,
+              sib.id,
+              'Sinkronisasi pembatalan grup transaksi booking',
+              JSON.stringify({ voided_transaction_no: sib.transaction_no, void_reason: 'Sinkronisasi pembatalan grup transaksi booking' }),
+            ]
+          );
+          await client.query(
+            `UPDATE transactions SET
+               transaction_status = 'VOIDED',
+               notes = COALESCE(notes || ' | ', '') || 'Dibatalkan: Sinkronisasi pembatalan grup booking',
+               updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [sib.id]
+          );
+        }
+      }
+      await client.query('COMMIT');
+    } catch {
+      await client.query('ROLLBACK').catch(() => {});
+    } finally {
+      client.release();
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+let expenseRecipientSchemaReady = false;
+async function ensureExpenseRecipientSchema(pool: Pool): Promise<void> {
+  if (expenseRecipientSchemaReady) return;
+  try {
+    await pool.query(`
+      ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recipient_email VARCHAR(160) DEFAULT NULL;
+      UPDATE transactions
+      SET approval_status = 'APPROVED'
+      WHERE transaction_type IN ('EXPENSE', 'PURCHASE')
+        AND UPPER(COALESCE(payment_status, '')) = 'PAID'
+        AND COALESCE(UPPER(approval_status), 'PENDING_APPROVAL') = 'PENDING_APPROVAL';
+      UPDATE transactions
+      SET purchase_workflow_status = 'SELESAI'
+      WHERE transaction_type = 'PURCHASE'
+        AND verification_status = 'VERIFIED'
+        AND COALESCE(purchase_workflow_status, 'PROSES') != 'SELESAI';
+      UPDATE transactions t
+      SET receiving_status = 'DITERIMA_LENGKAP'
+      WHERE t.transaction_type = 'PURCHASE'
+        AND COALESCE(t.receiving_status, 'BELUM_DITERIMA') NOT IN ('DITERIMA', 'DITERIMA_LENGKAP')
+        AND EXISTS (
+          SELECT 1 FROM pos_goods_receipts gr
+          WHERE gr.property_id = t.property_id
+            AND UPPER(COALESCE(gr.status, '')) IN ('POSTED', 'COMPLETED')
+            AND (gr.transaction_id = t.id OR (t.po_id IS NOT NULL AND gr.po_id = t.po_id))
+        );
+      UPDATE transaction_attachments ta
+      SET attachment_purpose = 'INVOICE'
+      FROM transactions t
+      WHERE ta.transaction_id = t.id
+        AND t.transaction_type = 'EXPENSE'
+        AND COALESCE(ta.uploaded_by, '') != 'Akuntansi'
+        AND ta.attachment_purpose = 'RECEIPT';
+    `);
+    expenseRecipientSchemaReady = true;
+  } catch {
+    // non-fatal
+  }
+}
 
 /**
  * Queries transactions with dynamic payment settlement derivation from payment_transactions.
@@ -4437,11 +4905,14 @@ export async function getTransactions(
   params: TransactionFilterParams
 ): Promise<TransactionQueryResult> {
   const propertyId = Number(params.property_id);
-  if (!Number.isInteger(propertyId) || propertyId <= 0) {
+  if (!Number.isInteger(propertyId) || !propertyId || propertyId <= 0) {
     const err: any = new Error('property_id is required');
     err.statusCode = 400;
     throw err;
   }
+
+  await ensureExpenseRecipientSchema(pool);
+  await healPartiallyVoidedBookingsFromAudit(pool, propertyId);
 
   const baseConditions: string[] = ['t.property_id = $1'];
   const baseValues: any[] = [propertyId];
@@ -4566,6 +5037,8 @@ export async function getTransactions(
             s.bank_name AS supplier_bank_name,
             s.bank_account AS supplier_bank_account,
             s.bank_holder AS supplier_bank_holder,
+            s.email AS supplier_email,
+            COALESCE(NULLIF(BTRIM(t.recipient_email), ''), s.email) AS recipient_email,
            r.booking_number,
            r.stay_type,
            r.stay_sequence,
@@ -4587,10 +5060,62 @@ export async function getTransactions(
             ota.name AS ota_source_name,
             po_ref.po_number AS po_number,
             po_ref.status AS po_status,
+            po_ref.receiving_status AS po_receiving_status,
+            EXISTS (
+              SELECT 1 FROM pos_goods_receipts gr_chk
+              WHERE gr_chk.property_id = t.property_id
+                AND UPPER(COALESCE(gr_chk.status, '')) IN ('POSTED', 'COMPLETED')
+                AND (
+                  gr_chk.transaction_id = t.id
+                  OR (t.po_id IS NOT NULL AND gr_chk.po_id = t.po_id)
+                )
+            ) AS has_posted_grn,
+            EXISTS (
+              SELECT 1 FROM transaction_lines tl_chk
+              WHERE tl_chk.transaction_id = t.id
+                AND tl_chk.property_id = t.property_id
+                AND tl_chk.product_id IS NOT NULL
+            ) AS has_receivable_stock_lines,
             pos_ord.pos_table_number AS pos_table_number,
             pos_ord.pos_order_items AS pos_order_items,
             COALESCE(pmt.total_paid, 0) AS paid_amount,
-            GREATEST(0, t.net_amount - COALESCE(pmt.total_paid, 0)) AS outstanding_amount
+            GREATEST(0, t.net_amount - COALESCE(pmt.total_paid, 0)) AS outstanding_amount,
+            (
+              SELECT json_build_object(
+                'id', ta.id,
+                'original_name', ta.original_name,
+                'file_name', ta.file_name,
+                'mime_type', ta.mime_type
+              )
+              FROM transaction_attachments ta
+              WHERE ta.transaction_id = t.id AND ta.property_id = t.property_id
+                AND (
+                  ta.attachment_purpose = 'INVOICE'
+                  OR (
+                    t.transaction_type = 'EXPENSE'
+                    AND COALESCE(ta.uploaded_by, '') != 'Akuntansi'
+                    AND ta.attachment_purpose != 'PAYMENT_PROOF'
+                  )
+                )
+              ORDER BY CASE WHEN ta.attachment_purpose = 'INVOICE' THEN 0 ELSE 1 END, ta.id DESC
+              LIMIT 1
+            ) AS invoice_attachment,
+            (
+              SELECT json_build_object(
+                'id', ta.id,
+                'original_name', ta.original_name,
+                'file_name', ta.file_name,
+                'mime_type', ta.mime_type
+              )
+              FROM transaction_attachments ta
+              WHERE ta.transaction_id = t.id AND ta.property_id = t.property_id
+                AND (
+                  (t.transaction_type = 'EXPENSE' AND (ta.attachment_purpose = 'PAYMENT_PROOF' OR COALESCE(ta.uploaded_by, '') = 'Akuntansi'))
+                  OR (t.transaction_type != 'EXPENSE' AND ta.attachment_purpose IN ('PAYMENT_PROOF', 'RECEIPT'))
+                )
+              ORDER BY CASE WHEN ta.attachment_purpose = 'PAYMENT_PROOF' THEN 0 ELSE 1 END, ta.id DESC
+              LIMIT 1
+            ) AS payment_proof_attachment
      FROM transactions t
      LEFT JOIN suppliers s ON s.id = t.supplier_id
      LEFT JOIN pos_purchase_orders po_ref ON po_ref.id = t.po_id AND po_ref.property_id = t.property_id
@@ -4951,18 +5476,18 @@ export async function getTransactions(
       .filter((row: any) => String(row.transaction_type).toUpperCase() === 'SALE')
       .reduce((sum, row: any) => sum + (row.booking_bid_group?.net != null ? Number(row.booking_bid_group.net || 0) : Number(row.effective_net_amount || 0)), 0),
     total_purchase: scopeAListSource
-      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'PURCHASE')
+      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'PURCHASE' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI')
       .reduce((sum, row: any) => sum + Number(row.effective_net_amount || 0), 0),
     total_expense: scopeAListSource
-      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'EXPENSE')
+      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'EXPENSE' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI')
       .reduce((sum, row: any) => sum + Number(row.effective_net_amount || 0), 0),
     total_income: scopeAListSource
-      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'INCOME')
+      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'INCOME' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI')
       .reduce((sum, row: any) => sum + Number(row.effective_net_amount || 0), 0),
     count_sale: scopeAListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'SALE').length,
-    count_purchase: scopeAListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'PURCHASE').length,
-    count_expense: scopeAListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'EXPENSE').length,
-    count_income: scopeAListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'INCOME').length,
+    count_purchase: scopeAListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'PURCHASE' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI').length,
+    count_expense: scopeAListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'EXPENSE' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI').length,
+    count_income: scopeAListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'INCOME' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI').length,
   };
 
   const scopeAActiveListSource = scopeAListSource.filter(
@@ -4973,18 +5498,18 @@ export async function getTransactions(
       .filter((row: any) => String(row.transaction_type).toUpperCase() === 'SALE')
       .reduce((sum, row: any) => sum + (row.booking_bid_group?.net != null ? Number(row.booking_bid_group.net || 0) : Number(row.effective_net_amount || 0)), 0),
     total_purchase: scopeAActiveListSource
-      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'PURCHASE')
+      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'PURCHASE' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI')
       .reduce((sum, row: any) => sum + Number(row.effective_net_amount || 0), 0),
     total_expense: scopeAActiveListSource
-      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'EXPENSE')
+      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'EXPENSE' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI')
       .reduce((sum, row: any) => sum + Number(row.effective_net_amount || 0), 0),
     total_income: scopeAActiveListSource
-      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'INCOME')
+      .filter((row: any) => String(row.transaction_type).toUpperCase() === 'INCOME' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI')
       .reduce((sum, row: any) => sum + Number(row.effective_net_amount || 0), 0),
     count_sale: scopeAActiveListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'SALE').length,
-    count_purchase: scopeAActiveListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'PURCHASE').length,
-    count_expense: scopeAActiveListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'EXPENSE').length,
-    count_income: scopeAActiveListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'INCOME').length,
+    count_purchase: scopeAActiveListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'PURCHASE' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI').length,
+    count_expense: scopeAActiveListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'EXPENSE' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI').length,
+    count_income: scopeAActiveListSource.filter((row: any) => String(row.transaction_type).toUpperCase() === 'INCOME' && String(row.operational_sheet || row.sheet || '').toUpperCase() === 'SELESAI').length,
   };
 
   // HAPUS path: explicit condition builder (NO regex placeholder renumbering).
@@ -5095,12 +5620,16 @@ export async function getTransactionById(
   propertyId: number,
   id: number | string
 ): Promise<any> {
+  await ensureExpenseRecipientSchema(pool);
   const txRes = await pool.query(
     `SELECT t.*,
             s.name AS supplier_name,
             s.phone AS supplier_phone,
             s.bank_name AS supplier_bank_name,
             s.bank_account AS supplier_bank_account,
+            s.bank_holder AS supplier_bank_holder,
+            s.email AS supplier_email,
+            COALESCE(NULLIF(BTRIM(t.recipient_email), ''), s.email) AS recipient_email,
             s.address AS supplier_address,
             r.check_in,
             r.check_out,
@@ -5413,11 +5942,11 @@ export async function getTransactionById(
         const poiRes = await pool.query(
           `SELECT poi.id,
                   poi.menu_item_id,
-                  COALESCE(NULLIF(BTRIM(poi.item_name_snapshot), ''), pmi.name, 'Item POS') AS item_name,
-                  COALESCE(NULLIF(BTRIM(poi.item_code_snapshot), ''), pmi.item_code, '') AS item_code,
+                  COALESCE(pmi.name, 'Item POS') AS item_name,
+                  COALESCE(pmi.item_code, '') AS item_code,
                   poi.quantity,
                   poi.unit_price,
-                  COALESCE(poi.discount_amount, 0) AS discount_amount,
+                  0 AS discount_amount,
                   poi.notes
            FROM pos_order_items poi
            JOIN pos_orders po ON po.id = poi.order_id
@@ -5638,6 +6167,7 @@ export async function addTransactionAttachment(
     storagePath: string;
     uploadedBy?: string | null;
     attachmentPurpose?: AttachmentPurpose;
+    fileData?: Buffer | null;
   }
 ): Promise<any> {
   const txCheck = await pool.query(
@@ -5652,13 +6182,39 @@ export async function addTransactionAttachment(
 
   const purpose: AttachmentPurpose = attachment.attachmentPurpose || 'RECEIPT';
 
+  if (purpose === 'PAYMENT_PROOF' && attachment.fileData) {
+    await pool.query(
+      `UPDATE transaction_attachments
+       SET file_name = $3,
+           original_name = $4,
+           mime_type = $5,
+           file_size = $6,
+           storage_path = $7,
+           file_data = $8
+       WHERE property_id = $1
+         AND transaction_id = $2
+         AND attachment_purpose = 'PAYMENT_PROOF'
+         AND file_data IS NULL`,
+      [
+        propertyId,
+        transactionId,
+        attachment.fileName,
+        attachment.originalName,
+        attachment.mimeType,
+        attachment.fileSize,
+        attachment.storagePath,
+        attachment.fileData,
+      ]
+    );
+  }
+
   const insertRes = await pool.query(
     `INSERT INTO transaction_attachments (
       property_id, transaction_id, file_name, original_name,
-      mime_type, file_size, storage_path, uploaded_by, attachment_purpose
+      mime_type, file_size, storage_path, uploaded_by, attachment_purpose, file_data
     ) VALUES (
       $1, $2, $3, $4,
-      $5, $6, $7, $8, $9
+      $5, $6, $7, $8, $9, $10
     ) RETURNING *`,
     [
       propertyId,
@@ -5669,7 +6225,8 @@ export async function addTransactionAttachment(
       attachment.fileSize,
       attachment.storagePath,
       attachment.uploadedBy || 'Staff',
-      purpose
+      purpose,
+      attachment.fileData || null
     ]
   );
 
@@ -5942,9 +6499,14 @@ export async function softDeleteTransaction(
 
     const txRes = await client.query(
       `SELECT t.*,
+              r.status AS reservation_status,
+              r.stay_status AS reservation_stay_status,
+              b.booking_status AS booking_status,
               COALESCE(pmt.total_paid, 0) AS paid_amount,
               COALESCE(pmt.payment_count, 0) AS payment_count
        FROM transactions t
+       LEFT JOIN reservations r ON r.id = t.reservation_id
+       LEFT JOIN bookings b ON b.id = COALESCE(t.booking_id, r.booking_id)
        LEFT JOIN LATERAL (
          SELECT SUM(pt.amount)::bigint AS total_paid,
                 COUNT(*)::int AS payment_count
@@ -5972,44 +6534,59 @@ export async function softDeleteTransaction(
       throw err;
     }
 
-    // Only PURCHASE and EXPENSE can be soft-deleted
-    if (!['PURCHASE', 'EXPENSE'].includes(tx.transaction_type)) {
-      const err: any = new Error(`Transaksi tipe ${tx.transaction_type} tidak mendukung penghapusan draft. Gunakan Batal / Void.`);
-      err.statusCode = 400;
-      throw err;
-    }
+    const txStatus = String(tx.transaction_status || '').toUpperCase();
+    const isAlreadyCancelledOrBatal =
+      ['VOIDED', 'REVERSED', 'CANCELLED'].includes(txStatus) ||
+      Boolean(tx.reversal_of_transaction_id) ||
+      String(tx.approval_status || '').toUpperCase() === 'REJECTED' ||
+      ['CANCELLED', 'VOIDED', 'NO_SHOW'].includes(String(tx.reservation_status || '').toUpperCase()) ||
+      ['CANCELLED', 'VOIDED', 'NO_SHOW'].includes(String(tx.booking_status || '').toUpperCase()) ||
+      deriveOperationalSheet(tx) === 'BATAL';
 
-    // Guard: cannot delete if payments exist
-    if (Number(tx.payment_count) > 0 || Number(tx.paid_amount) > 0) {
-      const err: any = new Error(`Transaksi #${tx.transaction_no} tidak dapat dihapus karena sudah memiliki pembayaran. Gunakan Batal / Void.`);
-      err.statusCode = 400;
-      throw err;
-    }
+    if (!isAlreadyCancelledOrBatal) {
+      // Only PURCHASE and EXPENSE can be soft-deleted directly as draft
+      if (!['PURCHASE', 'EXPENSE'].includes(tx.transaction_type)) {
+        const err: any = new Error(`Transaksi tipe ${tx.transaction_type} tidak mendukung penghapusan draft. Gunakan Batal / Void.`);
+        err.statusCode = 400;
+        throw err;
+      }
 
-    // Guard: cannot delete if fully received
-    if (tx.receiving_status === 'DITERIMA' || tx.receiving_status === 'DITERIMA_LENGKAP') {
-      const err: any = new Error(`Transaksi pembelian #${tx.transaction_no} tidak dapat dihapus karena barang sudah diterima lengkap. Gunakan Batal / Void.`);
-      err.statusCode = 400;
-      throw err;
-    }
+      // Guard: cannot delete if payments exist
+      if (Number(tx.payment_count) > 0 || Number(tx.paid_amount) > 0) {
+        const err: any = new Error(`Transaksi #${tx.transaction_no} tidak dapat dihapus karena sudah memiliki pembayaran. Gunakan Batal / Void.`);
+        err.statusCode = 400;
+        throw err;
+      }
 
-    // Guard: cannot delete if verified
-    if (tx.verification_status === 'VERIFIED') {
-      const err: any = new Error(`Transaksi #${tx.transaction_no} tidak dapat dihapus karena sudah terverifikasi. Batalkan verifikasi terlebih dahulu.`);
-      err.statusCode = 400;
-      throw err;
-    }
+      // Guard: cannot delete if fully received
+      if (tx.receiving_status === 'DITERIMA' || tx.receiving_status === 'DITERIMA_LENGKAP') {
+        const err: any = new Error(`Transaksi pembelian #${tx.transaction_no} tidak dapat dihapus karena barang sudah diterima lengkap. Gunakan Batal / Void.`);
+        err.statusCode = 400;
+        throw err;
+      }
 
-    // Guard: cannot delete if reversal or folio/pos projection
-    if (tx.reversal_of_transaction_id || tx.reservation_id || tx.booking_id) {
-      const err: any = new Error(`Transaksi terkait reservasi/reversal tidak dapat dihapus.`);
-      err.statusCode = 400;
-      throw err;
+      // Guard: cannot delete if verified
+      if (tx.verification_status === 'VERIFIED') {
+        const err: any = new Error(`Transaksi #${tx.transaction_no} tidak dapat dihapus karena sudah terverifikasi. Batalkan verifikasi terlebih dahulu.`);
+        err.statusCode = 400;
+        throw err;
+      }
+
+      // Guard: cannot delete if reversal or folio/pos projection
+      if (tx.reversal_of_transaction_id || tx.reservation_id || tx.booking_id) {
+        const err: any = new Error(`Transaksi terkait reservasi/reversal tidak dapat dihapus.`);
+        err.statusCode = 400;
+        throw err;
+      }
     }
 
     const deleteReason = dto.delete_reason.trim();
     const actorName = dto.actor_name || 'Staff';
     const actorUserId = dto.actor_user_id || null;
+    const origOrSelfId = tx.reversal_of_transaction_id ? Number(tx.reversal_of_transaction_id) : null;
+    const corrGroupId = tx.correction_group_id || null;
+    const bookingIdNum = tx.booking_id ? Number(tx.booking_id) : null;
+    const cascadeSaleBooking = Boolean(isAlreadyCancelledOrBatal && String(tx.transaction_type || '').toUpperCase() === 'SALE' && bookingIdNum);
 
     const updateRes = await client.query(
       `UPDATE transactions
@@ -6018,10 +6595,40 @@ export async function softDeleteTransaction(
            deleted_by_name_snapshot = $2,
            delete_reason = $3,
            updated_at = NOW()
-       WHERE id = $4 AND property_id = $5
+       WHERE property_id = $5
+         AND (
+           id = $4
+           OR reversal_of_transaction_id = $4
+           OR ($6::bigint IS NOT NULL AND (id = $6 OR reversal_of_transaction_id = $6))
+           OR ($7::text IS NOT NULL AND correction_group_id = $7)
+           OR ($8::bigint IS NOT NULL AND $9::boolean = true AND booking_id = $8 AND transaction_type = 'SALE')
+         )
        RETURNING *`,
-      [actorUserId, actorName, deleteReason, id, propertyId]
+      [actorUserId, actorName, deleteReason, Number(id), propertyId, origOrSelfId, corrGroupId, bookingIdNum, cascadeSaleBooking]
     );
+
+    if (String(tx.transaction_type || '').toUpperCase() === 'PURCHASE' && (tx.po_id || tx.source_reference)) {
+      await client.query(
+        `UPDATE pos_purchase_orders
+            SET status = 'CANCELLED',
+                archived_at = COALESCE(archived_at, NOW()),
+                archived_by_name_snapshot = COALESCE(archived_by_name_snapshot, $1),
+                archive_reason = COALESCE(archive_reason, $2),
+                updated_at = NOW()
+          WHERE property_id = $3
+            AND (
+              ($4::int IS NOT NULL AND id = $4)
+              OR ($5::text IS NOT NULL AND po_number = $5)
+            )`,
+        [
+          actorName,
+          deleteReason,
+          propertyId,
+          tx.po_id ? Number(tx.po_id) : null,
+          tx.source_reference ? String(tx.source_reference).trim() : null,
+        ]
+      );
+    }
 
     // Audit log
     await client.query(
@@ -6058,6 +6665,563 @@ export async function softDeleteTransaction(
   }
 }
 
+/**
+ * Permanently deletes (hard-deletes) a transaction and all underlying booking/reservation/POS/folio records,
+ * while first restoring any Minibar stock, POS stock, Loyalty points, and room availability.
+ * Ensures the deleted record completely disappears from Pusat Transaksi, Kalender, and Laporan.
+ */
+export async function hardDeleteTransaction(
+  pool: Pool,
+  propertyId: number,
+  id: number | string,
+  options?: { actorName?: string; actorUserId?: string | number | null }
+): Promise<{ deleted_transaction_id: number; deleted_booking_id: number | null; deleted_reservation_ids: number[]; deleted_pos_order_ids: number[] }> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const txRes = await client.query(
+      `SELECT * FROM transactions WHERE id = $1 AND property_id = $2 FOR UPDATE`,
+      [id, propertyId]
+    );
+    if ((txRes.rowCount ?? 0) === 0) {
+      await client.query('COMMIT');
+      return {
+        deleted_transaction_id: Number(id) || 0,
+        deleted_booking_id: null,
+        deleted_reservation_ids: [],
+        deleted_pos_order_ids: [],
+      };
+    }
+
+    const tx = txRes.rows[0];
+    const actorName = options?.actorName || 'Staff';
+    const actorUserId = options?.actorUserId ? String(options.actorUserId) : null;
+
+    const safeExec = async (sql: string, params: any[] = []) => {
+      await client.query('SAVEPOINT sp_hard_del');
+      try {
+        await client.query(sql, params);
+        await client.query('RELEASE SAVEPOINT sp_hard_del');
+      } catch {
+        await client.query('ROLLBACK TO SAVEPOINT sp_hard_del');
+      }
+    };
+
+    const safeCall = async (fn: () => Promise<any>) => {
+      await client.query('SAVEPOINT sp_hard_call');
+      try {
+        await fn();
+        await client.query('RELEASE SAVEPOINT sp_hard_call');
+      } catch {
+        await client.query('ROLLBACK TO SAVEPOINT sp_hard_call');
+      }
+    };
+
+    const deletedReservationIds: number[] = [];
+    const deletedPosOrderIds: number[] = [];
+    let targetBookingId: number | null = tx.booking_id ? Number(tx.booking_id) : null;
+
+    if (!targetBookingId && tx.reservation_id) {
+      const rLookup = await client.query(
+        `SELECT booking_id FROM reservations WHERE id = $1`,
+        [Number(tx.reservation_id)]
+      );
+      if ((rLookup.rowCount ?? 0) > 0 && rLookup.rows[0].booking_id) {
+        targetBookingId = Number(rLookup.rows[0].booking_id);
+      }
+    }
+
+    if (targetBookingId || tx.reservation_id) {
+      // Collect all reservations belonging to this booking (or single reservation)
+      const resRowsResult = targetBookingId
+        ? await client.query(
+            `SELECT r.id, r.status, r.stay_type, r.room_id, r.booked_room_type_id_snapshot,
+                    rm.room_type_id AS current_room_type_id,
+                    to_char(r.check_in::date, 'YYYY-MM-DD') AS check_in_key,
+                    to_char(r.check_out::date, 'YYYY-MM-DD') AS check_out_key
+               FROM reservations r
+               LEFT JOIN rooms rm ON rm.id = r.room_id
+              WHERE r.booking_id = $1
+              FOR UPDATE OF r`,
+            [targetBookingId]
+          )
+        : await client.query(
+            `SELECT r.id, r.status, r.stay_type, r.room_id, r.booked_room_type_id_snapshot,
+                    rm.room_type_id AS current_room_type_id,
+                    to_char(r.check_in::date, 'YYYY-MM-DD') AS check_in_key,
+                    to_char(r.check_out::date, 'YYYY-MM-DD') AS check_out_key
+               FROM reservations r
+               LEFT JOIN rooms rm ON rm.id = r.room_id
+              WHERE r.id = $1
+              FOR UPDATE OF r`,
+            [Number(tx.reservation_id)]
+          );
+
+      const affectedRoomIds = new Set<number>();
+      const affectedRoomTypeRanges: Array<{ roomTypeId: number; checkIn: string; checkOut: string }> = [];
+
+      for (const r of resRowsResult.rows) {
+        const resId = Number(r.id);
+        deletedReservationIds.push(resId);
+        if (r.room_id) affectedRoomIds.add(Number(r.room_id));
+        const rtId = Number(r.current_room_type_id || r.booked_room_type_id_snapshot || 0);
+        if (rtId > 0 && r.check_in_key && r.check_out_key && r.check_in_key < r.check_out_key) {
+          affectedRoomTypeRanges.push({
+            roomTypeId: rtId,
+            checkIn: String(r.check_in_key),
+            checkOut: String(r.check_out_key),
+          });
+        }
+        if (
+          r.booked_room_type_id_snapshot &&
+          Number(r.booked_room_type_id_snapshot) !== rtId &&
+          r.check_in_key &&
+          r.check_out_key &&
+          r.check_in_key < r.check_out_key
+        ) {
+          affectedRoomTypeRanges.push({
+            roomTypeId: Number(r.booked_room_type_id_snapshot),
+            checkIn: String(r.check_in_key),
+            checkOut: String(r.check_out_key),
+          });
+        }
+      }
+
+      if (tx.reservation_id && !deletedReservationIds.includes(Number(tx.reservation_id))) {
+        deletedReservationIds.push(Number(tx.reservation_id));
+      }
+
+      // 1. Restore Minibar stock, POS stock, and Loyalty points for every reservation
+      for (const resId of deletedReservationIds) {
+        await safeCall(() =>
+          restoreAllReservationEffectsOnCancelOrVoid({
+            client,
+            propertyId,
+            reservationId: resId,
+            actorUserId,
+            actorName,
+          })
+        );
+      }
+
+      // 2. Find and hard-delete any POS orders linked to these reservations
+      if (deletedReservationIds.length > 0) {
+        const posRes = await client.query(
+          `SELECT id, status FROM pos_orders WHERE reservation_id = ANY($1::int[])`,
+          [deletedReservationIds]
+        );
+        for (const po of posRes.rows) {
+          const poId = Number(po.id);
+          deletedPosOrderIds.push(poId);
+          if (!['VOIDED', 'CANCELLED'].includes(String(po.status || '').toUpperCase())) {
+            await safeCall(() =>
+              restoreStockForPosOrderVoid({
+                client,
+                propertyId,
+                orderId: poId,
+                actorUserId,
+                actorName,
+              })
+            );
+          }
+        }
+      }
+
+      if (deletedPosOrderIds.length > 0) {
+        const posIdStrings = [
+          ...deletedPosOrderIds.map(String),
+          ...deletedPosOrderIds.map((idNum) => `REV-${idNum}`),
+        ];
+        await safeExec(`DELETE FROM pos_complimentary_usages WHERE pos_order_id = ANY($1::int[])`, [deletedPosOrderIds]);
+        await safeExec(`DELETE FROM pos_order_edit_requests WHERE order_id = ANY($1::int[])`, [deletedPosOrderIds]);
+        await safeExec(`DELETE FROM pos_settlements WHERE order_id = ANY($1::int[])`, [deletedPosOrderIds]);
+        await safeExec(`DELETE FROM pos_order_items WHERE order_id = ANY($1::int[])`, [deletedPosOrderIds]);
+        await safeExec(
+          `UPDATE transactions SET reversal_of_transaction_id = NULL
+            WHERE property_id = $1 AND source_type IN ('POS', 'POS_ORDER') AND source_id = ANY($2::text[])`,
+          [propertyId, posIdStrings]
+        );
+        await safeExec(
+          `DELETE FROM transactions WHERE property_id = $1 AND source_type IN ('POS', 'POS_ORDER') AND source_id = ANY($2::text[])`,
+          [propertyId, posIdStrings]
+        );
+        await safeExec(`DELETE FROM pos_orders WHERE id = ANY($1::int[])`, [deletedPosOrderIds]);
+      }
+
+      // 3. Delete all child records of reservations & booking in FK order
+      if (deletedReservationIds.length > 0 || targetBookingId !== null) {
+        await safeExec(
+          `UPDATE deposit_events SET reversal_of_event_id = NULL
+            WHERE reservation_id = ANY($1::int[])
+               OR deposit_id IN (SELECT id FROM deposits WHERE reservation_id = ANY($1::int[]) OR ($2::bigint IS NOT NULL AND booking_id = $2))
+               OR payment_transaction_id IN (SELECT id FROM payment_transactions WHERE reservation_id = ANY($1::int[]) OR ($2::bigint IS NOT NULL AND booking_id = $2))
+               OR folio_entry_id IN (SELECT id FROM folio_entries WHERE reservation_id = ANY($1::int[]))`,
+          [deletedReservationIds, targetBookingId]
+        );
+        await safeExec(
+          `DELETE FROM deposit_events
+            WHERE reservation_id = ANY($1::int[])
+               OR deposit_id IN (SELECT id FROM deposits WHERE reservation_id = ANY($1::int[]) OR ($2::bigint IS NOT NULL AND booking_id = $2))
+               OR payment_transaction_id IN (SELECT id FROM payment_transactions WHERE reservation_id = ANY($1::int[]) OR ($2::bigint IS NOT NULL AND booking_id = $2))
+               OR folio_entry_id IN (SELECT id FROM folio_entries WHERE reservation_id = ANY($1::int[]))`,
+          [deletedReservationIds, targetBookingId]
+        );
+        await safeExec(
+          `DELETE FROM deposits WHERE reservation_id = ANY($1::int[]) OR ($2::bigint IS NOT NULL AND booking_id = $2)`,
+          [deletedReservationIds, targetBookingId]
+        );
+        await safeExec(
+          `DELETE FROM identity_custody WHERE reservation_id = ANY($1::int[]) OR ($2::bigint IS NOT NULL AND booking_id = $2)`,
+          [deletedReservationIds, targetBookingId]
+        );
+        await safeExec(
+          `DELETE FROM payment_evidences
+            WHERE reservation_id = ANY($1::int[])
+               OR payment_transaction_id IN (
+                 SELECT id FROM payment_transactions
+                  WHERE reservation_id = ANY($1::int[])
+                     OR ($2::bigint IS NOT NULL AND booking_id = $2)
+               )`,
+          [deletedReservationIds, targetBookingId]
+        );
+        await safeExec(
+          `DELETE FROM payment_allocations WHERE reservation_id = ANY($1::int[]) OR ($2::bigint IS NOT NULL AND booking_id = $2)`,
+          [deletedReservationIds, targetBookingId]
+        );
+        await safeExec(`DELETE FROM guest_receivables WHERE reservation_id = ANY($1::int[])`, [deletedReservationIds]);
+        await safeExec(`DELETE FROM reservation_complimentary_requests WHERE reservation_id = ANY($1::int[])`, [deletedReservationIds]);
+        await safeExec(`DELETE FROM reservation_special_requests WHERE reservation_id = ANY($1::int[])`, [deletedReservationIds]);
+        await safeExec(`DELETE FROM reservation_room_moves WHERE reservation_id = ANY($1::int[])`, [deletedReservationIds]);
+        await safeExec(`DELETE FROM reservation_nightly_rates WHERE reservation_id = ANY($1::int[])`, [deletedReservationIds]);
+        await safeExec(`DELETE FROM reservation_guests WHERE reservation_id = ANY($1::int[])`, [deletedReservationIds]);
+        await safeExec(`DELETE FROM availability_locks WHERE reservation_id = ANY($1::int[])`, [deletedReservationIds]);
+        await safeExec(`DELETE FROM housekeeping_findings WHERE reservation_id = ANY($1::int[])`, [deletedReservationIds]);
+        await safeExec(`DELETE FROM housekeeping_tasks WHERE reservation_id = ANY($1::int[])`, [deletedReservationIds]);
+        await safeExec(
+          `UPDATE payment_transactions SET reference_payment_id = NULL
+            WHERE reservation_id = ANY($1::int[])
+               OR ($2::bigint IS NOT NULL AND booking_id = $2)
+               OR reference_payment_id IN (
+                 SELECT id FROM payment_transactions
+                  WHERE reservation_id = ANY($1::int[]) OR ($2::bigint IS NOT NULL AND booking_id = $2)
+               )`,
+          [deletedReservationIds, targetBookingId]
+        );
+        await safeExec(
+          `DELETE FROM payment_transactions WHERE reservation_id = ANY($1::int[]) OR ($2::bigint IS NOT NULL AND booking_id = $2)`,
+          [deletedReservationIds, targetBookingId]
+        );
+        await safeExec(
+          `UPDATE folio_entries SET reversal_of_entry_id = NULL
+            WHERE reservation_id = ANY($1::int[])
+               OR reversal_of_entry_id IN (SELECT id FROM folio_entries WHERE reservation_id = ANY($1::int[]))`,
+          [deletedReservationIds]
+        );
+        await safeExec(
+          `DELETE FROM folio_entries WHERE reservation_id = ANY($1::int[])`,
+          [deletedReservationIds]
+        );
+        await safeExec(
+          `UPDATE pos_orders SET reservation_id = NULL WHERE reservation_id = ANY($1::int[])`,
+          [deletedReservationIds]
+        );
+      }
+
+      if (targetBookingId) {
+        await safeExec(`DELETE FROM booking_change_requests WHERE booking_id = $1`, [targetBookingId]);
+        await safeExec(`DELETE FROM booking_create_idempotency WHERE booking_id = $1`, [targetBookingId]);
+        await safeExec(`DELETE FROM booking_create_requests WHERE booking_id = $1`, [targetBookingId]);
+      }
+
+      // 4. Delete all transactions linked to this booking, reservations, or target tx
+      await safeExec(
+        `UPDATE transactions
+            SET reversal_of_transaction_id = NULL
+          WHERE property_id = $1
+            AND (
+              id = $2
+              OR reversal_of_transaction_id = $2
+              OR ($3::bigint IS NOT NULL AND booking_id = $3)
+              OR (Cardinality($4::int[]) > 0 AND reservation_id = ANY($4::int[]))
+              OR reversal_of_transaction_id IN (
+                SELECT id FROM transactions
+                 WHERE property_id = $1
+                   AND (
+                     id = $2
+                     OR ($3::bigint IS NOT NULL AND booking_id = $3)
+                     OR (Cardinality($4::int[]) > 0 AND reservation_id = ANY($4::int[]))
+                   )
+              )
+            )`,
+        [propertyId, Number(tx.id), targetBookingId, deletedReservationIds]
+      );
+      await client.query(
+        `DELETE FROM transactions
+          WHERE property_id = $1
+            AND (
+              id = $2
+              OR reversal_of_transaction_id = $2
+              OR ($3::bigint IS NOT NULL AND booking_id = $3)
+              OR (Cardinality($4::int[]) > 0 AND reservation_id = ANY($4::int[]))
+            )`,
+        [propertyId, Number(tx.id), targetBookingId, deletedReservationIds]
+      );
+
+      // 5. Delete reservations and booking
+      if (deletedReservationIds.length > 0) {
+        await safeExec(`DELETE FROM reservations WHERE id = ANY($1::int[])`, [deletedReservationIds]);
+      }
+      if (targetBookingId) {
+        await safeExec(`DELETE FROM bookings WHERE id = $1 AND property_id = $2`, [targetBookingId, propertyId]);
+      }
+
+      // 6. Reconcile availability_dates for affected room types & date ranges
+      for (const rng of affectedRoomTypeRanges) {
+        await client.query(
+          `UPDATE availability_dates ad
+              SET reserved_qty = LEAST(
+                ad.total_rooms,
+                GREATEST(
+                  0,
+                  (
+                    SELECT COUNT(*)::int
+                      FROM reservations r
+                      LEFT JOIN rooms rm ON rm.id = r.room_id
+                     WHERE r.status IN ('BOOKED', 'CHECKED_IN')
+                       AND COALESCE(r.stay_type, 'OVERNIGHT') <> 'DAY_USE'
+                       AND COALESCE(rm.room_type_id, r.booked_room_type_id_snapshot) = ad.room_type_id
+                       AND r.check_in::date <= ad.date::date
+                       AND r.check_out::date > ad.date::date
+                  )
+                )
+              )
+            WHERE ad.room_type_id = $1
+              AND ad.date >= $2::date
+              AND ad.date < $3::date`,
+          [rng.roomTypeId, rng.checkIn, rng.checkOut]
+        );
+      }
+
+      // 7. Reset any vacated OCCUPIED_* room to VACANT_DIRTY if no active CHECKED_IN reservation remains
+      for (const roomId of affectedRoomIds) {
+        await client.query(
+          `UPDATE rooms rm
+              SET status = 'VACANT_DIRTY'
+            WHERE rm.id = $1
+              AND rm.property_id = $2
+              AND rm.status IN ('OCCUPIED_CLEAN', 'OCCUPIED_DIRTY')
+              AND NOT EXISTS (
+                SELECT 1 FROM reservations r
+                 WHERE r.room_id = rm.id
+                   AND r.status = 'CHECKED_IN'
+              )`,
+          [roomId, propertyId]
+        );
+      }
+    } else if (tx.source_type === 'POS_ORDER' || tx.source_type === 'POS') {
+      const cleanPosSourceId = String(tx.source_id || '').replace(/^REV-/i, '').trim();
+      const posOrderId = Number(cleanPosSourceId);
+      if (Number.isInteger(posOrderId) && posOrderId > 0) {
+        deletedPosOrderIds.push(posOrderId);
+        await safeCall(() =>
+          restoreStockForPosOrderVoid({
+            client,
+            propertyId,
+            orderId: posOrderId,
+            actorUserId,
+            actorName,
+          })
+        );
+        await safeExec(`DELETE FROM pos_complimentary_usages WHERE pos_order_id = $1`, [posOrderId]);
+        await safeExec(`DELETE FROM pos_order_edit_requests WHERE order_id = $1`, [posOrderId]);
+        await safeExec(`DELETE FROM pos_settlements WHERE order_id = $1`, [posOrderId]);
+        await safeExec(`DELETE FROM pos_order_items WHERE order_id = $1`, [posOrderId]);
+        await safeExec(`DELETE FROM folio_entries WHERE property_id = $1 AND source_type = 'POS_ORDER' AND source_id = $2`, [
+          propertyId,
+          String(posOrderId),
+        ]);
+        await safeExec(`DELETE FROM pos_orders WHERE id = $1 AND property_id = $2`, [posOrderId, propertyId]);
+      }
+
+      const posSourceIds = cleanPosSourceId ? [cleanPosSourceId, `REV-${cleanPosSourceId}`] : [String(tx.source_id || '')];
+      await safeExec(
+        `UPDATE transactions
+            SET reversal_of_transaction_id = NULL
+          WHERE property_id = $1
+            AND (
+              id = $2
+              OR reversal_of_transaction_id = $2
+              OR ($3::bigint IS NOT NULL AND id = $3)
+              OR (source_type IN ('POS', 'POS_ORDER') AND source_id = ANY($4::text[]))
+            )`,
+        [propertyId, Number(tx.id), tx.reversal_of_transaction_id ? Number(tx.reversal_of_transaction_id) : null, posSourceIds]
+      );
+      await client.query(
+        `DELETE FROM transactions
+          WHERE property_id = $1
+            AND (
+              id = $2
+              OR reversal_of_transaction_id = $2
+              OR ($3::bigint IS NOT NULL AND id = $3)
+              OR (source_type IN ('POS', 'POS_ORDER') AND source_id = ANY($4::text[]))
+            )`,
+        [propertyId, Number(tx.id), tx.reversal_of_transaction_id ? Number(tx.reversal_of_transaction_id) : null, posSourceIds]
+      );
+    } else {
+      // Standalone PURCHASE, EXPENSE, INCOME, or manual SALE
+      let linkedPoId = tx.po_id ? Number(tx.po_id) : null;
+      if (!linkedPoId && String(tx.transaction_type || '').toUpperCase() === 'PURCHASE' && tx.source_reference) {
+        const poLookup = await client.query(
+          `SELECT id FROM pos_purchase_orders WHERE property_id = $1 AND po_number = $2 LIMIT 1`,
+          [propertyId, String(tx.source_reference).trim()]
+        );
+        if ((poLookup.rowCount ?? 0) > 0) {
+          linkedPoId = Number(poLookup.rows[0].id);
+        }
+      }
+
+      await safeExec(
+        `DELETE FROM payment_transactions
+          WHERE transaction_id = $1
+             OR ($2::int IS NOT NULL AND transaction_id IN (SELECT id FROM transactions WHERE property_id = $3 AND po_id = $2))`,
+        [Number(tx.id), linkedPoId, propertyId]
+      );
+      await safeExec(
+        `DELETE FROM transaction_attachments
+          WHERE transaction_id = $1
+             OR ($2::int IS NOT NULL AND transaction_id IN (SELECT id FROM transactions WHERE property_id = $3 AND po_id = $2))`,
+        [Number(tx.id), linkedPoId, propertyId]
+      );
+      await safeExec(
+        `DELETE FROM transaction_lines
+          WHERE transaction_id = $1
+             OR ($2::int IS NOT NULL AND transaction_id IN (SELECT id FROM transactions WHERE property_id = $3 AND po_id = $2))`,
+        [Number(tx.id), linkedPoId, propertyId]
+      );
+      await safeExec(
+        `UPDATE pos_goods_receipts
+            SET transaction_id = NULL
+          WHERE transaction_id = $1
+             OR ($2::int IS NOT NULL AND transaction_id IN (SELECT id FROM transactions WHERE property_id = $3 AND po_id = $2))`,
+        [Number(tx.id), linkedPoId, propertyId]
+      );
+      await safeExec(
+        `UPDATE transactions
+            SET reversal_of_transaction_id = NULL,
+                po_id = NULL
+          WHERE property_id = $1
+            AND (
+              id = $2
+              OR reversal_of_transaction_id = $2
+              OR ($3::bigint IS NOT NULL AND id = $3)
+              OR ($4::text IS NOT NULL AND correction_group_id = $4)
+              OR ($5::int IS NOT NULL AND po_id = $5)
+            )`,
+        [
+          propertyId,
+          Number(tx.id),
+          tx.reversal_of_transaction_id ? Number(tx.reversal_of_transaction_id) : null,
+          tx.correction_group_id || null,
+          linkedPoId,
+        ]
+      );
+      await client.query(
+        `DELETE FROM transactions
+          WHERE property_id = $1
+            AND (
+              id = $2
+              OR reversal_of_transaction_id = $2
+              OR ($3::bigint IS NOT NULL AND id = $3)
+              OR ($4::text IS NOT NULL AND correction_group_id = $4)
+              OR ($5::int IS NOT NULL AND (po_id = $5 OR ($6::text IS NOT NULL AND source_reference = $6 AND transaction_type = 'PURCHASE')))
+            )`,
+        [
+          propertyId,
+          Number(tx.id),
+          tx.reversal_of_transaction_id ? Number(tx.reversal_of_transaction_id) : null,
+          tx.correction_group_id || null,
+          linkedPoId,
+          tx.source_reference ? String(tx.source_reference).trim() : null,
+        ]
+      );
+      if (linkedPoId) {
+        await safeExec(
+          `DELETE FROM pos_goods_receipt_items
+            WHERE grn_id IN (
+              SELECT id FROM pos_goods_receipts WHERE po_id = $1 AND status <> 'POSTED'
+            )`,
+          [linkedPoId]
+        );
+        await safeExec(
+          `DELETE FROM pos_goods_receipts WHERE po_id = $1 AND status <> 'POSTED'`,
+          [linkedPoId]
+        );
+        await safeExec(
+          `DELETE FROM pos_purchase_order_items
+            WHERE po_id = $1
+              AND NOT EXISTS (
+                SELECT 1 FROM pos_goods_receipts gr
+                 WHERE gr.po_id = $1 AND gr.status = 'POSTED'
+              )`,
+          [linkedPoId]
+        );
+        await safeExec(
+          `DELETE FROM pos_purchase_orders
+            WHERE id = $1 AND property_id = $2
+              AND NOT EXISTS (
+                SELECT 1 FROM pos_goods_receipts gr
+                 WHERE gr.po_id = $1 AND gr.status = 'POSTED'
+              )`,
+          [linkedPoId, propertyId]
+        );
+        await safeExec(
+          `UPDATE pos_purchase_orders
+              SET status = 'CANCELLED',
+                  archived_at = COALESCE(archived_at, NOW()),
+                  updated_at = NOW()
+            WHERE id = $1 AND property_id = $2`,
+          [linkedPoId, propertyId]
+        );
+      }
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (
+         module, action, entity, record_id, new_value, property_id
+       ) VALUES (
+         'TRANSACTIONS', 'TRANSACTION_HARD_DELETED', 'transactions', $1, $2, $3
+       )`,
+      [
+        String(tx.id),
+        JSON.stringify({
+          transaction_no: tx.transaction_no,
+          transaction_type: tx.transaction_type,
+          booking_id: targetBookingId,
+          deleted_reservation_ids: deletedReservationIds,
+          deleted_pos_order_ids: deletedPosOrderIds,
+          deleted_by: actorName,
+          deleted_by_user_id: actorUserId,
+        }),
+        propertyId,
+      ]
+    );
+
+    await client.query('COMMIT');
+    return {
+      deleted_transaction_id: Number(tx.id),
+      deleted_booking_id: targetBookingId,
+      deleted_reservation_ids: deletedReservationIds,
+      deleted_pos_order_ids: deletedPosOrderIds,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 
 // ===========================================================================
 // PURCHASE-2A2: Atomic Purchase Lifecycle Service
@@ -6069,6 +7233,9 @@ interface LockedPurchaseRow {
   transaction_no: string;
   transaction_type: string;
   transaction_status: string;
+  payment_status: string | null;
+  po_id: number | string | null;
+  deleted_at: string | null;
   receiving_status: string | null;
   verification_status: string | null;
   purchase_workflow_status: string | null;
@@ -6090,6 +7257,7 @@ async function fetchLockedPurchase(
 ): Promise<LockedPurchaseRow> {
   const res = await client.query(
     `SELECT id, transaction_no, transaction_type, transaction_status,
+            payment_status, po_id, deleted_at,
             receiving_status, verification_status, purchase_workflow_status,
             verified_by_user_id, verified_by_name_snapshot, verified_at, received_at,
             approval_status, approved_by_user_id, approved_by_name_snapshot, approved_at, rejection_reason
@@ -6210,7 +7378,15 @@ export async function executePurchaseLifecycle(
     await client.query('BEGIN');
 
     const prev = await fetchLockedPurchase(client, propertyId, id);
-    assertNonTerminal(prev.transaction_status);
+    if (actionUpper !== 'SET_APPROVAL') {
+      assertNonTerminal(prev.transaction_status);
+    }
+
+    if (prev.deleted_at) {
+      const err: any = new Error(`Transaksi #${id} telah dihapus dan tidak dapat diubah.`);
+      err.statusCode = 409;
+      throw err;
+    }
 
     let newReceiving: string | null = prev.receiving_status;
     let newVerification: string | null = prev.verification_status;
@@ -6224,6 +7400,7 @@ export async function executePurchaseLifecycle(
     let newApprovedByName: string | null = prev.approved_by_name_snapshot;
     let newApprovedAt: string | null = prev.approved_at;
     let newRejectionReason: string | null = prev.rejection_reason;
+    let newTransactionStatus: string = prev.transaction_status || 'POSTED';
 
     const autoRules = {
       verified_forced_workflow_complete: false,
@@ -6266,10 +7443,15 @@ export async function executePurchaseLifecycle(
         newVerifiedByUserId = actorUserId;
         newVerifiedByName = actor;
         newVerifiedAt = new Date().toISOString();
+        newWorkflow = 'SELESAI';
+        autoRules.verified_forced_workflow_complete = true;
       } else if (v === 'UNVERIFIED') {
         newVerifiedByUserId = null;
         newVerifiedByName = null;
         newVerifiedAt = null;
+        newWorkflow = 'PROSES';
+      } else if (v === 'REJECTED') {
+        newWorkflow = 'PROSES';
       }
     } else if (actionUpper === 'SET_WORKFLOW') {
       const w = dto.workflow_status;
@@ -6280,33 +7462,88 @@ export async function executePurchaseLifecycle(
       }
       newWorkflow = w;
     } else if (actionUpper === 'SET_APPROVAL') {
-      const app = dto.approval_status;
+      const app = String(dto.approval_status || '').toUpperCase();
       if (!app || !['PENDING_APPROVAL', 'APPROVED', 'REJECTED'].includes(app)) {
-        const err: any = new Error(`approval_status '${app}' tidak valid`);
+        const err: any = new Error(`approval_status '${dto.approval_status}' tidak valid`);
         err.statusCode = 400;
         throw err;
       }
-      if (app === 'REJECTED' && !reason) {
-        const err: any = new Error('Alasan penolakan (reason) wajib diisi saat menolak pembelian');
-        err.statusCode = 400;
+      if (app === 'REJECTED' && String(prev.payment_status || '').toUpperCase() === 'PAID') {
+        const err: any = new Error('Pembelian yang sudah dibayar (PAID) tidak dapat ditolak. Gunakan Void jika ingin membatalkan.');
+        err.statusCode = 409;
         throw err;
       }
       newApprovalStatus = app;
+      const linkedPoId = prev.po_id ? Number(prev.po_id) : null;
       if (app === 'APPROVED') {
         newApprovedByUserId = actorUserId;
         newApprovedByName = actor;
         newApprovedAt = new Date().toISOString();
         newRejectionReason = null;
+        if (newTransactionStatus === 'CANCELLED' || newTransactionStatus === 'VOIDED') {
+          newTransactionStatus = 'POSTED';
+        }
+        if (linkedPoId && linkedPoId > 0) {
+          await client.query(
+            `UPDATE pos_purchase_orders
+                SET status = CASE WHEN status IN ('DRAFT', 'PENDING_APPROVAL', 'REJECTED') THEN 'APPROVED' ELSE status END,
+                    approval_status = 'APPROVED',
+                    approved_by_user_id = $1,
+                    approved_by_name_snapshot = $2,
+                    approved_at = NOW(),
+                    rejection_reason = NULL,
+                    updated_at = NOW()
+              WHERE id = $3 AND property_id = $4`,
+            [actorUserId, actor, linkedPoId, propertyId]
+          );
+        }
       } else if (app === 'REJECTED') {
+        const rejReason = reason || 'Pengajuan pembelian / PO ditolak oleh Akuntansi';
         newApprovedByUserId = actorUserId;
         newApprovedByName = actor;
         newApprovedAt = new Date().toISOString();
-        newRejectionReason = reason;
+        newRejectionReason = rejReason;
+        newTransactionStatus = 'CANCELLED';
+        newVerification = 'UNVERIFIED';
+        newVerifiedByUserId = null;
+        newVerifiedByName = null;
+        newVerifiedAt = null;
+        if (linkedPoId && linkedPoId > 0) {
+          await client.query(
+            `UPDATE pos_purchase_orders
+                SET status = 'REJECTED',
+                    approval_status = 'REJECTED',
+                    approved_by_user_id = $1,
+                    approved_by_name_snapshot = $2,
+                    approved_at = NOW(),
+                    rejection_reason = $3,
+                    updated_at = NOW()
+              WHERE id = $4 AND property_id = $5`,
+            [actorUserId, actor, rejReason, linkedPoId, propertyId]
+          );
+        }
       } else if (app === 'PENDING_APPROVAL') {
         newApprovedByUserId = null;
         newApprovedByName = null;
         newApprovedAt = null;
         newRejectionReason = null;
+        if (newTransactionStatus === 'CANCELLED' || newTransactionStatus === 'VOIDED') {
+          newTransactionStatus = 'POSTED';
+        }
+        if (linkedPoId && linkedPoId > 0) {
+          await client.query(
+            `UPDATE pos_purchase_orders
+                SET status = CASE WHEN status IN ('DRAFT', 'APPROVED', 'REJECTED') THEN 'PENDING_APPROVAL' ELSE status END,
+                    approval_status = 'PENDING_APPROVAL',
+                    approved_by_user_id = NULL,
+                    approved_by_name_snapshot = NULL,
+                    approved_at = NULL,
+                    rejection_reason = NULL,
+                    updated_at = NOW()
+              WHERE id = $1 AND property_id = $2`,
+            [linkedPoId, propertyId]
+          );
+        }
       }
     } else if (actionUpper === 'ARCHIVE') {
       newWorkflow = 'SELESAI';
@@ -6346,8 +7583,9 @@ export async function executePurchaseLifecycle(
            approved_by_name_snapshot = $10,
            approved_at = $11,
            rejection_reason = $12,
+           transaction_status = $13,
            updated_at = NOW()
-       WHERE id = $13 AND property_id = $14`,
+       WHERE id = $14 AND property_id = $15`,
       [
         newReceiving,
         newReceivedAt,
@@ -6361,6 +7599,7 @@ export async function executePurchaseLifecycle(
         newApprovedByName,
         newApprovedAt,
         newRejectionReason,
+        newTransactionStatus,
         id,
         propertyId,
       ]
@@ -6423,6 +7662,12 @@ interface LockedExpenseRow {
   transaction_no: string;
   transaction_type: string;
   transaction_status: string;
+  payment_status: string | null;
+  approval_status: string | null;
+  approved_by_user_id: string | null;
+  approved_by_name_snapshot: string | null;
+  approved_at: string | null;
+  rejection_reason: string | null;
   verification_status: string | null;
   expense_workflow_status: string | null;
   verified_by_user_id: string | null;
@@ -6438,6 +7683,7 @@ async function fetchLockedExpense(
 ): Promise<LockedExpenseRow> {
   const res = await client.query(
     `SELECT id, transaction_no, transaction_type, transaction_status,
+            payment_status, approval_status, approved_by_user_id, approved_by_name_snapshot, approved_at, rejection_reason,
             verification_status, expense_workflow_status,
             verified_by_user_id, verified_by_name_snapshot, verified_at, deleted_at
      FROM transactions
@@ -6466,6 +7712,7 @@ function buildExpenseAuditPayload(
   next: {
     verification_status: string | null;
     expense_workflow_status: string | null;
+    purchase_workflow_status?: string | null;
     verified_by_user_id: string | null;
     verified_by_name_snapshot: string | null;
     verified_at: string | null;
@@ -6528,7 +7775,7 @@ export async function executeExpenseLifecycle(
   }
 
   const actionUpper = String(action).toUpperCase();
-  if (actionUpper !== 'SET_VERIFICATION' && actionUpper !== 'SET_WORKFLOW') {
+  if (actionUpper !== 'SET_VERIFICATION' && actionUpper !== 'SET_WORKFLOW' && actionUpper !== 'SET_APPROVAL') {
     const err: any = new Error(`Action '${action}' tidak valid untuk EXPENSE lifecycle`);
     err.statusCode = 400;
     throw err;
@@ -6539,7 +7786,9 @@ export async function executeExpenseLifecycle(
     await client.query('BEGIN');
 
     const prev = await fetchLockedExpense(client, propertyId, id);
-    assertNonTerminal(prev.transaction_status);
+    if (actionUpper !== 'SET_APPROVAL') {
+      assertNonTerminal(prev.transaction_status);
+    }
 
     if (prev.deleted_at) {
       const err: any = new Error(`Transaksi #${id} telah dihapus dan tidak dapat diubah.`);
@@ -6552,17 +7801,115 @@ export async function executeExpenseLifecycle(
     let newVerifiedByName: string | null = prev.verified_by_name_snapshot;
     let newVerifiedAt: string | null = prev.verified_at;
     let newWorkflow: string | null = prev.expense_workflow_status;
+    let newApprovalStatus: string | null = prev.approval_status || 'PENDING_APPROVAL';
+    let newApprovedByUserId: string | null = prev.approved_by_user_id;
+    let newApprovedByName: string | null = prev.approved_by_name_snapshot;
+    let newApprovedAt: string | null = prev.approved_at;
+    let newRejectionReason: string | null = prev.rejection_reason;
+    let newTransactionStatus: string = prev.transaction_status || 'POSTED';
     const autoRules = {
       verified_forced_workflow_complete: false,
       workflow_process_forced_unverify: false,
     };
 
-    if (actionUpper === 'SET_VERIFICATION') {
+    if (actionUpper === 'SET_APPROVAL') {
+      const app = String(dto.approval_status || '').toUpperCase();
+      if (!app || !['PENDING_APPROVAL', 'APPROVED', 'REJECTED'].includes(app)) {
+        const err: any = new Error(`approval_status '${dto.approval_status}' tidak valid`);
+        err.statusCode = 400;
+        throw err;
+      }
+      if (app === 'REJECTED' && String(prev.payment_status || '').toUpperCase() === 'PAID') {
+        const err: any = new Error('Pengeluaran yang sudah dibayar (PAID) tidak dapat ditolak. Gunakan Void jika ingin membatalkan.');
+        err.statusCode = 409;
+        throw err;
+      }
+      newApprovalStatus = app;
+      if (app === 'APPROVED') {
+        newApprovedByUserId = actorUserId;
+        newApprovedByName = actor;
+        newApprovedAt = new Date().toISOString();
+        newRejectionReason = null;
+        if (newTransactionStatus === 'CANCELLED' || newTransactionStatus === 'VOIDED') {
+          newTransactionStatus = 'POSTED';
+        }
+        newWorkflow = 'PROSES';
+      } else if (app === 'REJECTED') {
+        newApprovedByUserId = actorUserId;
+        newApprovedByName = actor;
+        newApprovedAt = new Date().toISOString();
+        newRejectionReason = reason || 'Pengajuan pengeluaran ditolak';
+        newTransactionStatus = 'CANCELLED';
+        newVerification = 'UNVERIFIED';
+        newVerifiedByUserId = null;
+        newVerifiedByName = null;
+        newVerifiedAt = null;
+      } else if (app === 'PENDING_APPROVAL') {
+        newApprovedByUserId = null;
+        newApprovedByName = null;
+        newApprovedAt = null;
+        newRejectionReason = null;
+        if (newTransactionStatus === 'CANCELLED' || newTransactionStatus === 'VOIDED') {
+          newTransactionStatus = 'POSTED';
+        }
+        newWorkflow = 'PROSES';
+      }
+
+      await client.query(
+        `UPDATE transactions
+            SET approval_status = $1::varchar,
+                approved_by_user_id = $2,
+                approved_by_name_snapshot = $3,
+                approved_at = $4,
+                rejection_reason = $5::text,
+                transaction_status = $6::varchar,
+                verification_status = $7::varchar,
+                verified_by_user_id = $8,
+                verified_by_name_snapshot = $9,
+                verified_at = $10,
+                purchase_workflow_status = $11::varchar,
+                expense_workflow_status = $11::varchar,
+                notes = CASE
+                  WHEN $1::text = 'REJECTED' AND $5::text IS NOT NULL
+                    THEN COALESCE(notes || ' | ', '') || 'Ditolak: ' || $5::text
+                  ELSE notes
+                END,
+                updated_at = NOW()
+          WHERE id = $12 AND property_id = $13`,
+        [
+          newApprovalStatus,
+          newApprovedByUserId,
+          newApprovedByName,
+          newApprovedAt,
+          newRejectionReason,
+          newTransactionStatus,
+          newVerification,
+          newVerifiedByUserId,
+          newVerifiedByName,
+          newVerifiedAt,
+          newWorkflow,
+          id,
+          propertyId,
+        ]
+      );
+    } else if (actionUpper === 'SET_VERIFICATION') {
        const v = dto.verification_status;
        if (!v || !['UNVERIFIED', 'VERIFIED', 'REJECTED'].includes(v)) {
          const err: any = new Error(`verification_status '${v}' tidak valid`);
          err.statusCode = 400;
          throw err;
+       }
+       if (v === 'VERIFIED') {
+         if (String(prev.approval_status || 'APPROVED').toUpperCase() !== 'APPROVED') {
+           const err: any = new Error('Pengeluaran harus disetujui (APPROVED) terlebih dahulu sebelum dapat diverifikasi.');
+           err.statusCode = 409;
+           throw err;
+         }
+         if (String(prev.payment_status || 'UNPAID').toUpperCase() !== 'PAID') {
+           const err: any = new Error('Pengeluaran harus dibayar (Sudah Bayar) terlebih dahulu sebelum dapat diverifikasi sebagai Selesai.');
+           err.statusCode = 409;
+           throw err;
+         }
        }
        // Capture canonical row from the shared helper — audit payload must use
        // actual DB state (RETURNING *), not stale local variables.
@@ -6592,6 +7939,18 @@ export async function executeExpenseLifecycle(
          err.statusCode = 400;
          throw err;
        }
+       if (w === 'SELESAI') {
+         if (String(prev.approval_status || 'APPROVED').toUpperCase() !== 'APPROVED') {
+           const err: any = new Error('Pengeluaran harus disetujui (APPROVED) terlebih dahulu sebelum diubah menjadi Selesai.');
+           err.statusCode = 409;
+           throw err;
+         }
+         if (String(prev.payment_status || 'UNPAID').toUpperCase() !== 'PAID') {
+           const err: any = new Error('Pengeluaran harus dibayar (Sudah Bayar) terlebih dahulu sebelum diubah menjadi Selesai.');
+           err.statusCode = 409;
+           throw err;
+         }
+       }
        newWorkflow = w;
        if (w === 'PROSES') {
          newVerification = 'UNVERIFIED';
@@ -6602,19 +7961,20 @@ export async function executeExpenseLifecycle(
        }
      }
 
-     // Single UPDATE: only touch expense_workflow_status for SET_VERIFICATION,
+     // Single UPDATE: only touch purchase_workflow_status for SET_VERIFICATION,
      // or both verification + workflow for SET_WORKFLOW.  The canonical helper
      // already wrote verification_status / verified_*/ verified_at for
      // SET_VERIFICATION so we do NOT overwrite those fields here.
      if (actionUpper === 'SET_VERIFICATION') {
        await client.query(
          `UPDATE transactions
-          SET expense_workflow_status = $1,
+          SET purchase_workflow_status = $1,
+              expense_workflow_status = $1,
               updated_at = NOW()
           WHERE id = $2 AND property_id = $3`,
          [newWorkflow, id, propertyId]
        );
-     } else {
+     } else if (actionUpper === 'SET_WORKFLOW') {
        // SET_WORKFLOW: also reset verification_status/verified fields when switching to PROSES
        await client.query(
          `UPDATE transactions
@@ -6622,6 +7982,7 @@ export async function executeExpenseLifecycle(
               verified_by_user_id = $2,
               verified_by_name_snapshot = $3,
               verified_at = $4,
+              purchase_workflow_status = $5,
               expense_workflow_status = $5,
               updated_at = NOW()
           WHERE id = $6 AND property_id = $7`,
@@ -6634,6 +7995,7 @@ export async function executeExpenseLifecycle(
        prev,
        {
          verification_status: newVerification,
+         purchase_workflow_status: newWorkflow,
          expense_workflow_status: newWorkflow,
          verified_by_user_id: newVerifiedByUserId,
          verified_by_name_snapshot: newVerifiedByName,
@@ -6650,7 +8012,7 @@ export async function executeExpenseLifecycle(
       ) VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
       [
         'TRANSACTIONS',
-        'EXPENSE_LIFECYCLE_UPDATED',
+        'PURCHASE_LIFECYCLE_UPDATED',
         'transactions',
         String(id),
         JSON.stringify(payload),

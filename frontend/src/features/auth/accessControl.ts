@@ -1,17 +1,95 @@
 import type { MainNavKey } from '../shell/shellTypes';
 
-export type AccessAction = 'view' | 'edit' | 'delete';
+export type AccessAction =
+  | 'view'
+  | 'detail'
+  | 'create'
+  | 'edit'
+  | 'delete'
+  | 'export'
+  | 'import'
+  | 'approve';
+
 export type AccessEffect = 'ALLOW' | 'DENY';
 export type OverrideChoice = 'INHERIT' | AccessEffect;
 export type AccessSource = 'PLATFORM_SUPER_ADMIN' | 'USER_OVERRIDE' | 'ROLE_DEFAULT' | 'DEFAULT_DENY';
 
-export const ACCESS_ACTIONS: AccessAction[] = ['view', 'edit', 'delete'];
+export const ACCESS_ACTIONS: AccessAction[] = [
+  'view',
+  'detail',
+  'create',
+  'edit',
+  'delete',
+  'export',
+  'import',
+  'approve',
+];
+
+/** Standard table action columns */
+export const TABLE_ACTIONS: AccessAction[] = [
+  'view',
+  'detail',
+  'create',
+  'edit',
+  'delete',
+  'export',
+  'import',
+];
 
 export const ACCESS_ACTION_LABELS: Record<AccessAction, string> = {
-  view: 'View',
-  edit: 'Edit',
-  delete: 'Delete',
+  view: 'Lihat',
+  detail: 'Detail',
+  create: 'Tambah',
+  edit: 'Ubah',
+  delete: 'Hapus',
+  export: 'Export',
+  import: 'Import',
+  approve: 'Approve',
 };
+
+/**
+ * Declares which actions are applicable for each menu/module.
+ * Unsupported actions will be rendered as disabled / dash (—).
+ */
+export const MODULE_SUPPORTED_ACTIONS: Record<string, AccessAction[]> = {
+  Kalender: ['view', 'detail', 'create', 'edit', 'delete'],
+  'Pemeriksaan Kamar Pre-Checkout': ['view', 'detail', 'create', 'edit'],
+  'Dokumen & Print': ['view', 'detail', 'edit', 'export'],
+  Transaksi: ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  Pelanggan: ['view', 'detail', 'create', 'edit', 'delete', 'export', 'import'],
+  Housekeeping: ['view', 'detail', 'create', 'edit', 'delete'],
+  HRD: ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  POS: ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  'Daftar Purchase Order': ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  'Voucher Pembayaran': ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  Supplier: ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  'Penerimaan Barang': ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  'Produk & Inventori': ['view', 'detail', 'create', 'edit', 'delete', 'export', 'import'],
+  'Master Produk': ['view', 'detail', 'create', 'edit', 'delete', 'export', 'import'],
+  'Analisis Food Cost': ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  'Master Kamar': ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  Akuntansi: ['view', 'detail', 'create', 'edit', 'delete', 'export'],
+  Laporan: ['view', 'detail', 'export'],
+  'Log Aktivitas': ['view', 'detail', 'export'],
+  'Employee Mobile': ['view', 'detail', 'create', 'edit'],
+  DOKU: ['view', 'detail', 'create', 'edit', 'export'],
+  Pengaturan: ['view', 'detail', 'create', 'edit', 'delete'],
+  'Persetujuan PO': ['approve'],
+  'Persetujuan Komplimentari': ['approve'],
+};
+
+/**
+ * Toggles a user permission override between ALLOW and DENY,
+ * returning to INHERIT whenever the new state matches the role default.
+ */
+export function toggleUserOverride(roleAllowed: boolean, currentChoice: OverrideChoice): OverrideChoice {
+  const isCurrentlyAllowed = currentChoice === 'ALLOW' || (currentChoice === 'INHERIT' && roleAllowed);
+  if (isCurrentlyAllowed) {
+    return roleAllowed ? 'DENY' : 'INHERIT';
+  } else {
+    return roleAllowed ? 'INHERIT' : 'ALLOW';
+  }
+}
 
 export interface AccessResource {
   key: string;
@@ -122,38 +200,76 @@ export function getOverrideChoice(
  * Navigation visibility derived from the same effective grid used for API
  * enforcement: a menu is shown when its VIEW permission resolves to allowed.
  */
+const NON_NAV_RESOURCE_KEYS = new Set([
+  'Persetujuan PO',
+  'Persetujuan Komplimentari',
+  'Pemeriksaan Kamar Pre-Checkout',
+]);
+
 export function getVisibleNavKeys(effective: EffectiveAccessGrid): MainNavKey[] {
   return Object.keys(effective).filter(
-    resource => effective[resource]?.view?.allowed === true
+    resource => !NON_NAV_RESOURCE_KEYS.has(resource) && effective[resource]?.view?.allowed === true
   ) as MainNavKey[];
 }
 
 export function isNavAllowed(effective: EffectiveAccessGrid | null | undefined, menuKey: MainNavKey): boolean {
+  if (menuKey === 'Pusat Bantuan') {
+    return true;
+  }
   if (!effective) return false;
+  if (effective[menuKey]?.view?.allowed !== undefined) {
+    return effective[menuKey].view.allowed === true;
+  }
   if (
     menuKey === 'Produk & Inventori' ||
     menuKey === 'Penerimaan Barang' ||
-    menuKey === 'Analisis Food Cost'
+    menuKey === 'Analisis Food Cost' ||
+    menuKey === 'Kalkulator HPP Otomatis'
   ) {
     return (
       effective['Master Produk']?.view?.allowed === true ||
-      effective['Produk & Inventori']?.view?.allowed === true
+      effective['Produk & Inventori']?.view?.allowed === true ||
+      effective['Analisis Food Cost']?.view?.allowed === true
     );
   }
-  if (menuKey === 'Daftar Purchase Order') {
+  if (menuKey === 'Daftar Purchase Order' || menuKey === 'Supplier') {
     return (
+      effective['Daftar Purchase Order']?.view?.allowed === true ||
+      effective['Supplier']?.view?.allowed === true ||
       effective['Transaksi']?.view?.allowed === true ||
       effective['Master Produk']?.view?.allowed === true ||
       effective['Produk & Inventori']?.view?.allowed === true
     );
   }
+  if (menuKey === 'Voucher Pembayaran') {
+    return (
+      effective['Voucher Pembayaran']?.view?.allowed === true ||
+      effective['Akuntansi']?.view?.allowed === true
+    );
+  }
   if (menuKey === 'Akuntansi') {
     return (
+      effective['Akuntansi']?.view?.allowed === true ||
       effective['Laporan']?.view?.allowed === true ||
       effective['Transaksi']?.view?.allowed === true
     );
   }
-  return effective[menuKey]?.view?.allowed === true;
+  if (menuKey === 'Log Aktivitas') {
+    return (
+      effective['Log Aktivitas']?.view?.allowed === true ||
+      effective['Pengaturan']?.view?.allowed === true
+    );
+  }
+  if (menuKey === 'DOKU') {
+    return (
+      effective['DOKU']?.view?.allowed === true ||
+      effective['POS']?.view?.allowed === true ||
+      effective['Transaksi']?.view?.allowed === true ||
+      effective['Akuntansi']?.view?.allowed === true ||
+      effective['Pengaturan']?.view?.allowed === true
+    );
+  }
+  return false;
 }
 
 export function getDefaultNavKey(

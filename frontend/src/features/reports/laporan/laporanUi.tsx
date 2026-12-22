@@ -3,6 +3,8 @@ import {
   IconAlertTriangle,
   IconCheck,
   IconChevronDown,
+  IconChevronLeft,
+  IconChevronRight,
   IconInbox,
   IconRefreshCw,
 } from './LaporanIcons';
@@ -314,6 +316,162 @@ export const BarList: React.FC<{
       {data.length > maxBars ? (
         <div className="text-[11px] text-slate-400">+ {data.length - maxBars} lainnya</div>
       ) : null}
+    </div>
+  );
+};
+
+export type ReportPageSize = 20 | 50 | 100 | 'all';
+
+export function paginateRows<T>(
+  rows: T[],
+  page: number,
+  pageSize: ReportPageSize | number
+): {
+  paginatedRows: T[];
+  safePage: number;
+  totalPages: number;
+  startIdx: number;
+  endIdx: number;
+} {
+  if (pageSize === 'all') {
+    return {
+      paginatedRows: rows,
+      safePage: 1,
+      totalPages: 1,
+      startIdx: 0,
+      endIdx: rows.length,
+    };
+  }
+  const numericSize = Math.max(1, Number(pageSize) || 20);
+  const totalPages = Math.max(1, Math.ceil(rows.length / numericSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const startIdx = (safePage - 1) * numericSize;
+  const endIdx = Math.min(startIdx + numericSize, rows.length);
+  return {
+    paginatedRows: rows.slice(startIdx, endIdx),
+    safePage,
+    totalPages,
+    startIdx,
+    endIdx,
+  };
+}
+
+export interface TablePaginationFooterProps {
+  totalFiltered: number;
+  totalAll?: number;
+  page: number;
+  pageSize: ReportPageSize | number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange?: (size: ReportPageSize) => void;
+}
+
+export const TablePaginationFooter: React.FC<TablePaginationFooterProps> = ({
+  totalFiltered,
+  totalAll,
+  page,
+  pageSize,
+  onPageChange,
+  onPageSizeChange,
+}) => {
+  const numericSize = pageSize === 'all' ? Math.max(1, totalFiltered) : Math.max(1, Number(pageSize) || 20);
+  const totalPages = pageSize === 'all' ? 1 : Math.max(1, Math.ceil(totalFiltered / numericSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const startItem = totalFiltered === 0 ? 0 : pageSize === 'all' ? 1 : (safePage - 1) * numericSize + 1;
+  const endItem =
+    totalFiltered === 0 ? 0 : pageSize === 'all' ? totalFiltered : Math.min(safePage * numericSize, totalFiltered);
+
+  // Build visible page numbers with ellipsis: [1, '...', safePage - 1, safePage, safePage + 1, '...', totalPages]
+  const pageButtons: (number | 'ellipsis-start' | 'ellipsis-end')[] = [];
+  if (totalPages <= 7) {
+    for (let i = 1; i <= totalPages; i++) pageButtons.push(i);
+  } else {
+    pageButtons.push(1);
+    if (safePage > 3) pageButtons.push('ellipsis-start');
+    const startMiddle = Math.max(2, safePage - 1);
+    const endMiddle = Math.min(totalPages - 1, safePage + 1);
+    for (let i = startMiddle; i <= endMiddle; i++) pageButtons.push(i);
+    if (safePage < totalPages - 2) pageButtons.push('ellipsis-end');
+    pageButtons.push(totalPages);
+  }
+
+  return (
+    <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-3">
+      <div>
+        {totalFiltered === 0 ? (
+          <span>Menampilkan 0 data</span>
+        ) : (
+          <span>
+            Menampilkan <strong className="font-semibold text-slate-700">{startItem}–{endItem}</strong> dari{' '}
+            <strong className="font-semibold text-slate-700">{formatNumber(totalFiltered)}</strong> data
+            {totalAll !== undefined && totalAll !== totalFiltered ? (
+              <span className="text-slate-400"> (difilter dari {formatNumber(totalAll)} total data)</span>
+            ) : null}
+          </span>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        {pageSize !== 'all' && totalPages > 1 && (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => onPageChange(Math.max(1, safePage - 1))}
+              title="Halaman sebelumnya"
+              className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none transition cursor-pointer"
+            >
+              <IconChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            {pageButtons.map((item) =>
+              typeof item === 'string' ? (
+                <span key={item} className="px-1.5 text-slate-400 select-none">
+                  …
+                </span>
+              ) : (
+                <button
+                  key={item}
+                  type="button"
+                  onClick={() => onPageChange(item)}
+                  className={`min-w-[28px] h-7 px-2 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    item === safePage
+                      ? 'bg-emerald-800 text-white shadow-2xs'
+                      : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {item}
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+              title="Halaman berikutnya"
+              className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none transition cursor-pointer"
+            >
+              <IconChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {onPageSizeChange && (
+          <select
+            value={String(pageSize)}
+            onChange={(e) => {
+              const v = e.target.value;
+              onPageSizeChange(v === 'all' ? 'all' : (Number(v) as 20 | 50 | 100));
+              onPageChange(1);
+            }}
+            aria-label="Jumlah baris per halaman"
+            className="text-xs bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-700 font-semibold focus:outline-hidden focus:ring-1 focus:ring-emerald-600 cursor-pointer"
+          >
+            <option value="20">20 / halaman</option>
+            <option value="50">50 / halaman</option>
+            <option value="100">100 / halaman</option>
+            <option value="all">Semua</option>
+          </select>
+        )}
+      </div>
     </div>
   );
 };
