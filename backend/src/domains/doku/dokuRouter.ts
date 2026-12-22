@@ -60,6 +60,7 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
       const row = q.rows[0];
       const secretRaw = String(row?.secret_key || '');
       const hasSecretKey = secretRaw.trim().length > 0;
+      const isValidSkFormat = /^SK-/i.test(secretRaw.trim());
       const secretMasked = hasSecretKey
         ? secretRaw.length > 8
           ? `${secretRaw.slice(0, 5)}••••••••••••${secretRaw.slice(-4)}`
@@ -91,6 +92,7 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           environment: String(row?.environment || 'SANDBOX').toUpperCase() === 'PRODUCTION' ? 'PRODUCTION' : 'SANDBOX',
           client_id: String(row?.client_id || ''),
           has_secret_key: hasSecretKey,
+          secret_key_valid_format: isValidSkFormat,
           secret_key_masked: secretMasked,
           enabled_channels: Array.isArray(row?.enabled_channels) ? row.enabled_channels : DOKU_DEFAULT_CHANNELS,
           channel_catalog: DOKU_CHANNEL_CATALOG,
@@ -127,24 +129,55 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
       }
       await assertPropertyScope(req, propertyId);
 
-      const isEnabled = Boolean(req.body?.is_enabled);
-      const environment = String(req.body?.environment || 'SANDBOX').toUpperCase() === 'PRODUCTION' ? 'PRODUCTION' : 'SANDBOX';
-      const clientId = String(req.body?.client_id ?? '').trim();
-      const incomingSecret = req.body?.secret_key !== undefined ? String(req.body.secret_key).trim() : undefined;
-      const enabledChannels = Array.isArray(req.body?.enabled_channels)
-        ? req.body.enabled_channels.map((c: unknown) => String(c).trim()).filter(Boolean)
-        : DOKU_DEFAULT_CHANNELS;
-
       const existing = await pool.query(
         `SELECT * FROM property_doku_settings WHERE property_id = $1`,
         [propertyId]
       );
       const prevRow = existing.rows[0] || {};
       const currentSecret = String(prevRow.secret_key || '');
-      const nextSecret =
-        incomingSecret !== undefined && incomingSecret !== '' && !incomingSecret.includes('••••')
-          ? incomingSecret
-          : currentSecret;
+      const backupSecret = String(prevRow.secret_key_backup || '');
+      const incomingSecret =
+        req.body?.secret_key !== undefined ? String(req.body.secret_key).trim() : undefined;
+
+      const isEnabled =
+        req.body?.is_enabled !== undefined
+          ? Boolean(req.body.is_enabled)
+          : Boolean(prevRow.is_enabled ?? true);
+      const environment =
+        req.body?.environment !== undefined
+          ? String(req.body.environment).toUpperCase() === 'PRODUCTION'
+            ? 'PRODUCTION'
+            : 'SANDBOX'
+          : String(prevRow.environment || 'SANDBOX').toUpperCase() === 'PRODUCTION'
+          ? 'PRODUCTION'
+          : 'SANDBOX';
+      const clientId =
+        req.body?.client_id !== undefined
+          ? String(req.body.client_id).trim()
+          : String(prevRow.client_id || '').trim();
+      const enabledChannels = Array.isArray(req.body?.enabled_channels)
+        ? req.body.enabled_channels.map((c: unknown) => String(c).trim()).filter(Boolean)
+        : Array.isArray(prevRow.enabled_channels)
+        ? prevRow.enabled_channels
+        : DOKU_DEFAULT_CHANNELS;
+
+      // Hanya izinkan perubahan secret_key jika dikirim eksplisit dan diawali SK- (mencegah autofill password browser)
+      let nextSecret = currentSecret;
+      if (incomingSecret !== undefined && incomingSecret !== '' && !incomingSecret.includes('••••')) {
+        if (/^SK-/i.test(incomingSecret) || incomingSecret.length >= 24) {
+          nextSecret = incomingSecret;
+        } else if (/^SK-/i.test(currentSecret)) {
+          // Abaikan nilai pendek yang tidak diawali SK- (autofill password browser)
+          nextSecret = currentSecret;
+        } else if (/^SK-/i.test(backupSecret)) {
+          nextSecret = backupSecret;
+        } else {
+          nextSecret = incomingSecret;
+        }
+      } else if (!/^SK-/i.test(currentSecret) && /^SK-/i.test(backupSecret)) {
+        nextSecret = backupSecret;
+      }
+      const nextBackupSecret = /^SK-/i.test(nextSecret) ? nextSecret : backupSecret || null;
 
       const roomOrderHoursEnabled =
         req.body?.room_order_hours_enabled !== undefined
@@ -192,16 +225,17 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
 
       const up = await pool.query(
         `INSERT INTO property_doku_settings (
-           property_id, is_enabled, environment, client_id, secret_key, enabled_channels,
+           property_id, is_enabled, environment, client_id, secret_key, secret_key_backup, enabled_channels,
            room_order_hours_enabled, room_order_open_time, room_order_close_time, room_order_force_closed, room_order_closed_message,
            table_order_hours_enabled, table_order_open_time, table_order_close_time, table_order_force_closed, table_order_closed_message,
            updated_by, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
          ON CONFLICT (property_id) DO UPDATE
            SET is_enabled = EXCLUDED.is_enabled,
                environment = EXCLUDED.environment,
                client_id = EXCLUDED.client_id,
                secret_key = EXCLUDED.secret_key,
+               secret_key_backup = COALESCE(EXCLUDED.secret_key_backup, property_doku_settings.secret_key_backup),
                enabled_channels = EXCLUDED.enabled_channels,
                room_order_hours_enabled = EXCLUDED.room_order_hours_enabled,
                room_order_open_time = EXCLUDED.room_order_open_time,
@@ -222,6 +256,7 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           environment,
           clientId,
           nextSecret,
+          nextBackupSecret,
           JSON.stringify(enabledChannels),
           roomOrderHoursEnabled,
           roomOrderOpenTime,
@@ -239,6 +274,7 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
 
       const row = up.rows[0];
       const hasSecretKey = String(row.secret_key || '').trim().length > 0;
+      const isValidSkFormat = /^SK-/i.test(String(row.secret_key || '').trim());
       const secretMasked = hasSecretKey
         ? row.secret_key.length > 8
           ? `${row.secret_key.slice(0, 5)}••••••••••••${row.secret_key.slice(-4)}`
@@ -271,6 +307,7 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           environment: row.environment,
           client_id: row.client_id,
           has_secret_key: hasSecretKey,
+          secret_key_valid_format: isValidSkFormat,
           secret_key_masked: secretMasked,
           enabled_channels: row.enabled_channels,
           room_order_hours_enabled: roomHoursStatus.is_enabled,

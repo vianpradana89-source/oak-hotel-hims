@@ -408,7 +408,11 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
           window.location.href = d.payment_url;
           return;
         } else if (d.doku_api_error) {
-          setError(`Pesanan berhasil dibuat, namun tautan DOKU QRIS gagal dibuka (${d.doku_api_error}). Silakan lakukan pembayaran di Kasir Restoran.`);
+          setError(
+            `Pesanan ${d.display_ref || ''} berhasil dicatat, namun koneksi QRIS DOKU sedang terkendala (${d.doku_api_error}). Silakan selesaikan pembayaran di Kasir Restoran atau klik tombol Bayar di bawah.`
+          );
+          await loadContext(false);
+          return;
         }
       }
       setCompletedOrder(d);
@@ -631,7 +635,9 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
               <div className="bg-white p-3 rounded-xl border border-emerald-200 text-xs space-y-1">
                 <div className="flex justify-between">
                   <span className="text-slate-500">No. Pesanan:</span>
-                  <span className="font-extrabold text-[#143527]">{completedOrder.order_number}</span>
+                  <span className="font-mono font-extrabold text-[#143527]">
+                    {completedOrder.display_ref || completedOrder.order_number || `POS-${String(completedOrder.pos_order_id || '').padStart(6, '0')}`}
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">Meja:</span>
@@ -666,7 +672,7 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
           )}
 
           {/* Kunci Pesanan Baru Jika Masih Ada Pesanan MENUNGGU BAYAR (Sama dengan QR Kamar) */}
-          {hasUnpaidOrder && (
+          {hasUnpaidOrder && !completedOrder && (
             <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 space-y-2 shadow-xs">
               <div className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
                 <Clock className="w-4 h-4 text-amber-700 shrink-0" />
@@ -1299,7 +1305,9 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
                   className="p-3 rounded-2xl border border-slate-200 bg-slate-50 text-xs space-y-1.5"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-extrabold text-[#143527]">{ord.order_number}</span>
+                    <span className="font-mono font-extrabold text-[#143527]">
+                      {ord.display_ref || ord.order_number}
+                    </span>
                     <span
                       className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                         ord.payment_status === 'PAID'

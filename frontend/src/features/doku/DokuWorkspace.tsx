@@ -88,6 +88,7 @@ interface DokuSettingsData {
   environment: 'SANDBOX' | 'PRODUCTION';
   client_id: string;
   has_secret_key: boolean;
+  secret_key_valid_format?: boolean;
   secret_key_masked: string;
   enabled_channels: string[];
   channel_catalog: DokuChannelDef[];
@@ -449,6 +450,42 @@ export const DokuWorkspace: React.FC<DokuWorkspaceProps> = ({
   }, [activeTab, loadTransactions, loadSettlements]);
 
   // ── Handlers ───────────────────────────────────────────────────────────────
+  const handleSaveOperatingHoursOnly = async () => {
+    if (!propertyId) return;
+    setSettingsSaving(true);
+    setFeedback(null);
+    try {
+      const res = await authFetch(`/api/doku/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          property_id: propertyId,
+          room_order_hours_enabled: roomHoursEnabledDraft,
+          room_order_open_time: roomOpenTimeDraft,
+          room_order_close_time: roomCloseTimeDraft,
+          room_order_force_closed: roomForceClosedDraft,
+          room_order_closed_message: roomClosedMsgDraft.trim(),
+          table_order_hours_enabled: tableHoursEnabledDraft,
+          table_order_open_time: tableOpenTimeDraft,
+          table_order_close_time: tableCloseTimeDraft,
+          table_order_force_closed: tableForceClosedDraft,
+          table_order_closed_message: tableClosedMsgDraft.trim(),
+        }),
+      });
+      const json = await res.json();
+      if (res.ok) {
+        setFeedback({ type: 'success', text: 'Jam operasional pemesanan QR berhasil disimpan.' });
+        await loadSettings();
+      } else {
+        setFeedback({ type: 'error', text: json.message || 'Gagal menyimpan jam operasional.' });
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal menyimpan jam operasional.' });
+    } finally {
+      setSettingsSaving(false);
+    }
+  };
+
   const handleSaveSettings = async () => {
     if (!propertyId) return;
     setSettingsSaving(true);
@@ -2548,7 +2585,7 @@ export const DokuWorkspace: React.FC<DokuWorkspaceProps> = ({
               </div>
               <button
                 type="button"
-                onClick={handleSaveSettings}
+                onClick={handleSaveOperatingHoursOnly}
                 disabled={settingsSaving || settingsLoading}
                 className="px-5 py-2.5 rounded-xl bg-[#14532d] text-white text-xs font-bold hover:bg-emerald-900 disabled:opacity-50 shadow-sm flex items-center gap-2 cursor-pointer"
               >
@@ -2866,14 +2903,22 @@ export const DokuWorkspace: React.FC<DokuWorkspaceProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1.5">Secret Key</label>
+                {settings?.has_secret_key && settings.secret_key_valid_format === false && (
+                  <div className="mb-2 p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold">
+                    ⚠️ Perhatian: Secret Key yang tersimpan saat ini tidak diawali <code>SK-</code> (kemungkinan tertimpa autofill password browser). Silakan tempelkan ulang Secret Key DOKU asli (<code>SK-...</code>) di bawah lalu klik <strong>Simpan</strong>.
+                  </div>
+                )}
                 <div className="relative">
                   <input
                     type={showSecretKey ? 'text' : 'password'}
+                    name="doku_api_secret_key_field"
+                    autoComplete="new-password"
+                    data-lpignore="true"
                     value={secretKeyDraft}
                     onChange={(e) => setSecretKeyDraft(e.target.value)}
                     placeholder={
                       settings?.has_secret_key
-                        ? `Tersimpan (${settings.secret_key_masked}) — Ketik baru untuk mengganti`
+                        ? `Tersimpan (${settings.secret_key_masked}) — Ketik baru (SK-...) untuk mengganti`
                         : 'Secret Key dari akun DOKU (Contoh: SK-...)'
                     }
                     className="w-full pl-3.5 pr-16 py-2.5 text-xs rounded-xl border border-slate-200 bg-amber-50/30 font-mono text-slate-800 focus:outline-none focus:border-emerald-700"

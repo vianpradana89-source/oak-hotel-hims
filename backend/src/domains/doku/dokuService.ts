@@ -153,7 +153,21 @@ export async function ensureDokuSchema(pool: Pool | PoolClient): Promise<void> {
       ADD COLUMN IF NOT EXISTS table_order_open_time VARCHAR(5) NOT NULL DEFAULT '07:00',
       ADD COLUMN IF NOT EXISTS table_order_close_time VARCHAR(5) NOT NULL DEFAULT '22:00',
       ADD COLUMN IF NOT EXISTS table_order_force_closed BOOLEAN NOT NULL DEFAULT FALSE,
-      ADD COLUMN IF NOT EXISTS table_order_closed_message TEXT;
+      ADD COLUMN IF NOT EXISTS table_order_closed_message TEXT,
+      ADD COLUMN IF NOT EXISTS secret_key_backup TEXT;
+
+    -- Simpan cadangan otomatis secret_key DOKU yang valid (diawali SK-) agar aman dari autofill browser
+    UPDATE property_doku_settings
+       SET secret_key_backup = secret_key
+     WHERE BTRIM(COALESCE(secret_key, '')) ILIKE 'SK-%'
+       AND (secret_key_backup IS NULL OR secret_key_backup <> secret_key);
+
+    -- Pulihkan otomatis jika secret_key sempat tertimpa autofill password browser (tidak diawali SK-)
+    UPDATE property_doku_settings
+       SET secret_key = secret_key_backup
+     WHERE BTRIM(COALESCE(secret_key, '')) <> ''
+       AND BTRIM(COALESCE(secret_key, '')) NOT ILIKE 'SK-%'
+       AND BTRIM(COALESCE(secret_key_backup, '')) ILIKE 'SK-%';
 
     -- Bersihkan nilai room_number yang keliru terisi nama meja pada pesanan meja
     UPDATE doku_payment_transactions
