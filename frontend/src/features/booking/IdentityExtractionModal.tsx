@@ -944,12 +944,12 @@ export default function IdentityExtractionModal({
   provinces.forEach(p => { provinceMap[p.bps_code] = p.name; });
 
   // Agama options
-  const AGAMA_OPTIONS = ['ISLAM', 'KRISTEN', 'KATOLIK', 'HINDU', 'BUDDHA', 'KONGHUCU'];
+  const AGAMA_OPTIONS = ['ISLAM', 'KRISTEN', 'KATOLIK', 'HINDU', 'BUDDHA', 'KONGHUCU', 'LAINNYA'];
   const [agamaOpen, setAgamaOpen] = useState(false);
   const [agamaHighlighted, setAgamaHighlighted] = useState(-1);
-  const filteredAgama = AGAMA_OPTIONS.filter(
-    (a) => formAgama && a.toLowerCase().includes(formAgama.toLowerCase())
-  );
+  const filteredAgama = formAgama.trim()
+    ? AGAMA_OPTIONS.filter((a) => a.toLowerCase().includes(formAgama.trim().toLowerCase()))
+    : AGAMA_OPTIONS;
 
   if (!isOpen) return null;
 

@@ -239,6 +239,11 @@ export interface PropertyLoyaltySettings {
   wa_auto_checkout_review_enabled?: boolean;
   wa_auto_checkin_welcome_enabled?: boolean;
   wa_checkin_welcome_message?: string;
+  wa_natal_message?: string;
+  wa_lebaran_message?: string;
+  wa_nyepi_message?: string;
+  wa_waisak_message?: string;
+  wa_imlek_message?: string;
   followup_threshold_days: number;
   updated_at?: string;
 }
@@ -339,6 +344,13 @@ export interface GuestCrmCityStat {
   total_spend: number;
 }
 
+export interface GuestCrmReligionStat {
+  religion: string;
+  guest_count: number;
+  pct: number;
+  total_spend: number;
+}
+
 export interface GuestCrmDemographics {
   selected_month?: string;
   available_months?: string[];
@@ -349,6 +361,9 @@ export interface GuestCrmDemographics {
   known_city_guests: number;
   unknown_city_guests: number;
   top_cities: GuestCrmCityStat[];
+  known_religion_guests?: number;
+  unknown_religion_guests?: number;
+  religions?: GuestCrmReligionStat[];
 }
 
 export interface GuestCrmRecentCheckoutReviewItem {

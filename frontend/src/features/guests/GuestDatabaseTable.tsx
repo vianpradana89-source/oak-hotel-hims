@@ -33,12 +33,16 @@ interface GuestDatabaseTableProps {
   hotelDate: string;
   loyaltySettings?: PropertyLoyaltySettings | null;
   externalSearchQuery?: string;
+  externalReligionFilter?: string;
+  externalFilterVersion?: number;
   onSelectGuest: (guestId: number) => void;
   onEditGuest: (guest: Guest) => void;
   onCreateGuest: () => void;
   onOpenImportModal?: () => void;
   onMerged?: () => void;
-  onOpenWaTemplateModal?: (target: 'birthday' | 'followup' | 'database') => void;
+  onOpenWaTemplateModal?: (
+    target: 'birthday' | 'followup' | 'database' | 'natal' | 'lebaran' | 'nyepi' | 'waisak' | 'imlek'
+  ) => void;
 }
 
 type SortOption = 'SPEND_DESC' | 'VISITS_DESC' | 'POINTS_DESC' | 'RECENT_STAY';
@@ -78,6 +82,8 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
   hotelDate,
   loyaltySettings,
   externalSearchQuery,
+  externalReligionFilter,
+  externalFilterVersion,
   onSelectGuest,
   onEditGuest,
   onCreateGuest,
@@ -88,9 +94,11 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
   const [search, setSearch] = useState<string>('');
   const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [segment, setSegment] = useState<BehavioralSegment>('SEMUA');
+  const [religionFilter, setReligionFilter] = useState<string>('SEMUA');
   const [sortBy, setSortBy] = useState<SortOption>('SPEND_DESC');
   const [page, setPage] = useState<number>(1);
   const pageSize = 30;
+  const tableCardRef = React.useRef<HTMLDivElement>(null);
 
   const [serverGuests, setServerGuests] = useState<Guest[]>([]);
   const [serverTotal, setServerTotal] = useState<number>(0);
@@ -106,13 +114,20 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
   }, [search]);
 
   useEffect(() => {
-    if (externalSearchQuery !== undefined && externalSearchQuery !== '') {
+    if (!externalFilterVersion) return;
+    if (externalSearchQuery !== undefined) {
       setSearch(externalSearchQuery);
       setDebouncedSearch(externalSearchQuery);
-      setSegment('SEMUA');
-      setPage(1);
     }
-  }, [externalSearchQuery]);
+    if (externalReligionFilter !== undefined) {
+      setReligionFilter(externalReligionFilter || 'SEMUA');
+    }
+    setSegment('SEMUA');
+    setPage(1);
+    setTimeout(() => {
+      tableCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+  }, [externalFilterVersion, externalSearchQuery, externalReligionFilter]);
 
   const fetchPage = useCallback(async () => {
     if (!propertyId) return;
@@ -131,6 +146,9 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
       if (segment !== 'SEMUA') {
         params.append('segment', segment);
       }
+      if (religionFilter && religionFilter !== 'SEMUA') {
+        params.append('religion', religionFilter);
+      }
       if (sortBy) {
         params.append('sort_by', sortBy);
       }
@@ -148,7 +166,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
     } finally {
       setServerLoading(false);
     }
-  }, [propertyId, page, pageSize, debouncedSearch, segment, sortBy]);
+  }, [propertyId, page, pageSize, debouncedSearch, segment, religionFilter, sortBy]);
 
   useEffect(() => {
     fetchPage();
@@ -258,18 +276,86 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
     }
   };
 
+  const getActiveWaTemplateInfo = (): {
+    templateKey: 'database' | 'natal' | 'lebaran' | 'nyepi' | 'waisak' | 'imlek';
+    buttonLabel: string | null;
+    bannerTitle: string | null;
+    templateText: string;
+  } => {
+    const rel = religionFilter.toUpperCase();
+    if (rel === 'NATAL' || rel === 'KRISTEN' || rel === 'KATOLIK') {
+      return {
+        templateKey: 'natal',
+        buttonLabel: '🎄 Ucapkan Natal',
+        bannerTitle: '🎄 Mode Kampanye Ucapan Hari Natal & Promo Akhir Tahun (Tamu Kristen & Katolik)',
+        templateText:
+          loyaltySettings?.wa_natal_message ||
+          'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Natal 🎄✨ Semoga damai, sukacita, dan kebahagiaan senantiasa menyertai Kakak beserta keluarga. Rayakan liburan akhir tahun bersama keluarga di {hotel} dengan promo spesial kami! Hubungi kami untuk reservasi kamar ya 😊',
+      };
+    }
+    if (rel === 'ISLAM' || rel === 'LEBARAN') {
+      return {
+        templateKey: 'lebaran',
+        buttonLabel: '🌙 Ucapkan Lebaran',
+        bannerTitle: '🌙 Mode Kampanye Ucapan Hari Raya Idul Fitri & Promo Lebaran (Tamu Islam)',
+        templateText:
+          loyaltySettings?.wa_lebaran_message ||
+          'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Idul Fitri, Mohon Maaf Lahir dan Batin 🌙🙏 Semoga berkah dan kebahagiaan menyertai Kakak sekeluarga. Nikmati promo spesial libur Lebaran di {hotel}! Hubungi kami untuk info & reservasi kamar ya 😊',
+      };
+    }
+    if (rel === 'HINDU' || rel === 'NYEPI') {
+      return {
+        templateKey: 'nyepi',
+        buttonLabel: '🕉️ Ucapkan Nyepi',
+        bannerTitle: '🕉️ Mode Kampanye Ucapan Hari Raya Nyepi & Promo (Tamu Hindu)',
+        templateText:
+          loyaltySettings?.wa_nyepi_message ||
+          'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Nyepi, Tahun Baru Saka 🕉️🙏 Semoga kedamaian dan ketenteraman senantiasa menyertai Kakak sekeluarga. Dapatkan promo spesial menginap di {hotel} untuk liburan berikutnya!',
+      };
+    }
+    if (rel === 'BUDDHA' || rel === 'WAISAK') {
+      return {
+        templateKey: 'waisak',
+        buttonLabel: '☸️ Ucapkan Waisak',
+        bannerTitle: '☸️ Mode Kampanye Ucapan Hari Raya Waisak & Promo (Tamu Buddha)',
+        templateText:
+          loyaltySettings?.wa_waisak_message ||
+          'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Tri Suci Waisak ☸️🙏 Semoga semua makhluk hidup berbahagia dan damai sejahtera. Kami menantikan kunjungan Kakak berikutnya di {hotel} dengan promo spesial!',
+      };
+    }
+    if (rel === 'KONGHUCU' || rel === 'IMLEK') {
+      return {
+        templateKey: 'imlek',
+        buttonLabel: '🏮 Ucapkan Imlek',
+        bannerTitle: '🏮 Mode Kampanye Ucapan Tahun Baru Imlek & Promo (Tamu Konghucu)',
+        templateText:
+          loyaltySettings?.wa_imlek_message ||
+          'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Tahun Baru Imlek — Gong Xi Fa Cai! 🏮✨ Semoga tahun baru membawa keberuntungan, kesehatan, dan kemakmuran bagi Kakak sekeluarga. Nikmati promo spesial Imlek di {hotel}!',
+      };
+    }
+    return {
+      templateKey: 'database',
+      buttonLabel: null,
+      bannerTitle: null,
+      templateText:
+        loyaltySettings?.wa_database_message ||
+        'Halo {nama}, terima kasih telah menjadi pelanggan setia {toko}. Hubungi kami untuk reservasi kamar atau promo terbaru!',
+    };
+  };
+
+  const activeWaInfo = getActiveWaTemplateInfo();
+
   const handleSendDatabaseWa = (guest: Guest) => {
     const wa = normalizeWaPhone(guest.phone);
     if (!wa) return;
-    const tpl =
-      loyaltySettings?.wa_database_message ||
-      'Halo {nama}, terima kasih telah menjadi pelanggan setia {toko}. Hubungi kami untuk reservasi kamar atau promo terbaru!';
-    const text = renderWaTemplate(tpl, {
+    const text = renderWaTemplate(activeWaInfo.templateText, {
       nama: guest.full_name,
       toko: propertyName,
       terakhir: formatIndoShortDate(guest.last_stay),
       total: formatRupiah(guest.total_spend),
       ulangtahun: formatIndoShortDate(guest.birth_date),
+      kota: guest.city || guest.birth_place || '-',
+      agama: guest.religion || '-',
     });
     window.open(`https://wa.me/${wa}?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
   };
@@ -285,6 +371,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
         });
         if (debouncedSearch.trim()) params.append('search', debouncedSearch.trim());
         if (segment !== 'SEMUA') params.append('segment', segment);
+        if (religionFilter && religionFilter !== 'SEMUA') params.append('religion', religionFilter);
         if (sortBy) params.append('sort_by', sortBy);
         const res = await authenticatedFetch(`/api/guests?${params.toString()}`);
         if (res.ok) {
@@ -301,7 +388,8 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
       'Kode Tamu',
       'Nama Lengkap',
       'Kewarganegaraan',
-      'Kota / Daerah Asal',
+      'Kota / Daerah Asal (KTP)',
+      'Agama',
       'Telepon / WhatsApp',
       'Email',
       'NIK / Identitas',
@@ -327,6 +415,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
         String(g.full_name || ''),
         citLabel,
         String(g.city || g.birth_place || ''),
+        String(g.religion || ''),
         String(g.phone || ''),
         String(g.email || ''),
         String(g.identity_number || ''),
@@ -356,7 +445,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
   };
 
   return (
-    <div className="bg-white border border-stone-200 rounded-2xl shadow-xs flex flex-col">
+    <div ref={tableCardRef} className="bg-white border border-stone-200 rounded-2xl shadow-xs flex flex-col">
       {/* Card Header (Ref. Gambar 4) */}
       <div className="px-5 py-4 border-b border-stone-100 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center space-x-2">
@@ -416,9 +505,9 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
           {onOpenWaTemplateModal && (
             <button
               type="button"
-              onClick={() => onOpenWaTemplateModal('database')}
+              onClick={() => onOpenWaTemplateModal(activeWaInfo.templateKey)}
               className="p-1.5 text-stone-500 hover:text-stone-900 hover:bg-stone-100 rounded-lg transition-colors cursor-pointer"
-              title="Atur Template Pesan WhatsApp Pelanggan"
+              title="Atur Template Pesan WhatsApp Pelanggan / Hari Raya"
             >
               <SlidersHorizontal className="w-4 h-4" />
             </button>
@@ -437,7 +526,7 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
               setSearch(e.target.value);
               setPage(1);
             }}
-            placeholder="Cari nama, telepon, email, atau NIK..."
+            placeholder="Cari nama, kota KTP, telepon, email, atau NIK..."
             className="w-full pl-9 pr-8 py-2 text-xs bg-[#FAF8F3] border border-[#E6DFC8] rounded-xl focus:outline-hidden focus:ring-2 focus:ring-[#1E392A]/20 focus:border-[#1E392A]"
           />
           {search && (
@@ -454,7 +543,31 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={religionFilter}
+            onChange={(e) => {
+              setReligionFilter(e.target.value);
+              setPage(1);
+            }}
+            className={`px-3.5 py-2 text-xs font-semibold rounded-xl border focus:outline-hidden focus:ring-2 focus:ring-[#1E392A]/20 cursor-pointer ${
+              religionFilter !== 'SEMUA'
+                ? 'bg-emerald-50 text-[#1E392A] border-emerald-300'
+                : 'bg-[#FAF8F3] text-stone-700 border-[#E6DFC8]'
+            }`}
+            title="Filter berdasarkan Agama atau Momen Hari Raya untuk kirim ucapan & promo"
+          >
+            <option value="SEMUA">Semua Agama &amp; Hari Raya</option>
+            <option value="NATAL">🎄 Momen Natal (Kristen &amp; Katolik)</option>
+            <option value="ISLAM">🌙 Momen Lebaran / Idul Fitri (Islam)</option>
+            <option value="KRISTEN">✝️ Agama: Kristen</option>
+            <option value="KATOLIK">⛪ Agama: Katolik</option>
+            <option value="HINDU">🕉️ Agama: Hindu (Nyepi)</option>
+            <option value="BUDDHA">☸️ Agama: Buddha (Waisak)</option>
+            <option value="KONGHUCU">🏮 Agama: Konghucu (Imlek)</option>
+            <option value="LAINNYA">Agama: Lainnya</option>
+          </select>
+
           <select
             value={segment}
             onChange={(e) => {
@@ -486,6 +599,38 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
           </select>
         </div>
       </div>
+
+      {activeWaInfo.bannerTitle && (
+        <div className="mx-5 mt-3 px-4 py-2.5 rounded-xl bg-[#FAF8F3] border border-[#E6DFC8] flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 font-semibold text-[#1E392A]">
+            <span>{activeWaInfo.bannerTitle}</span>
+            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-900 text-[11px] font-bold">
+              {displayTotal} Tamu
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onOpenWaTemplateModal && (
+              <button
+                type="button"
+                onClick={() => onOpenWaTemplateModal(activeWaInfo.templateKey)}
+                className="px-3 py-1 rounded-lg bg-[#1E392A] hover:bg-[#162a1f] text-white text-[11px] font-semibold transition-colors cursor-pointer"
+              >
+                ✏️ Atur Pesan Ucapan &amp; Promo
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setReligionFilter('SEMUA');
+                setPage(1);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-stone-200/70 hover:bg-stone-300/70 text-stone-700 text-[11px] font-semibold transition-colors cursor-pointer"
+            >
+              Reset Filter
+            </button>
+          </div>
+        </div>
+      )}
 
       {mergeFeedback && (
         <div
@@ -603,9 +748,9 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
                       />
                     </td>
 
-                    {/* Pelanggan (Name + Phone + City/Citizenship below, matching Gambar 4) */}
+                    {/* Pelanggan (Name + Phone + City/Citizenship/Religion below, matching Gambar 4) */}
                     <td className="py-3.5 px-4">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-semibold text-stone-900 group-hover:text-[#1E392A] transition-colors">
                           {guest.full_name}
                         </span>
@@ -614,10 +759,15 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
                             WNA
                           </span>
                         )}
+                        {guest.religion && (
+                          <span className="px-1.5 py-0.5 text-[9px] font-semibold rounded bg-[#FAF8F3] text-[#1E392A] border border-[#E6DFC8]">
+                            {guest.religion}
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-stone-400 mt-0.5">
                         {guest.phone || guest.email || guest.guest_code || `#${guest.id}`}
-                        {guest.city ? ` · ${guest.city}` : ''}
+                        {guest.city ? ` · 📍 ${guest.city}` : ''}
                       </div>
                     </td>
 
@@ -696,14 +846,17 @@ export const GuestDatabaseTable: React.FC<GuestDatabaseTableProps> = ({
                           type="button"
                           disabled={!hasWa}
                           onClick={() => handleSendDatabaseWa(guest)}
-                          className={`p-1.5 rounded-lg transition-colors ${
+                          className={`px-2 py-1.5 rounded-lg transition-colors inline-flex items-center gap-1 text-[11px] font-semibold ${
                             hasWa
-                              ? 'text-stone-600 hover:text-[#1E392A] hover:bg-stone-100 cursor-pointer'
+                              ? activeWaInfo.buttonLabel
+                                ? 'bg-[#FAF8F3] hover:bg-[#F1EDE2] text-[#1E392A] border border-[#E6DFC8] cursor-pointer'
+                                : 'text-stone-600 hover:text-[#1E392A] hover:bg-stone-100 cursor-pointer'
                               : 'text-stone-300 cursor-not-allowed'
                           }`}
-                          title={hasWa ? `Hubungi ${guest.full_name} via WhatsApp` : 'Nomor telepon tidak tersedia'}
+                          title={hasWa ? `Kirim WhatsApp ke ${guest.full_name}` : 'Nomor telepon tidak tersedia'}
                         >
-                          <MessageCircle className="w-4 h-4" />
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          {activeWaInfo.buttonLabel && <span>{activeWaInfo.buttonLabel}</span>}
                         </button>
                         <button
                           type="button"

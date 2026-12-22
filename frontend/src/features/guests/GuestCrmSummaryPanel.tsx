@@ -39,9 +39,21 @@ interface GuestCrmSummaryPanelProps {
   onOpenDuplicateReview: () => void;
   duplicateCount: number;
   onOpenWaTemplateModal: (
-    target: 'birthday' | 'followup' | 'database' | 'review_ota' | 'review_direct' | 'checkin_reminder'
+    target:
+      | 'birthday'
+      | 'followup'
+      | 'database'
+      | 'review_ota'
+      | 'review_direct'
+      | 'checkin_reminder'
+      | 'natal'
+      | 'lebaran'
+      | 'nyepi'
+      | 'waisak'
+      | 'imlek'
   ) => void;
   onQuickFilterDatabase?: (query: string) => void;
+  onQuickFilterReligion?: (religion: string) => void;
 }
 
 function formatIndoMonthYear(ym: string): string {
@@ -127,6 +139,8 @@ export function renderWaTemplate(
     total?: string;
     ulangtahun?: string;
     umur?: string | number | null;
+    kota?: string | null;
+    agama?: string | null;
   }
 ): string {
   let out = String(template || '');
@@ -154,7 +168,9 @@ export function renderWaTemplate(
     .replace(/\{hotel\}/gi, vars.toko || 'OAK LAWANG')
     .replace(/\{terakhir\}/gi, vars.terakhir || '-')
     .replace(/\{total\}/gi, vars.total || 'Rp 0')
-    .replace(/\{ulangtahun\}/gi, vars.ulangtahun || '-');
+    .replace(/\{ulangtahun\}/gi, vars.ulangtahun || '-')
+    .replace(/\{kota\}/gi, vars.kota || '-')
+    .replace(/\{agama\}/gi, vars.agama || '-');
 }
 
 export const GuestCrmSummaryPanel: React.FC<GuestCrmSummaryPanelProps> = ({
@@ -169,6 +185,7 @@ export const GuestCrmSummaryPanel: React.FC<GuestCrmSummaryPanelProps> = ({
   duplicateCount,
   onOpenWaTemplateModal,
   onQuickFilterDatabase,
+  onQuickFilterReligion,
 }) => {
   const [followUpDays, setFollowUpDays] = useState<number>(
     loyaltySettings?.followup_threshold_days || 90
@@ -892,7 +909,7 @@ export const GuestCrmSummaryPanel: React.FC<GuestCrmSummaryPanelProps> = ({
           <div className="bg-white border border-stone-200 rounded-2xl shadow-2xs px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs text-stone-700 font-semibold">
               <Calendar className="w-4 h-4 text-[#1E392A]" />
-              <span>Filter Periode Laporan Kewarganegaraan & Asal Kota:</span>
+              <span>Filter Periode Laporan Kewarganegaraan, Asal Kota &amp; Agama:</span>
               <span className="px-2 py-0.5 rounded-full bg-[#FAF8F3] border border-[#E6DFC8] text-[#1E392A] font-bold">
                 {formatIndoMonthYear(demographicsMonth)}
               </span>
@@ -916,14 +933,14 @@ export const GuestCrmSummaryPanel: React.FC<GuestCrmSummaryPanelProps> = ({
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* WNI vs WNA Breakdown (5 cols) */}
-            <div className="lg:col-span-5 bg-white border border-stone-200 rounded-2xl shadow-xs p-5 flex flex-col justify-between">
+            {/* 1. WNI vs WNA Breakdown (4 cols) */}
+            <div className="lg:col-span-4 bg-white border border-stone-200 rounded-2xl shadow-xs p-5 flex flex-col justify-between">
               <div>
                 <div className="flex items-center justify-between gap-2 mb-3">
                   <div className="flex items-center space-x-2">
                     <Globe2 className="w-4 h-4 text-[#1E392A]" />
                     <h3 className="text-sm font-bold text-stone-900">
-                      Kewarganegaraan Tamu (WNI vs WNA)
+                      Kewarganegaraan Tamu
                     </h3>
                   </div>
                   <span className="text-[11px] font-medium text-stone-400 shrink-0">
@@ -931,133 +948,219 @@ export const GuestCrmSummaryPanel: React.FC<GuestCrmSummaryPanelProps> = ({
                   </span>
                 </div>
 
-              {/* Stacked Progress Bar */}
-              <div className="w-full h-3.5 bg-stone-100 rounded-full overflow-hidden flex border border-stone-200/70 mb-4">
-                <div
-                  style={{ width: `${Math.max(summary.demographics.wni_pct, summary.demographics.wni_count > 0 ? 4 : 0)}%` }}
-                  className="bg-[#1E392A] h-full transition-all"
-                  title={`WNI: ${summary.demographics.wni_count} (${summary.demographics.wni_pct}%)`}
-                />
-                <div
-                  style={{ width: `${Math.max(summary.demographics.wna_pct, summary.demographics.wna_count > 0 ? 4 : 0)}%` }}
-                  className="bg-amber-600 h-full transition-all"
-                  title={`WNA: ${summary.demographics.wna_count} (${summary.demographics.wna_pct}%)`}
-                />
+                {/* Stacked Progress Bar */}
+                <div className="w-full h-3.5 bg-stone-100 rounded-full overflow-hidden flex border border-stone-200/70 mb-4">
+                  <div
+                    style={{ width: `${Math.max(summary.demographics.wni_pct, summary.demographics.wni_count > 0 ? 4 : 0)}%` }}
+                    className="bg-[#1E392A] h-full transition-all"
+                    title={`WNI: ${summary.demographics.wni_count} (${summary.demographics.wni_pct}%)`}
+                  />
+                  <div
+                    style={{ width: `${Math.max(summary.demographics.wna_pct, summary.demographics.wna_count > 0 ? 4 : 0)}%` }}
+                    className="bg-amber-600 h-full transition-all"
+                    title={`WNA: ${summary.demographics.wna_count} (${summary.demographics.wna_pct}%)`}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => onQuickFilterDatabase?.('WNI')}
+                    className="text-left p-3.5 rounded-xl bg-[#FAF8F3] hover:bg-[#F1EDE2] border border-[#E6DFC8] transition-colors cursor-pointer group"
+                    title="Klik untuk memfilter tamu WNI di tabel bawah"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#1E392A]">
+                        <span className="w-2.5 h-2.5 rounded-full bg-[#1E392A]" />
+                        WNI
+                      </span>
+                      <span className="text-[11px] font-bold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-full">
+                        {summary.demographics.wni_pct}%
+                      </span>
+                    </div>
+                    <p className="text-2xl font-bold text-stone-900 mt-1.5">
+                      {summary.demographics.wni_count.toLocaleString('id-ID')}
+                    </p>
+                    <p className="text-[11px] text-stone-500 mt-0.5 group-hover:text-[#1E392A]">
+                      Domestik
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onQuickFilterDatabase?.('WNA')}
+                    className="text-left p-3.5 rounded-xl bg-[#FAF8F3] hover:bg-[#F1EDE2] border border-[#E6DFC8] transition-colors cursor-pointer group"
+                    title="Klik untuk memfilter tamu WNA di tabel bawah"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-900">
+                        <span className="w-2.5 h-2.5 rounded-full bg-amber-600" />
+                        WNA
+                      </span>
+                      <span className="text-[11px] font-bold text-amber-900 bg-amber-100 px-2 py-0.5 rounded-full">
+                        {summary.demographics.wna_pct}%
+                      </span>
+                    </div>
+                    <p className="text-2xl font-bold text-stone-900 mt-1.5">
+                      {summary.demographics.wna_count.toLocaleString('id-ID')}
+                    </p>
+                    <p className="text-[11px] text-stone-500 mt-0.5 group-hover:text-amber-800">
+                      Asing
+                    </p>
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => onQuickFilterDatabase?.('WNI')}
-                  className="text-left p-3.5 rounded-xl bg-[#FAF8F3] hover:bg-[#F1EDE2] border border-[#E6DFC8] transition-colors cursor-pointer group"
-                  title="Klik untuk memfilter tamu WNI di tabel bawah"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#1E392A]">
-                      <span className="w-2.5 h-2.5 rounded-full bg-[#1E392A]" />
-                      WNI (Domestik)
-                    </span>
-                    <span className="text-[11px] font-bold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-full">
-                      {summary.demographics.wni_pct}%
-                    </span>
-                  </div>
-                  <p className="text-2xl font-bold text-stone-900 mt-1.5">
-                    {summary.demographics.wni_count.toLocaleString('id-ID')}
-                  </p>
-                  <p className="text-[11px] text-stone-500 mt-0.5 group-hover:text-[#1E392A]">
-                    Warga Negara Indonesia
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => onQuickFilterDatabase?.('WNA')}
-                  className="text-left p-3.5 rounded-xl bg-[#FAF8F3] hover:bg-[#F1EDE2] border border-[#E6DFC8] transition-colors cursor-pointer group"
-                  title="Klik untuk memfilter tamu WNA di tabel bawah"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-900">
-                      <span className="w-2.5 h-2.5 rounded-full bg-amber-600" />
-                      WNA (Asing)
-                    </span>
-                    <span className="text-[11px] font-bold text-amber-900 bg-amber-100 px-2 py-0.5 rounded-full">
-                      {summary.demographics.wna_pct}%
-                    </span>
-                  </div>
-                  <p className="text-2xl font-bold text-stone-900 mt-1.5">
-                    {summary.demographics.wna_count.toLocaleString('id-ID')}
-                  </p>
-                  <p className="text-[11px] text-stone-500 mt-0.5 group-hover:text-amber-800">
-                    Warga Negara Asing
-                  </p>
-                </button>
-              </div>
+              <p className="text-[11px] text-stone-400 mt-3 pt-2.5 border-t border-stone-100">
+                Klik kartu WNI atau WNA untuk memfilter daftar tamu di tabel Database Pelanggan.
+              </p>
             </div>
 
-            <p className="text-[11px] text-stone-400 mt-3 pt-2.5 border-t border-stone-100">
-              Klik kartu WNI atau WNA untuk memfilter daftar tamu di tabel Database Pelanggan.
-            </p>
-          </div>
-
-          {/* Top Cities Breakdown (7 cols) */}
-          <div className="lg:col-span-7 bg-white border border-stone-200 rounded-2xl shadow-xs p-5 flex flex-col">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <div className="flex items-center space-x-2">
-                <MapPin className="w-4 h-4 text-[#1E392A]" />
-                <h3 className="text-sm font-bold text-stone-900">
-                  Laporan Asal Kota / Daerah Tamu
-                </h3>
+            {/* 2. Top Cities / Domisili Breakdown (4 cols) */}
+            <div className="lg:col-span-4 bg-white border border-stone-200 rounded-2xl shadow-xs p-5 flex flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <div className="flex items-center space-x-2">
+                  <MapPin className="w-4 h-4 text-[#1E392A]" />
+                  <h3 className="text-sm font-bold text-stone-900">
+                    Laporan Asal Kota / Domisili (KTP)
+                  </h3>
+                </div>
+                <span className="text-[11px] text-stone-500">
+                  Teridentifikasi: <strong>{summary.demographics.known_city_guests}</strong>
+                  {summary.demographics.unknown_city_guests > 0
+                    ? ` · Belum: ${summary.demographics.unknown_city_guests}`
+                    : ''}
+                </span>
               </div>
-              <span className="text-[11px] text-stone-500">
-                Teridentifikasi: <strong>{summary.demographics.known_city_guests}</strong> tamu
-                {summary.demographics.unknown_city_guests > 0
-                  ? ` · Belum diisi: ${summary.demographics.unknown_city_guests}`
-                  : ''}
-              </span>
+
+              {summary.demographics.top_cities.length === 0 ? (
+                <div className="flex-1 flex items-center justify-center py-8 text-center text-xs text-stone-400">
+                  Belum ada data kota asal tamu yang tercatat. Isi Kota/Kabupaten saat verifikasi KTP atau edit profil tamu.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-y-2 max-h-56 overflow-y-auto pr-1">
+                  {summary.demographics.top_cities.map((c, idx) => {
+                    const maxCount = Math.max(1, summary.demographics?.top_cities[0]?.guest_count || 1);
+                    const barWidth = Math.max(8, Math.round((c.guest_count / maxCount) * 100));
+                    return (
+                      <button
+                        key={c.city}
+                        type="button"
+                        onClick={() => onQuickFilterDatabase?.(c.city)}
+                        className="text-left p-2 rounded-xl hover:bg-stone-50 border border-transparent hover:border-stone-200 transition-all cursor-pointer group"
+                        title={`Klik untuk melihat tamu dari ${c.city} di Database Pelanggan`}
+                      >
+                        <div className="flex items-center justify-between text-xs mb-1">
+                          <span className="font-semibold text-stone-800 group-hover:text-[#1E392A] truncate">
+                            {idx + 1}. {c.city}
+                          </span>
+                          <span className="text-[11px] font-bold text-stone-700 shrink-0 ml-2">
+                            {c.guest_count} tamu ({c.pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2 bg-stone-100 rounded-full overflow-hidden">
+                          <div
+                            style={{ width: `${barWidth}%` }}
+                            className="h-full bg-[#1E392A] rounded-full transition-all"
+                          />
+                        </div>
+                        {c.total_spend > 0 && (
+                          <p className="text-[10px] text-stone-400 mt-0.5">
+                            Kontribusi transaksi: {formatRupiah(c.total_spend)}
+                          </p>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            {summary.demographics.top_cities.length === 0 ? (
-              <div className="flex-1 flex items-center justify-center py-8 text-center text-xs text-stone-400">
-                Belum ada data kota asal tamu yang tercatat. Isi Kota/Kabupaten saat verifikasi KTP atau edit profil tamu.
+            {/* 3. Religion / Agama & Hari Raya Breakdown (4 cols) */}
+            <div className="lg:col-span-4 bg-white border border-stone-200 rounded-2xl shadow-xs p-5 flex flex-col justify-between">
+              <div className="flex flex-col flex-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                  <div className="flex items-center space-x-2">
+                    <Star className="w-4 h-4 text-amber-600" />
+                    <h3 className="text-sm font-bold text-stone-900">
+                      Laporan Demografi Agama Tamu
+                    </h3>
+                  </div>
+                  <span className="text-[11px] text-stone-500">
+                    Teridentifikasi: <strong>{summary.demographics.known_religion_guests ?? 0}</strong>
+                    {(summary.demographics.unknown_religion_guests ?? 0) > 0
+                      ? ` · Belum: ${summary.demographics.unknown_religion_guests}`
+                      : ''}
+                  </span>
+                </div>
+
+                {/* Quick Holiday Campaign Buttons */}
+                <div className="flex flex-wrap items-center gap-1.5 mb-3">
+                  <button
+                    type="button"
+                    onClick={() => onQuickFilterReligion?.('NATAL')}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[11px] font-bold text-[#1E392A] transition-colors cursor-pointer"
+                    title="Filter seluruh tamu Kristen & Katolik untuk Ucapan Natal & Promo Akhir Tahun"
+                  >
+                    🎄 Momen Natal (Kristen &amp; Katolik)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onQuickFilterReligion?.('ISLAM')}
+                    className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-[11px] font-bold text-amber-900 transition-colors cursor-pointer"
+                    title="Filter seluruh tamu Islam untuk Ucapan Idul Fitri / Lebaran & Promo"
+                  >
+                    🌙 Momen Lebaran (Islam)
+                  </button>
+                </div>
+
+                {!summary.demographics.religions || summary.demographics.religions.length === 0 ? (
+                  <div className="flex-1 flex items-center justify-center py-6 text-center text-xs text-stone-400">
+                    Belum ada data agama tamu yang tercatat pada periode ini. Isi kolom Agama saat verifikasi KTP atau edit profil tamu.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-y-2 max-h-48 overflow-y-auto pr-1">
+                    {summary.demographics.religions.map((rel, idx) => {
+                      const maxRelCount = Math.max(1, summary.demographics?.religions?.[0]?.guest_count || 1);
+                      const barWidth = Math.max(8, Math.round((rel.guest_count / maxRelCount) * 100));
+                      return (
+                        <button
+                          key={rel.religion}
+                          type="button"
+                          onClick={() => onQuickFilterReligion?.(rel.religion.toUpperCase())}
+                          className="text-left p-2 rounded-xl hover:bg-stone-50 border border-transparent hover:border-stone-200 transition-all cursor-pointer group"
+                          title={`Klik untuk memfilter tamu beragama ${rel.religion} & kirim ucapan hari raya`}
+                        >
+                          <div className="flex items-center justify-between text-xs mb-1">
+                            <span className="font-semibold text-stone-800 group-hover:text-[#1E392A] truncate">
+                              {idx + 1}. {rel.religion}
+                            </span>
+                            <span className="text-[11px] font-bold text-stone-700 shrink-0 ml-2">
+                              {rel.guest_count} tamu ({rel.pct}%)
+                            </span>
+                          </div>
+                          <div className="w-full h-2 bg-stone-100 rounded-full overflow-hidden">
+                            <div
+                              style={{ width: `${barWidth}%` }}
+                              className="h-full bg-amber-600 rounded-full transition-all"
+                            />
+                          </div>
+                          {rel.total_spend > 0 && (
+                            <p className="text-[10px] text-stone-400 mt-0.5">
+                              Kontribusi transaksi: {formatRupiah(rel.total_spend)}
+                            </p>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2.5 max-h-56 overflow-y-auto pr-1">
-                {summary.demographics.top_cities.map((c, idx) => {
-                  const maxCount = Math.max(1, summary.demographics?.top_cities[0]?.guest_count || 1);
-                  const barWidth = Math.max(8, Math.round((c.guest_count / maxCount) * 100));
-                  return (
-                    <button
-                      key={c.city}
-                      type="button"
-                      onClick={() => onQuickFilterDatabase?.(c.city)}
-                      className="text-left p-2 rounded-xl hover:bg-stone-50 border border-transparent hover:border-stone-200 transition-all cursor-pointer group"
-                      title={`Klik untuk melihat tamu dari ${c.city}`}
-                    >
-                      <div className="flex items-center justify-between text-xs mb-1">
-                        <span className="font-semibold text-stone-800 group-hover:text-[#1E392A] truncate">
-                          {idx + 1}. {c.city}
-                        </span>
-                        <span className="text-[11px] font-bold text-stone-700 shrink-0 ml-2">
-                          {c.guest_count} tamu ({c.pct}%)
-                        </span>
-                      </div>
-                      <div className="w-full h-2 bg-stone-100 rounded-full overflow-hidden">
-                        <div
-                          style={{ width: `${barWidth}%` }}
-                          className="h-full bg-[#1E392A] rounded-full transition-all"
-                        />
-                      </div>
-                      {c.total_spend > 0 && (
-                        <p className="text-[10px] text-stone-400 mt-0.5">
-                          Kontribusi transaksi: {formatRupiah(c.total_spend)}
-                        </p>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+
+              <p className="text-[11px] text-stone-400 mt-2.5 pt-2 border-t border-stone-100">
+                Klik agama atau tombol momen hari raya untuk memfilter tamu &amp; mengirim ucapan/promo WhatsApp.
+              </p>
+            </div>
           </div>
         </div>
       )}

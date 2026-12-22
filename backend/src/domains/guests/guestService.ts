@@ -48,6 +48,16 @@ export const DEFAULT_WA_CHECKIN_REMINDER_MESSAGE =
   'Halo Kak {nama}, kami menantikan kedatangan Kakak di OAK Lawang untuk reservasi #{booking_code} (Kamar: {kamar}) pada {tgl_checkin}. Jika butuh bantuan arah lokasi atau info check-in, hubungi kami ya!';
 export const DEFAULT_WA_CHECKIN_WELCOME_MESSAGE =
   'Halo Kak {nama}, selamat datang di {hotel} dan selamat beristirahat di Kamar {kamar}! 😊\n\nJika Kakak membutuhkan bantuan atau keperluan tambahan selama menginap, silakan langsung balas pesan WhatsApp ini ya.\n\nUntuk pemesanan makanan & minuman, Kakak cukup scan QR Code di meja kamar atau langsung klik tautan menu berikut:\n👉 {link_menu_kamar}\n\nPesanan akan langsung kami siapkan dan diantar ke kamar Kakak. Terima kasih! 🙏';
+export const DEFAULT_WA_NATAL_MESSAGE =
+  'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Natal 🎄✨ Semoga damai, sukacita, dan kebahagiaan senantiasa menyertai Kakak beserta keluarga. Rayakan liburan akhir tahun bersama keluarga di {hotel} dengan promo spesial kami! Hubungi kami untuk reservasi kamar ya 😊';
+export const DEFAULT_WA_LEBARAN_MESSAGE =
+  'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Idul Fitri, Mohon Maaf Lahir dan Batin 🌙🙏 Semoga berkah dan kebahagiaan menyertai Kakak sekeluarga. Nikmati promo spesial libur Lebaran di {hotel}! Hubungi kami untuk info & reservasi kamar ya 😊';
+export const DEFAULT_WA_NYEPI_MESSAGE =
+  'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Nyepi, Tahun Baru Saka 🕉️🙏 Semoga kedamaian dan ketenteraman senantiasa menyertai Kakak sekeluarga. Dapatkan promo spesial menginap di {hotel} untuk liburan berikutnya!';
+export const DEFAULT_WA_WAISAK_MESSAGE =
+  'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Tri Suci Waisak ☸️🙏 Semoga semua makhluk hidup berbahagia dan damai sejahtera. Kami menantikan kunjungan Kakak berikutnya di {hotel} dengan promo spesial!';
+export const DEFAULT_WA_IMLEK_MESSAGE =
+  'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Tahun Baru Imlek — Gong Xi Fa Cai! 🏮✨ Semoga tahun baru membawa keberuntungan, kesehatan, dan kemakmuran bagi Kakak sekeluarga. Nikmati promo spesial Imlek di {hotel}!';
 
 let crmTablesEnsured = false;
 export async function ensureGuestCrmTables(pool: Pool | PoolClient): Promise<void> {
@@ -97,6 +107,19 @@ export async function ensureGuestCrmTables(pool: Pool | PoolClient): Promise<voi
     ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_auto_checkout_review_enabled BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_auto_checkin_welcome_enabled BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_checkin_welcome_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, selamat datang di {hotel} dan selamat beristirahat di Kamar {kamar}! 😊\n\nJika Kakak membutuhkan bantuan atau keperluan tambahan selama menginap, silakan langsung balas pesan WhatsApp ini ya.\n\nUntuk pemesanan makanan & minuman, Kakak cukup scan QR Code di meja kamar atau langsung klik tautan menu berikut:\n👉 {link_menu_kamar}\n\nPesanan akan langsung kami siapkan dan diantar ke kamar Kakak. Terima kasih! 🙏';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_natal_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Natal 🎄✨ Semoga damai, sukacita, dan kebahagiaan senantiasa menyertai Kakak beserta keluarga. Rayakan liburan akhir tahun bersama keluarga di {hotel} dengan promo spesial kami! Hubungi kami untuk reservasi kamar ya 😊';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_lebaran_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Idul Fitri, Mohon Maaf Lahir dan Batin 🌙🙏 Semoga berkah dan kebahagiaan menyertai Kakak sekeluarga. Nikmati promo spesial libur Lebaran di {hotel}! Hubungi kami untuk info & reservasi kamar ya 😊';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_nyepi_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Nyepi, Tahun Baru Saka 🕉️🙏 Semoga kedamaian dan ketenteraman senantiasa menyertai Kakak sekeluarga. Dapatkan promo spesial menginap di {hotel} untuk liburan berikutnya!';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_waisak_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Tri Suci Waisak ☸️🙏 Semoga semua makhluk hidup berbahagia dan damai sejahtera. Kami menantikan kunjungan Kakak berikutnya di {hotel} dengan promo spesial!';
+    ALTER TABLE property_loyalty_settings ADD COLUMN IF NOT EXISTS wa_imlek_message TEXT NOT NULL DEFAULT 'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Tahun Baru Imlek — Gong Xi Fa Cai! 🏮✨ Semoga tahun baru membawa keberuntungan, kesehatan, dan kemakmuran bagi Kakak sekeluarga. Nikmati promo spesial Imlek di {hotel}!';
+
+    UPDATE guests g
+    SET city = COALESCE(NULLIF(BTRIM(g.city), ''), r.name),
+        province = COALESCE(NULLIF(BTRIM(g.province), ''), p.name)
+    FROM regencies r
+    LEFT JOIN provinces p ON p.bps_code = r.province_bps_code
+    WHERE g.ktp_regency_id = r.id
+      AND (NULLIF(BTRIM(g.city), '') IS NULL OR NULLIF(BTRIM(g.province), '') IS NULL);
 
     CREATE INDEX IF NOT EXISTS idx_reservation_guests_guest_res
       ON reservation_guests(guest_id, reservation_id);
@@ -149,6 +172,11 @@ export async function getPropertyLoyaltySettings(
       wa_auto_checkout_review_enabled: false,
       wa_auto_checkin_welcome_enabled: false,
       wa_checkin_welcome_message: DEFAULT_WA_CHECKIN_WELCOME_MESSAGE,
+      wa_natal_message: DEFAULT_WA_NATAL_MESSAGE,
+      wa_lebaran_message: DEFAULT_WA_LEBARAN_MESSAGE,
+      wa_nyepi_message: DEFAULT_WA_NYEPI_MESSAGE,
+      wa_waisak_message: DEFAULT_WA_WAISAK_MESSAGE,
+      wa_imlek_message: DEFAULT_WA_IMLEK_MESSAGE,
       followup_threshold_days: 90,
     };
   }
@@ -184,6 +212,11 @@ export async function getPropertyLoyaltySettings(
     wa_auto_checkout_review_enabled: Boolean(row.wa_auto_checkout_review_enabled),
     wa_auto_checkin_welcome_enabled: Boolean(row.wa_auto_checkin_welcome_enabled),
     wa_checkin_welcome_message: String(row.wa_checkin_welcome_message || DEFAULT_WA_CHECKIN_WELCOME_MESSAGE),
+    wa_natal_message: String(row.wa_natal_message || DEFAULT_WA_NATAL_MESSAGE),
+    wa_lebaran_message: String(row.wa_lebaran_message || DEFAULT_WA_LEBARAN_MESSAGE),
+    wa_nyepi_message: String(row.wa_nyepi_message || DEFAULT_WA_NYEPI_MESSAGE),
+    wa_waisak_message: String(row.wa_waisak_message || DEFAULT_WA_WAISAK_MESSAGE),
+    wa_imlek_message: String(row.wa_imlek_message || DEFAULT_WA_IMLEK_MESSAGE),
     followup_threshold_days: Math.max(1, Number(row.followup_threshold_days || 90)),
     updated_at: row.updated_at,
   };
@@ -234,6 +267,11 @@ export async function updatePropertyLoyaltySettings(
     wa_auto_checkout_review_enabled: input.wa_auto_checkout_review_enabled !== undefined ? Boolean(input.wa_auto_checkout_review_enabled) : Boolean(current.wa_auto_checkout_review_enabled),
     wa_auto_checkin_welcome_enabled: input.wa_auto_checkin_welcome_enabled !== undefined ? Boolean(input.wa_auto_checkin_welcome_enabled) : Boolean(current.wa_auto_checkin_welcome_enabled),
     wa_checkin_welcome_message: input.wa_checkin_welcome_message !== undefined ? String(input.wa_checkin_welcome_message) : (current.wa_checkin_welcome_message || DEFAULT_WA_CHECKIN_WELCOME_MESSAGE),
+    wa_natal_message: input.wa_natal_message !== undefined ? String(input.wa_natal_message) : (current.wa_natal_message || DEFAULT_WA_NATAL_MESSAGE),
+    wa_lebaran_message: input.wa_lebaran_message !== undefined ? String(input.wa_lebaran_message) : (current.wa_lebaran_message || DEFAULT_WA_LEBARAN_MESSAGE),
+    wa_nyepi_message: input.wa_nyepi_message !== undefined ? String(input.wa_nyepi_message) : (current.wa_nyepi_message || DEFAULT_WA_NYEPI_MESSAGE),
+    wa_waisak_message: input.wa_waisak_message !== undefined ? String(input.wa_waisak_message) : (current.wa_waisak_message || DEFAULT_WA_WAISAK_MESSAGE),
+    wa_imlek_message: input.wa_imlek_message !== undefined ? String(input.wa_imlek_message) : (current.wa_imlek_message || DEFAULT_WA_IMLEK_MESSAGE),
     followup_threshold_days: input.followup_threshold_days !== undefined ? Math.max(1, Math.round(Number(input.followup_threshold_days))) : current.followup_threshold_days,
   };
 
@@ -247,6 +285,7 @@ export async function updatePropertyLoyaltySettings(
        wa_ota_review_message, wa_direct_review_message, google_review_link,
        wa_checkin_reminder_message, wa_gateway_provider, wa_gateway_token, wa_auto_checkout_review_enabled,
        wa_auto_checkin_welcome_enabled, wa_checkin_welcome_message,
+       wa_natal_message, wa_lebaran_message, wa_nyepi_message, wa_waisak_message, wa_imlek_message,
        followup_threshold_days, updated_at
      ) VALUES (
        $1, $2, $3, $4, $5,
@@ -257,7 +296,8 @@ export async function updatePropertyLoyaltySettings(
        $17, $18, $19,
        $20, $21, $22, $23,
        $24, $25,
-       $26, CURRENT_TIMESTAMP
+       $26, $27, $28, $29, $30,
+       $31, CURRENT_TIMESTAMP
      )
      ON CONFLICT (property_id) DO UPDATE SET
        points_enabled = EXCLUDED.points_enabled,
@@ -284,6 +324,11 @@ export async function updatePropertyLoyaltySettings(
        wa_auto_checkout_review_enabled = EXCLUDED.wa_auto_checkout_review_enabled,
        wa_auto_checkin_welcome_enabled = EXCLUDED.wa_auto_checkin_welcome_enabled,
        wa_checkin_welcome_message = EXCLUDED.wa_checkin_welcome_message,
+       wa_natal_message = EXCLUDED.wa_natal_message,
+       wa_lebaran_message = EXCLUDED.wa_lebaran_message,
+       wa_nyepi_message = EXCLUDED.wa_nyepi_message,
+       wa_waisak_message = EXCLUDED.wa_waisak_message,
+       wa_imlek_message = EXCLUDED.wa_imlek_message,
        followup_threshold_days = EXCLUDED.followup_threshold_days,
        updated_at = CURRENT_TIMESTAMP`,
     [
@@ -312,6 +357,11 @@ export async function updatePropertyLoyaltySettings(
       next.wa_auto_checkout_review_enabled,
       next.wa_auto_checkin_welcome_enabled,
       next.wa_checkin_welcome_message,
+      next.wa_natal_message,
+      next.wa_lebaran_message,
+      next.wa_nyepi_message,
+      next.wa_waisak_message,
+      next.wa_imlek_message,
       next.followup_threshold_days,
     ]
   );
@@ -584,7 +634,8 @@ export async function searchGuests(
   vipStatus?: string,
   includeArchived = false,
   segment?: string,
-  sortBy?: string
+  sortBy?: string,
+  religionFilter?: string
 ): Promise<{ guests: GuestWithStats[]; total: number }> {
   await assertPropertyExists(pool, propertyId);
   await ensureGuestCrmTables(pool);
@@ -614,36 +665,122 @@ export async function searchGuests(
 
   if (search && search.trim()) {
     const term = search.trim();
-    const digitsOnly = term.replace(/\D/g, '');
-    const cleanNik = term.replace(/[^0-9A-Za-z]/g, '');
+    const upperTerm = term.toUpperCase();
 
-    params.push(`%${term}%`);
-    const textPatternParam = `$${params.length}`;
+    if (upperTerm === 'WNI') {
+      conditions.push(`(
+        UPPER(BTRIM(COALESCE(g.citizenship, ''))) NOT IN ('WNA', 'FOREIGN', 'ASING')
+        AND UPPER(BTRIM(COALESCE(g.citizenship, ''))) IN ('', 'WNI', 'INDONESIA', 'INDONESIAN', 'ID', 'IDN')
+        AND UPPER(BTRIM(COALESCE(g.nationality, ''))) IN ('', 'WNI', 'INDONESIA', 'INDONESIAN', 'ID', 'IDN')
+        AND UPPER(BTRIM(COALESCE(g.country, ''))) IN ('', 'WNI', 'INDONESIA', 'INDONESIAN', 'ID', 'IDN')
+      )`);
+    } else if (upperTerm === 'WNA') {
+      conditions.push(`(
+        UPPER(BTRIM(COALESCE(g.citizenship, ''))) IN ('WNA', 'FOREIGN', 'ASING')
+        OR (BTRIM(COALESCE(g.citizenship, '')) != '' AND UPPER(BTRIM(g.citizenship)) NOT IN ('WNI', 'INDONESIA', 'INDONESIAN', 'ID', 'IDN'))
+        OR (BTRIM(COALESCE(g.nationality, '')) != '' AND UPPER(BTRIM(g.nationality)) NOT IN ('WNI', 'INDONESIA', 'INDONESIAN', 'ID', 'IDN'))
+        OR (BTRIM(COALESCE(g.country, '')) != '' AND UPPER(BTRIM(g.country)) NOT IN ('WNI', 'INDONESIA', 'INDONESIAN', 'ID', 'IDN'))
+        OR (BTRIM(COALESCE(g.phone, '')) LIKE '+%' AND BTRIM(COALESCE(g.phone, '')) NOT LIKE '+62%' AND UPPER(BTRIM(COALESCE(g.citizenship, ''))) != 'WNI')
+      )`);
+    } else {
+      const digitsOnly = term.replace(/\D/g, '');
+      const cleanNik = term.replace(/[^0-9A-Za-z]/g, '');
 
-    const subConditions = [
-      `g.full_name ILIKE ${textPatternParam}`,
-      `g.phone ILIKE ${textPatternParam}`,
-      `g.email ILIKE ${textPatternParam}`,
-      `g.identity_number ILIKE ${textPatternParam}`,
-      `g.guest_code ILIKE ${textPatternParam}`,
-      `g.city ILIKE ${textPatternParam}`,
-      `g.birth_place ILIKE ${textPatternParam}`,
-      `g.citizenship ILIKE ${textPatternParam}`,
-      `g.nationality ILIKE ${textPatternParam}`,
-      `EXISTS (SELECT 1 FROM regencies reg_s WHERE reg_s.id = g.ktp_regency_id AND reg_s.name ILIKE ${textPatternParam})`
-    ];
+      params.push(`%${term}%`);
+      const textPatternParam = `$${params.length}`;
 
-    if (digitsOnly && digitsOnly.length >= 3) {
-      params.push(`%${digitsOnly}%`);
-      subConditions.push(`g.normalized_phone ILIKE $${params.length}`);
+      const subConditions = [
+        `g.full_name ILIKE ${textPatternParam}`,
+        `g.phone ILIKE ${textPatternParam}`,
+        `g.email ILIKE ${textPatternParam}`,
+        `g.identity_number ILIKE ${textPatternParam}`,
+        `g.guest_code ILIKE ${textPatternParam}`,
+        `g.city ILIKE ${textPatternParam}`,
+        `g.birth_place ILIKE ${textPatternParam}`,
+        `g.address ILIKE ${textPatternParam}`,
+        `g.religion ILIKE ${textPatternParam}`,
+        `g.citizenship ILIKE ${textPatternParam}`,
+        `g.nationality ILIKE ${textPatternParam}`,
+        `EXISTS (SELECT 1 FROM regencies reg_s WHERE reg_s.id = g.ktp_regency_id AND reg_s.name ILIKE ${textPatternParam})`
+      ];
+
+      // Handle "Kab. X" / "Kabupaten X" vs database "KABUPATEN X" or bare "X"
+      if (/^kab(upaten)?\.?\s+/i.test(term)) {
+        const coreCity = term.replace(/^kab(upaten)?\.?\s+/i, '').trim();
+        if (coreCity.length >= 2) {
+          params.push(`%KABUPATEN ${coreCity}%`);
+          const kabParam = `$${params.length}`;
+          params.push(`%${coreCity}%`);
+          const coreParam = `$${params.length}`;
+          subConditions.push(
+            `g.city ILIKE ${kabParam}`,
+            `g.birth_place ILIKE ${kabParam}`,
+            `EXISTS (SELECT 1 FROM regencies reg_k WHERE reg_k.id = g.ktp_regency_id AND reg_k.name ILIKE ${kabParam})`,
+            `(
+              g.ktp_regency_id IS NULL
+              AND (g.city ILIKE ${coreParam} OR g.birth_place ILIKE ${coreParam} OR g.address ILIKE ${coreParam})
+              AND UPPER(BTRIM(COALESCE(g.city, ''))) NOT LIKE 'KOTA %'
+              AND UPPER(BTRIM(COALESCE(g.birth_place, ''))) NOT LIKE 'KOTA %'
+              AND NOT EXISTS (SELECT 1 FROM regencies reg_du WHERE reg_du.name ILIKE ('KOTA ' || ${coreParam}))
+            )`
+          );
+        }
+      } else if (/^kota(\s+administrasi)?\s+/i.test(term)) {
+        const coreCity = term.replace(/^kota(\s+administrasi)?\s+/i, '').trim();
+        if (coreCity.length >= 2) {
+          params.push(`%KOTA%${coreCity}%`);
+          const kotaParam = `$${params.length}`;
+          params.push(`%${coreCity}%`);
+          const coreParam = `$${params.length}`;
+          subConditions.push(
+            `g.city ILIKE ${kotaParam}`,
+            `g.birth_place ILIKE ${kotaParam}`,
+            `EXISTS (SELECT 1 FROM regencies reg_kt WHERE reg_kt.id = g.ktp_regency_id AND reg_kt.name ILIKE ${kotaParam})`,
+            `(
+              g.ktp_regency_id IS NULL
+              AND (g.city ILIKE ${coreParam} OR g.birth_place ILIKE ${coreParam} OR g.address ILIKE ${coreParam})
+              AND UPPER(BTRIM(COALESCE(g.city, ''))) NOT LIKE 'KAB%'
+              AND UPPER(BTRIM(COALESCE(g.birth_place, ''))) NOT LIKE 'KAB%'
+            )`
+          );
+        }
+      }
+
+      if (digitsOnly && digitsOnly.length >= 3) {
+        params.push(`%${digitsOnly}%`);
+        subConditions.push(`g.normalized_phone ILIKE $${params.length}`);
+      }
+
+      if (cleanNik && cleanNik.length >= 3) {
+        params.push(`%${cleanNik}%`);
+        subConditions.push(`g.normalized_identity_number ILIKE $${params.length}`);
+      }
+
+      conditions.push(`(${subConditions.join(' OR ')})`);
     }
+  }
 
-    if (cleanNik && cleanNik.length >= 3) {
-      params.push(`%${cleanNik}%`);
-      subConditions.push(`g.normalized_identity_number ILIKE $${params.length}`);
+  if (religionFilter && religionFilter.trim()) {
+    const relUpper = religionFilter.trim().toUpperCase();
+    if (relUpper !== 'SEMUA' && relUpper !== 'ALL') {
+      if (relUpper === 'NATAL' || relUpper === 'KRISTEN_KATOLIK') {
+        conditions.push(`UPPER(BTRIM(COALESCE(g.religion, ''))) ~ '(KRISTEN|PROTESTAN|CHRISTIAN|PROTESTANT|KATOLIK|KATHOLIK|CATHOLIC)'`);
+      } else if (relUpper === 'ISLAM' || relUpper === 'LEBARAN' || relUpper === 'IDUL_FITRI') {
+        conditions.push(`UPPER(BTRIM(COALESCE(g.religion, ''))) ~ '(ISLAM|MUSLIM|MOSLEM|MOESLIM)'`);
+      } else if (relUpper === 'KRISTEN') {
+        conditions.push(`(UPPER(BTRIM(COALESCE(g.religion, ''))) ~ '(KRISTEN|PROTESTAN|CHRISTIAN|PROTESTANT)' AND UPPER(BTRIM(COALESCE(g.religion, ''))) !~ '(KATOLIK|KATHOLIK|CATHOLIC)')`);
+      } else if (relUpper === 'KATOLIK') {
+        conditions.push(`UPPER(BTRIM(COALESCE(g.religion, ''))) ~ '(KATOLIK|KATHOLIK|CATHOLIC)'`);
+      } else if (relUpper === 'HINDU' || relUpper === 'NYEPI') {
+        conditions.push(`UPPER(BTRIM(COALESCE(g.religion, ''))) ~ 'HINDU'`);
+      } else if (relUpper === 'BUDDHA' || relUpper === 'BUDHA' || relUpper === 'WAISAK') {
+        conditions.push(`UPPER(BTRIM(COALESCE(g.religion, ''))) ~ '(BUDDHA|BUDHA|BUDDHIST)'`);
+      } else if (relUpper === 'KONGHUCU' || relUpper === 'KHONGHUCU' || relUpper === 'IMLEK') {
+        conditions.push(`UPPER(BTRIM(COALESCE(g.religion, ''))) ~ '(KONGHUCU|KHONGHUCU|CONFUCIAN)'`);
+      } else if (relUpper === 'LAINNYA') {
+        conditions.push(`(BTRIM(COALESCE(g.religion, '')) NOT IN ('', '-', 'NULL') AND UPPER(BTRIM(COALESCE(g.religion, ''))) !~ '(ISLAM|MUSLIM|MOSLEM|MOESLIM|KRISTEN|PROTESTAN|CHRISTIAN|PROTESTANT|KATOLIK|KATHOLIK|CATHOLIC|HINDU|BUDDHA|BUDHA|BUDDHIST|KONGHUCU|KHONGHUCU|CONFUCIAN)')`);
+      }
     }
-
-    conditions.push(`(${subConditions.join(' OR ')})`);
   }
 
   if (vipStatus && ['STANDARD', 'VIP', 'VVIP'].includes(vipStatus.trim().toUpperCase())) {
@@ -719,7 +856,9 @@ export async function searchGuests(
      )
      SELECT
        g.*,
-       COALESCE(NULLIF(BTRIM(g.city), ''), reg.name, NULLIF(BTRIM(g.birth_place), '')) AS resolved_city,
+       reg.name AS ktp_regency_name,
+       COALESCE(reg.name, NULLIF(BTRIM(g.city), ''), NULLIF(BTRIM(g.birth_place), '')) AS resolved_city,
+       COALESCE(NULLIF(BTRIM(g.province), ''), prov.name) AS resolved_province,
        COALESCE(g.guest_code, 'GST-' || LPAD(g.id::text, 5, '0')) AS guest_code,
        COALESCE(stats.visit_count, 0)::int AS visit_count,
        COALESCE(stats.paid_visit_count, 0)::int AS paid_visit_count,
@@ -733,6 +872,7 @@ export async function searchGuests(
        COALESCE(loy.redeemed_points, 0)::int AS redeemed_points
      FROM target_guests g
      LEFT JOIN regencies reg ON reg.id = g.ktp_regency_id
+     LEFT JOIN provinces prov ON prov.bps_code = reg.province_bps_code
      LEFT JOIN LATERAL (
        SELECT
          COUNT(DISTINCT r.id)::int AS visit_count,
@@ -908,9 +1048,12 @@ export async function searchGuests(
       );
       const resolvedCity = resolveGuestCityLabel(r);
       const resolvedCitizenship = classifyGuestCitizenship(r);
+      const normReligion = classifyGuestReligion(r.religion);
       return {
         ...r,
         city: resolvedCity || r.city || null,
+        province: r.resolved_province || r.province || null,
+        religion: normReligion ? normReligion.toUpperCase() : (r.religion || null),
         citizenship: resolvedCitizenship,
         room_spend: roomSpend,
         pos_spend: posSpend,
@@ -1125,11 +1268,23 @@ function formatTitleCaseCity(raw: string): string {
     .join(' ');
 }
 
+export function classifyGuestReligion(rawReligion: any): string | null {
+  const raw = String(rawReligion || '').trim().toUpperCase();
+  if (!raw || raw === '-' || raw === 'NULL' || raw === 'TIDAK DIKETAHUI') return null;
+  if (/\b(ISLAM|MUSLIM|MOSLEM|MOESLIM)\b/.test(raw)) return 'Islam';
+  if (/\b(KATOLIK|KATHOLIK|CATHOLIC)\b/.test(raw)) return 'Katolik';
+  if (/\b(KRISTEN|PROTESTAN|CHRISTIAN|PROTESTANT)\b/.test(raw)) return 'Kristen';
+  if (/\b(HINDU|HINDUISM)\b/.test(raw)) return 'Hindu';
+  if (/\b(BUDDHA|BUDHA|BUDDHIST|BUDDHISM)\b/.test(raw)) return 'Buddha';
+  if (/\b(KONGHUCU|KHONGHUCU|CONFUCIAN|CONFUCIANISM)\b/.test(raw)) return 'Konghucu';
+  return 'Lainnya';
+}
+
 function resolveGuestCityLabel(row: any): string | null {
   const candidates = [
-    row.city,
-    row.resolved_city,
     row.ktp_regency_name,
+    row.resolved_city,
+    row.city,
     row.birth_place,
   ];
   for (const cand of candidates) {
@@ -1358,6 +1513,7 @@ export async function getCrmSummary(
              reg.name AS ktp_regency_name,
              g.birth_place,
              g.address,
+             g.religion,
              g.citizenship,
              g.nationality,
              g.country,
@@ -1415,6 +1571,7 @@ export async function getCrmSummary(
              reg.name AS ktp_regency_name,
              g.birth_place,
              g.address,
+             g.religion,
              g.citizenship,
              g.nationality,
              g.country,
@@ -1530,7 +1687,10 @@ export async function getCrmSummary(
   let wnaCount = 0;
   let knownCityGuests = 0;
   let unknownCityGuests = 0;
+  let knownReligionGuests = 0;
+  let unknownReligionGuests = 0;
   const cityMap = new Map<string, { city: string; guest_count: number; total_spend: number }>();
+  const religionMap = new Map<string, { religion: string; guest_count: number; total_spend: number }>();
 
   for (const dRow of demographicsRowsRes.rows) {
     const citType = classifyGuestCitizenship(dRow);
@@ -1550,6 +1710,18 @@ export async function getCrmSummary(
     } else {
       unknownCityGuests++;
     }
+
+    const relLabel = classifyGuestReligion(dRow.religion);
+    if (relLabel) {
+      knownReligionGuests++;
+      const relKey = relLabel.toUpperCase();
+      const existingRel = religionMap.get(relKey) || { religion: relLabel, guest_count: 0, total_spend: 0 };
+      existingRel.guest_count += 1;
+      existingRel.total_spend += Number(dRow.paid_spend || 0);
+      religionMap.set(relKey, existingRel);
+    } else {
+      unknownReligionGuests++;
+    }
   }
 
   const totalDemGuests = wniCount + wnaCount;
@@ -1564,6 +1736,15 @@ export async function getCrmSummary(
       guest_count: c.guest_count,
       pct: knownCityGuests > 0 ? Number(((c.guest_count / knownCityGuests) * 100).toFixed(1)) : 0,
       total_spend: Math.round(c.total_spend),
+    }));
+
+  const religions = Array.from(religionMap.values())
+    .sort((a, b) => b.guest_count - a.guest_count || b.total_spend - a.total_spend)
+    .map((rel) => ({
+      religion: rel.religion,
+      guest_count: rel.guest_count,
+      pct: knownReligionGuests > 0 ? Number(((rel.guest_count / knownReligionGuests) * 100).toFixed(1)) : 0,
+      total_spend: Math.round(rel.total_spend),
     }));
 
   return {
@@ -1595,6 +1776,9 @@ export async function getCrmSummary(
       known_city_guests: knownCityGuests,
       unknown_city_guests: unknownCityGuests,
       top_cities: topCities,
+      known_religion_guests: knownReligionGuests,
+      unknown_religion_guests: unknownReligionGuests,
+      religions: religions,
     },
   };
 }
@@ -2694,6 +2878,9 @@ export async function getGuestById(
 
   return {
     ...guest,
+    city: enriched?.city || guest.city || null,
+    province: enriched?.province || guest.province || null,
+    religion: classifyGuestReligion(guest.religion) ? classifyGuestReligion(guest.religion)!.toUpperCase() : (guest.religion || null),
     guest_code: guest.guest_code || `GST-${String(guest.id).padStart(5, '0')}`,
     visit_count: stats.visit_count,
     room_nights: stats.room_nights,
@@ -3143,17 +3330,31 @@ export async function updateGuest(
 
     // ktp_regency_id: preserve existing when input is undefined/null; validate only when a number is provided.
     let ktpRegencyId: number | null = existing.ktp_regency_id ?? null;
+    let resolvedRegencyCity: string | null = null;
+    let resolvedRegencyProvince: string | null = null;
     if (input.ktp_regency_id !== undefined && input.ktp_regency_id !== null) {
       const parsed = Number(input.ktp_regency_id);
       if (!Number.isInteger(parsed) || parsed <= 0) {
         throw httpError(400, 'INVALID_KTP_REGENCY_ID', 'ID kabupaten/kota KTP tidak valid.');
       }
-      const regCheck = await client.query('SELECT 1 FROM regencies WHERE id = $1 LIMIT 1', [parsed]);
+      const regCheck = await client.query(
+        `SELECT r.name AS regency_name, p.name AS province_name
+         FROM regencies r
+         LEFT JOIN provinces p ON p.bps_code = r.province_bps_code
+         WHERE r.id = $1
+         LIMIT 1`,
+        [parsed]
+      );
       if ((regCheck.rowCount ?? 0) === 0) {
         throw httpError(400, 'INVALID_KTP_REGENCY_ID', 'Kota/Kabupaten KTP tidak ditemukan.');
       }
       ktpRegencyId = parsed;
+      resolvedRegencyCity = regCheck.rows[0].regency_name || null;
+      resolvedRegencyProvince = regCheck.rows[0].province_name || null;
     }
+
+    const finalCity = city || resolvedRegencyCity || existing.city || null;
+    const finalProvince = province || resolvedRegencyProvince || existing.province || null;
 
     const notes = input.notes !== undefined ? (input.notes ? String(input.notes).trim() : null) : existing.notes;
     const isArchived = input.is_archived !== undefined ? Boolean(input.is_archived) : existing.is_archived;
@@ -3205,8 +3406,8 @@ export async function updateGuest(
         email,
         normalizedEmail,
         address,
-        city,
-        province,
+        finalCity,
+        finalProvince,
         country,
         guestSegment,
         vipStatus,

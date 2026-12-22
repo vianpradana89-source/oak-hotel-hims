@@ -37,6 +37,16 @@ const DEFAULT_WA_MESSAGES = {
     'Halo Kak {nama}, terima kasih banyak ya sudah menginap di OAK Lawang! 🙏😊\n\nSemoga pengalaman menginap Kakak menyenangkan. Jika berkenan, bantu kami dengan memberikan ulasan bintang 5 di Google Maps yuk:\n{google_review_link}\n\nUlasan Kakak sangat berarti bagi kami. Terima kasih banyak, sehat selalu ya Kak!',
   checkin_reminder:
     'Halo Kak {nama}, kami menantikan kedatangan Kakak di {hotel} pada tanggal {tanggal_checkin}. Bila membutuhkan bantuan petunjuk arah atau waktu check-in, jangan ragu untuk menghubungi kami. Selamat menikmati perjalanan! 😊',
+  natal:
+    'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Natal 🎄✨ Semoga damai, sukacita, dan kebahagiaan senantiasa menyertai Kakak beserta keluarga. Rayakan liburan akhir tahun bersama keluarga di {hotel} dengan promo spesial kami! Hubungi kami untuk reservasi kamar ya 😊',
+  lebaran:
+    'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Idul Fitri, Mohon Maaf Lahir dan Batin 🌙🙏 Semoga berkah dan kebahagiaan menyertai Kakak sekeluarga. Nikmati promo spesial libur Lebaran di {hotel}! Hubungi kami untuk info & reservasi kamar ya 😊',
+  nyepi:
+    'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Nyepi, Tahun Baru Saka 🕉️🙏 Semoga kedamaian dan ketenteraman senantiasa menyertai Kakak sekeluarga. Dapatkan promo spesial menginap di {hotel} untuk liburan berikutnya!',
+  waisak:
+    'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Hari Raya Tri Suci Waisak ☸️🙏 Semoga semua makhluk hidup berbahagia dan damai sejahtera. Kami menantikan kunjungan Kakak berikutnya di {hotel} dengan promo spesial!',
+  imlek:
+    'Halo Kak {nama}, Keluarga Besar {hotel} mengucapkan Selamat Tahun Baru Imlek — Gong Xi Fa Cai! 🏮✨ Semoga tahun baru membawa keberuntungan, kesehatan, dan kemakmuran bagi Kakak sekeluarga. Nikmati promo spesial Imlek di {hotel}!',
 };
 
 interface GuestCrmCacheEntry {
@@ -78,11 +88,26 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
 
   // Quick WA Message Template Modal (Ref. Gambar 3)
   const [waModalTarget, setWaModalTarget] = useState<
-    'birthday' | 'followup' | 'database' | 'review_ota' | 'review_direct' | 'checkin_reminder' | null
+    | 'birthday'
+    | 'followup'
+    | 'database'
+    | 'review_ota'
+    | 'review_direct'
+    | 'checkin_reminder'
+    | 'natal'
+    | 'lebaran'
+    | 'nyepi'
+    | 'waisak'
+    | 'imlek'
+    | null
   >(null);
   const [waMessageDraft, setWaMessageDraft] = useState<string>('');
   const [savingWaTemplate, setSavingWaTemplate] = useState<boolean>(false);
-  const [quickDatabaseSearch, setQuickDatabaseSearch] = useState<string>('');
+  const [quickDatabaseFilter, setQuickDatabaseFilter] = useState<{
+    query: string;
+    religion: string;
+    version: number;
+  }>({ query: '', religion: 'SEMUA', version: 0 });
 
   const updateCache = useCallback(
     (patch: Partial<GuestCrmCacheEntry>) => {
@@ -200,7 +225,18 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
   };
 
   const handleOpenWaTemplateModal = (
-    target: 'birthday' | 'followup' | 'database' | 'review_ota' | 'review_direct' | 'checkin_reminder'
+    target:
+      | 'birthday'
+      | 'followup'
+      | 'database'
+      | 'review_ota'
+      | 'review_direct'
+      | 'checkin_reminder'
+      | 'natal'
+      | 'lebaran'
+      | 'nyepi'
+      | 'waisak'
+      | 'imlek'
   ) => {
     setWaModalTarget(target);
     if (target === 'birthday') {
@@ -215,6 +251,16 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
       setWaMessageDraft(loyaltySettings?.wa_direct_review_message || DEFAULT_WA_MESSAGES.review_direct);
     } else if (target === 'checkin_reminder') {
       setWaMessageDraft(loyaltySettings?.wa_checkin_reminder_message || DEFAULT_WA_MESSAGES.checkin_reminder);
+    } else if (target === 'natal') {
+      setWaMessageDraft(loyaltySettings?.wa_natal_message || DEFAULT_WA_MESSAGES.natal);
+    } else if (target === 'lebaran') {
+      setWaMessageDraft(loyaltySettings?.wa_lebaran_message || DEFAULT_WA_MESSAGES.lebaran);
+    } else if (target === 'nyepi') {
+      setWaMessageDraft(loyaltySettings?.wa_nyepi_message || DEFAULT_WA_MESSAGES.nyepi);
+    } else if (target === 'waisak') {
+      setWaMessageDraft(loyaltySettings?.wa_waisak_message || DEFAULT_WA_MESSAGES.waisak);
+    } else if (target === 'imlek') {
+      setWaMessageDraft(loyaltySettings?.wa_imlek_message || DEFAULT_WA_MESSAGES.imlek);
     }
   };
 
@@ -229,6 +275,11 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
       if (waModalTarget === 'review_ota') payload.wa_ota_review_message = waMessageDraft;
       if (waModalTarget === 'review_direct') payload.wa_direct_review_message = waMessageDraft;
       if (waModalTarget === 'checkin_reminder') payload.wa_checkin_reminder_message = waMessageDraft;
+      if (waModalTarget === 'natal') payload.wa_natal_message = waMessageDraft;
+      if (waModalTarget === 'lebaran') payload.wa_lebaran_message = waMessageDraft;
+      if (waModalTarget === 'nyepi') payload.wa_nyepi_message = waMessageDraft;
+      if (waModalTarget === 'waisak') payload.wa_waisak_message = waMessageDraft;
+      if (waModalTarget === 'imlek') payload.wa_imlek_message = waMessageDraft;
 
       const res = await authenticatedFetch('/api/guests/loyalty-settings', {
         method: 'PUT',
@@ -335,7 +386,20 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
             onOpenDuplicateReview={() => setIsDuplicateModalOpen(true)}
             duplicateCount={duplicateClusters.length}
             onOpenWaTemplateModal={handleOpenWaTemplateModal}
-            onQuickFilterDatabase={(q) => setQuickDatabaseSearch(q)}
+            onQuickFilterDatabase={(q) =>
+              setQuickDatabaseFilter((prev) => ({
+                query: q,
+                religion: 'SEMUA',
+                version: prev.version + 1,
+              }))
+            }
+            onQuickFilterReligion={(rel) =>
+              setQuickDatabaseFilter((prev) => ({
+                query: '',
+                religion: rel,
+                version: prev.version + 1,
+              }))
+            }
           />
 
           <GuestDatabaseTable
@@ -344,7 +408,9 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
             loading={guestsLoading}
             hotelDate={hotelDate}
             loyaltySettings={loyaltySettings}
-            externalSearchQuery={quickDatabaseSearch}
+            externalSearchQuery={quickDatabaseFilter.query}
+            externalReligionFilter={quickDatabaseFilter.religion}
+            externalFilterVersion={quickDatabaseFilter.version}
             onSelectGuest={handleOpenProfile}
             onEditGuest={handleEditGuest}
             onCreateGuest={handleCreateNew}
@@ -428,6 +494,16 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
                   ? 'Pesan Minta Ulasan Tamu Direct (Google Maps)'
                   : waModalTarget === 'checkin_reminder'
                   ? 'Pesan Pengingat Check-in (Pre-Arrival)'
+                  : waModalTarget === 'natal'
+                  ? '🎄 Pesan Ucapan Hari Natal & Promo Akhir Tahun'
+                  : waModalTarget === 'lebaran'
+                  ? '🌙 Pesan Ucapan Idul Fitri / Lebaran & Promo'
+                  : waModalTarget === 'nyepi'
+                  ? '🕉️ Pesan Ucapan Hari Raya Nyepi & Promo'
+                  : waModalTarget === 'waisak'
+                  ? '☸️ Pesan Ucapan Hari Raya Waisak & Promo'
+                  : waModalTarget === 'imlek'
+                  ? '🏮 Pesan Ucapan Tahun Baru Imlek & Promo'
                   : 'Pesan WhatsApp Database Pelanggan'}
               </h3>
               <p className="text-xs text-stone-500 mt-1">
@@ -441,6 +517,16 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
                   ? 'Pesan WhatsApp untuk meminta ulasan bintang 5 Google Maps bagi tamu Walk-in / Direct.'
                   : waModalTarget === 'checkin_reminder'
                   ? 'Pesan WhatsApp pengingat pra-kedatangan tamu sebelum tanggal check-in.'
+                  : waModalTarget === 'natal'
+                  ? 'Pesan WhatsApp ucapan Selamat Hari Natal dan info promo akhir tahun untuk tamu Kristen & Katolik.'
+                  : waModalTarget === 'lebaran'
+                  ? 'Pesan WhatsApp ucapan Selamat Hari Raya Idul Fitri dan info promo Lebaran untuk tamu Islam.'
+                  : waModalTarget === 'nyepi'
+                  ? 'Pesan WhatsApp ucapan Selamat Hari Raya Nyepi dan info promo untuk tamu Hindu.'
+                  : waModalTarget === 'waisak'
+                  ? 'Pesan WhatsApp ucapan Selamat Hari Raya Waisak dan info promo untuk tamu Buddha.'
+                  : waModalTarget === 'imlek'
+                  ? 'Pesan WhatsApp ucapan Selamat Tahun Baru Imlek dan info promo untuk tamu Konghucu.'
                   : 'Pesan WhatsApp cepat saat menghubungi tamu dari tabel Database Pelanggan.'}
               </p>
             </div>
@@ -460,7 +546,7 @@ export const GuestCrmWorkspace: React.FC<GuestCrmWorkspaceProps> = ({ propertyId
                   ? 'Variabel: {nama}, {google_review_link}, {hotel}'
                   : waModalTarget === 'checkin_reminder'
                   ? 'Variabel: {nama}, {tanggal_checkin}, {tipe_kamar}, {hotel}'
-                  : 'Variabel: {nama}, {umur}, {toko}, {terakhir}, {total}, {ulangtahun}'}
+                  : 'Variabel: {nama}, {hotel}, {kota}, {agama}, {terakhir}, {total}'}
               </p>
             </div>
 

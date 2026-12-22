@@ -913,6 +913,22 @@ export async function confirmVerifiedIdentity(
       guestRow = coded.rows[0];
     }
 
+    if (ktpRegencyId != null && guestRow?.id) {
+      const syncCityRes = await client.query(
+        `UPDATE guests g
+         SET city = r.name,
+             province = COALESCE(p.name, g.province)
+         FROM regencies r
+         LEFT JOIN provinces p ON p.bps_code = r.province_bps_code
+         WHERE g.id = $1 AND r.id = $2
+         RETURNING g.*`,
+        [guestRow.id, ktpRegencyId]
+      );
+      if ((syncCityRes.rowCount ?? 0) > 0) {
+        guestRow = syncCityRes.rows[0];
+      }
+    }
+
     const consume = await client.query(
       `UPDATE identity_document_uploads
        SET status = $1,

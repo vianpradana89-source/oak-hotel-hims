@@ -469,11 +469,12 @@ export function createGuestsRouter(pool: Pool) {
       const vipStatus = typeof req.query.vip_status === 'string' ? req.query.vip_status : undefined;
       const segment = typeof req.query.segment === 'string' ? req.query.segment : undefined;
       const sortBy = typeof req.query.sort_by === 'string' ? req.query.sort_by : (typeof req.query.sortBy === 'string' ? req.query.sortBy : undefined);
+      const religion = typeof req.query.religion === 'string' ? req.query.religion : undefined;
       const limit = req.query.limit !== undefined ? Number(req.query.limit) : 30;
       const offset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
       const includeArchived = req.query.include_archived === 'true';
 
-      const result = await searchGuests(pool, propertyId, search, limit, offset, vipStatus, includeArchived, segment, sortBy);
+      const result = await searchGuests(pool, propertyId, search, limit, offset, vipStatus, includeArchived, segment, sortBy, religion);
       const safeLimit = Math.max(1, Math.min(limit, 2000));
       const safeOffset = Math.max(0, offset);
       return res.json({
