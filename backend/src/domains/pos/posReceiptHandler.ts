@@ -173,9 +173,10 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
       return;
     }
 
-    // ── 5. Receipt untuk order PAID, BILLED_TO_ROOM, atau OPEN ───────────
+    // ── 5. Receipt untuk order PAID, COMPLETED, POSTED, CLOSED, SETTLED, BILLED_TO_ROOM, atau OPEN ──
     const orderStatus = String(order.status ?? '').toUpperCase();
-    if (orderStatus !== 'PAID' && orderStatus !== 'BILLED_TO_ROOM' && orderStatus !== 'OPEN') {
+    const isSettledStatus = ['PAID', 'COMPLETED', 'POSTED', 'CLOSED', 'SETTLED'].includes(orderStatus);
+    if (!isSettledStatus && orderStatus !== 'BILLED_TO_ROOM' && orderStatus !== 'OPEN') {
       res.status(409).json({
         status: 'CONFLICT',
         code: 'RECEIPT_NOT_AVAILABLE',
@@ -220,7 +221,8 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
     let orderServiceNum = 0;
     let orderTaxNum = 0;
 
-    if (orderStatus === 'PAID') {
+    let useFallbackReceipt = !isSettledStatus;
+    if (isSettledStatus) {
       // ── 7. Query canonical settlement (status='SUCCESS') ──────────────────
       try {
         const countRes = await queryOne<{ n: string }>(
@@ -233,141 +235,147 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
         const settlementCount = Number(countRes?.n ?? '0');
 
         if (settlementCount === 0) {
+          if (orderStatus === 'PAID') {
+            res.status(409).json({
+              status: 'CONFLICT',
+              code: 'RECEIPT_NOT_AVAILABLE',
+              message: 'Tidak ada settlement SUCCESS untuk order ini',
+            });
+            return;
+          }
+          useFallbackReceipt = true;
+        } else if (settlementCount > 1) {
+          integrityError(res, `Lebih dari satu settlement SUCCESS untuk order ${orderId} (ditemukan ${settlementCount}). Invariant satu settlement per order dilanggar.`);
+          return;
+        } else {
+          settlement = await queryOne(
+            deps,
+            `SELECT id, property_id, pos_order_id,
+                    transaction_id, amount,
+                    payment_method, status,
+                    cash_received, change_due, payment_reference,
+                    created_by, created_at,
+                    verified_by, verified_at
+             FROM pos_settlements
+             WHERE property_id = $1 AND pos_order_id = $2 AND status = 'SUCCESS'
+             LIMIT 1`,
+            [propertyId, orderId],
+          );
+        }
+      } catch {
+        res.status(500).json({ status: 'ERROR', code: 'INTERNAL_ERROR', message: 'Database error' });
+        return;
+      }
+
+      if (!useFallbackReceipt) {
+        if (!settlement) {
           res.status(409).json({
             status: 'CONFLICT',
             code: 'RECEIPT_NOT_AVAILABLE',
-            message: 'Tidak ada settlement SUCCESS untuk order ini',
+            message: 'Settlement tidak ditemukan untuk order ini',
           });
           return;
         }
-        if (settlementCount > 1) {
-          integrityError(res, `Lebih dari satu settlement SUCCESS untuk order ${orderId} (ditemukan ${settlementCount}). Invariant satu settlement per order dilanggar.`);
+
+        // ── 8. Query SALE transaction dari settlement.transaction_id ──────────
+        const settlementTxId = String(settlement.transaction_id);
+
+        try {
+          sale = await queryOne(
+            deps,
+            `SELECT id, property_id, transaction_no,
+                    transaction_type, source_type, source_id,
+                    payment_status, payment_method,
+                    amount, discount_amount, service_amount, tax_amount, net_amount,
+                    created_at
+             FROM transactions
+             WHERE id = $1 AND property_id = $2 AND deleted_at IS NULL
+             LIMIT 1`,
+            [settlementTxId, propertyId],
+          );
+        } catch {
+          res.status(500).json({ status: 'ERROR', code: 'INTERNAL_ERROR', message: 'Database error' });
           return;
         }
 
-        settlement = await queryOne(
-          deps,
-          `SELECT id, property_id, pos_order_id,
-                  transaction_id, amount,
-                  payment_method, status,
-                  cash_received, change_due, payment_reference,
-                  created_by, created_at,
-                  verified_by, verified_at
-           FROM pos_settlements
-           WHERE property_id = $1 AND pos_order_id = $2 AND status = 'SUCCESS'
-           LIMIT 1`,
-          [propertyId, orderId],
-        );
-      } catch {
-        res.status(500).json({ status: 'ERROR', code: 'INTERNAL_ERROR', message: 'Database error' });
-        return;
-      }
+        if (!sale) {
+          integrityError(res, `SALE transaction ${settlementTxId} tidak ditemukan atau terhapus untuk property ${propertyId}`);
+          return;
+        }
 
-      if (!settlement) {
-        res.status(409).json({
-          status: 'CONFLICT',
-          code: 'RECEIPT_NOT_AVAILABLE',
-          message: 'Settlement tidak ditemukan untuk order ini',
-        });
-        return;
-      }
+        // ── 9. Integrity checks: settlement ↔ SALE transaction ────────────────
+        saleTxType = String(sale.transaction_type ?? '').toUpperCase();
+        saleSourceType = String(sale.source_type ?? '').toUpperCase();
+        saleSourceId = String(sale.source_id ?? '');
+        salePaymentStatus = String(sale.payment_status ?? '').toUpperCase();
+        salePaymentMethod = String(sale.payment_method ?? '').toUpperCase();
+        const settlementPaymentMethod = String(settlement.payment_method ?? '').toUpperCase();
 
-      // ── 8. Query SALE transaction dari settlement.transaction_id ──────────
-      const settlementTxId = String(settlement.transaction_id);
+        if (saleTxType !== 'SALE') {
+          integrityError(res, `Transaction ${settlementTxId} transaction_type='${saleTxType}', expected 'SALE'`);
+          return;
+        }
+        if (saleSourceType !== 'POS_ORDER' && saleSourceType !== 'POS') {
+          integrityError(res, `Transaction ${settlementTxId} source_type='${saleSourceType}', expected 'POS_ORDER' or 'POS'`);
+          return;
+        }
+        if (saleSourceId !== String(orderId)) {
+          integrityError(res, `Transaction ${settlementTxId} source_id='${saleSourceId}', expected '${orderId}'`);
+          return;
+        }
+        if (salePaymentStatus !== 'PAID') {
+          integrityError(res, `Transaction ${settlementTxId} payment_status='${salePaymentStatus}', expected 'PAID'`);
+          return;
+        }
+        if (settlementPaymentMethod !== salePaymentMethod) {
+          integrityError(res, `Payment method mismatch: settlement='${settlementPaymentMethod}' vs transaction='${salePaymentMethod}'`);
+          return;
+        }
 
-      try {
-        sale = await queryOne(
-          deps,
-          `SELECT id, property_id, transaction_no,
-                  transaction_type, source_type, source_id,
-                  payment_status, payment_method,
-                  amount, discount_amount, service_amount, tax_amount, net_amount,
-                  created_at
-           FROM transactions
-           WHERE id = $1 AND property_id = $2 AND deleted_at IS NULL
-           LIMIT 1`,
-          [settlementTxId, propertyId],
-        );
-      } catch {
-        res.status(500).json({ status: 'ERROR', code: 'INTERNAL_ERROR', message: 'Database error' });
-        return;
-      }
+        orderTotalNum = Number(String(order.total_amount ?? '0'));
+        const settlementAmountNum = Number(String(settlement.amount ?? '0'));
+        const saleNetAmountNum = Number(String(sale.net_amount ?? '0'));
 
-      if (!sale) {
-        integrityError(res, `SALE transaction ${settlementTxId} tidak ditemukan atau terhapus untuk property ${propertyId}`);
-        return;
-      }
+        for (const [label, val] of [
+          ['order.total_amount', orderTotalNum],
+          ['settlement.amount', settlementAmountNum],
+          ['transaction.net_amount', saleNetAmountNum],
+        ] as const) {
+          if (!Number.isFinite(val) || !Number.isSafeInteger(val) || val <= 0) {
+            integrityError(res, `${label} invalid: ${val} (harus finite safe-integer positif)`);
+            return;
+          }
+        }
+        if (orderTotalNum !== settlementAmountNum || orderTotalNum !== saleNetAmountNum) {
+          integrityError(res,
+            `Amount mismatch: order.total_amount=${orderTotalNum} vs settlement.amount=${settlementAmountNum} vs transaction.net_amount=${saleNetAmountNum}`);
+          return;
+        }
 
-      // ── 9. Integrity checks: settlement ↔ SALE transaction ────────────────
-      saleTxType = String(sale.transaction_type ?? '').toUpperCase();
-      saleSourceType = String(sale.source_type ?? '').toUpperCase();
-      saleSourceId = String(sale.source_id ?? '');
-      salePaymentStatus = String(sale.payment_status ?? '').toUpperCase();
-      salePaymentMethod = String(sale.payment_method ?? '').toUpperCase();
-      const settlementPaymentMethod = String(settlement.payment_method ?? '').toUpperCase();
-
-      if (saleTxType !== 'SALE') {
-        integrityError(res, `Transaction ${settlementTxId} transaction_type='${saleTxType}', expected 'SALE'`);
-        return;
-      }
-      if (saleSourceType !== 'POS_ORDER' && saleSourceType !== 'POS') {
-        integrityError(res, `Transaction ${settlementTxId} source_type='${saleSourceType}', expected 'POS_ORDER' or 'POS'`);
-        return;
-      }
-      if (saleSourceId !== String(orderId)) {
-        integrityError(res, `Transaction ${settlementTxId} source_id='${saleSourceId}', expected '${orderId}'`);
-        return;
-      }
-      if (salePaymentStatus !== 'PAID') {
-        integrityError(res, `Transaction ${settlementTxId} payment_status='${salePaymentStatus}', expected 'PAID'`);
-        return;
-      }
-      if (settlementPaymentMethod !== salePaymentMethod) {
-        integrityError(res, `Payment method mismatch: settlement='${settlementPaymentMethod}' vs transaction='${salePaymentMethod}'`);
-        return;
-      }
-
-      orderTotalNum = Number(String(order.total_amount ?? '0'));
-      const settlementAmountNum = Number(String(settlement.amount ?? '0'));
-      const saleNetAmountNum = Number(String(sale.net_amount ?? '0'));
-
-      for (const [label, val] of [
-        ['order.total_amount', orderTotalNum],
-        ['settlement.amount', settlementAmountNum],
-        ['transaction.net_amount', saleNetAmountNum],
-      ] as const) {
-        if (!Number.isFinite(val) || !Number.isSafeInteger(val) || val <= 0) {
-          integrityError(res, `${label} invalid: ${val} (harus finite safe-integer positif)`);
+        let saleServiceNum: number;
+        let saleTaxNum: number;
+        try {
+          orderServiceNum = toWholeRupiahNumber(order.service_amount ?? '0', 'pos_orders.service_amount') ?? 0;
+          orderTaxNum     = toWholeRupiahNumber(order.tax_amount ?? '0', 'pos_orders.tax_amount') ?? 0;
+          saleServiceNum  = toWholeRupiahNumber(sale.service_amount ?? '0', 'transactions.service_amount') ?? 0;
+          saleTaxNum      = toWholeRupiahNumber(sale.tax_amount ?? '0', 'transactions.tax_amount') ?? 0;
+        } catch (canonErr) {
+          integrityError(res, canonErr instanceof Error ? canonErr.message : String(canonErr));
+          return;
+        }
+        if (orderServiceNum !== saleServiceNum) {
+          integrityError(res, `service_amount mismatch: order=${orderServiceNum} vs transaction=${saleServiceNum}`);
+          return;
+        }
+        if (orderTaxNum !== saleTaxNum) {
+          integrityError(res, `tax_amount mismatch: order=${orderTaxNum} vs transaction=${saleTaxNum}`);
           return;
         }
       }
-      if (orderTotalNum !== settlementAmountNum || orderTotalNum !== saleNetAmountNum) {
-        integrityError(res,
-          `Amount mismatch: order.total_amount=${orderTotalNum} vs settlement.amount=${settlementAmountNum} vs transaction.net_amount=${saleNetAmountNum}`);
-        return;
-      }
+    }
 
-      let saleServiceNum: number;
-      let saleTaxNum: number;
-      try {
-        orderServiceNum = toWholeRupiahNumber(order.service_amount ?? '0', 'pos_orders.service_amount') ?? 0;
-        orderTaxNum     = toWholeRupiahNumber(order.tax_amount ?? '0', 'pos_orders.tax_amount') ?? 0;
-        saleServiceNum  = toWholeRupiahNumber(sale.service_amount ?? '0', 'transactions.service_amount') ?? 0;
-        saleTaxNum      = toWholeRupiahNumber(sale.tax_amount ?? '0', 'transactions.tax_amount') ?? 0;
-      } catch (canonErr) {
-        integrityError(res, canonErr instanceof Error ? canonErr.message : String(canonErr));
-        return;
-      }
-      if (orderServiceNum !== saleServiceNum) {
-        integrityError(res, `service_amount mismatch: order=${orderServiceNum} vs transaction=${saleServiceNum}`);
-        return;
-      }
-      if (orderTaxNum !== saleTaxNum) {
-        integrityError(res, `tax_amount mismatch: order=${orderTaxNum} vs transaction=${saleTaxNum}`);
-        return;
-      }
-    } else {
-      // ── 7b. BILLED_TO_ROOM atau OPEN: buat representasi struk kamar / bill ─
+    if (useFallbackReceipt) {
+      // ── 7b. BILLED_TO_ROOM, OPEN, atau COMPLETED tanpa settlement ─
       orderTotalNum = Math.max(1, Math.round(Number(String(order.total_amount ?? '0'))));
       orderServiceNum = Math.max(0, Math.round(Number(String(order.service_amount ?? '0'))));
       orderTaxNum = Math.max(0, Math.round(Number(String(order.tax_amount ?? '0'))));
@@ -394,25 +402,25 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
         }
       }
 
-      // Cari transaksi SALE aktual di tabel transactions bila sudah ada (mis. untuk BILLED_TO_ROOM)
-      let existingSaleTx: { id: string | number; transaction_no: string | null } | null = null;
+      // Cari transaksi SALE aktual di tabel transactions bila sudah ada (mis. untuk BILLED_TO_ROOM / COMPLETED)
+      let existingSaleTx: { id: string | number; transaction_no: string | null; payment_method?: string | null } | null = null;
       try {
-        existingSaleTx = await queryOne<{ id: string | number; transaction_no: string | null }>(
+        existingSaleTx = await queryOne<{ id: string | number; transaction_no: string | null; payment_method?: string | null }>(
           deps,
-          `SELECT id, transaction_no
+          `SELECT id, transaction_no, payment_method
            FROM transactions
            WHERE property_id = $1
              AND deleted_at IS NULL
              AND transaction_type = 'SALE'
              AND (
-               (source_type IN ('POS_ORDER', 'POS') AND source_id = $2)
+               (source_type IN ('POS_ORDER', 'POS') AND (source_id = $2 OR source_reference = $4))
                OR (source_type = 'FOLIO_ENTRY' AND source_id IN (
                  SELECT id::text FROM folio_entries WHERE pos_order_id = $3 AND is_voided = false
                ))
              )
            ORDER BY id DESC
            LIMIT 1`,
-          [propertyId, String(orderId), orderId],
+          [propertyId, String(orderId), orderId, String(order.order_number || '')],
         );
       } catch {
         // Fallback aman
@@ -424,9 +432,15 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
           ? String(existingSaleTx.transaction_no).trim()
           : shortOrderDisplayNo;
 
-      const methodStr = orderStatus === 'BILLED_TO_ROOM' ? 'TAGIH KE KAMAR' : 'BELUM BAYAR (OPEN)';
+      const methodStr =
+        orderStatus === 'BILLED_TO_ROOM'
+          ? 'TAGIH KE KAMAR'
+          : orderStatus === 'OPEN'
+          ? 'BELUM BAYAR (OPEN)'
+          : (existingSaleTx?.payment_method ? String(existingSaleTx.payment_method).toUpperCase() : 'CASH');
+      const effectiveStatus = isSettledStatus ? 'PAID' : orderStatus;
       salePaymentMethod = methodStr;
-      salePaymentStatus = orderStatus;
+      salePaymentStatus = effectiveStatus;
       settlement = {
         id: Number(order.id),
         amount: String(orderTotalNum),
@@ -446,11 +460,20 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
         transaction_type: 'SALE',
         source_type: 'POS_ORDER',
         source_id: String(orderId),
-        payment_status: orderStatus,
+        payment_status: effectiveStatus,
         payment_method: methodStr,
         net_amount: String(orderTotalNum),
         created_at: order.created_at ?? null,
       };
+    }
+
+    if (!settlement || !sale) {
+      res.status(409).json({
+        status: 'CONFLICT',
+        code: 'RECEIPT_NOT_AVAILABLE',
+        message: 'Settlement tidak ditemukan untuk order ini',
+      });
+      return;
     }
 
     // 9c. B4.1: Validate snapshot percentage & boolean fields (with safe fallback for non-PAID orders)

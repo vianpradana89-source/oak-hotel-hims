@@ -106,7 +106,7 @@ export const OPERATIONAL_ACCESS_RULES: OperationalAccessRule[] = [
   { pattern: /^\/api\/pos\/stock-locations(\/|$)/, resources: ['Master Produk'] },
   { pattern: /^\/api\/complimentary-requests\/[^/]+\/approve$/, resources: ['Persetujuan Komplimentari', 'Kalender'], action: 'approve' },
   { pattern: /^\/api\/reservations\/[^/]+\/complimentary\/approve$/, resources: ['Persetujuan Komplimentari', 'Kalender'], action: 'approve' },
-  { pattern: /^\/api\/pos\/purchase-orders\/[^/]+\/status$/, resources: ['Persetujuan PO', 'Daftar Purchase Order', 'Transaksi'], action: 'approve' },
+  { pattern: /^\/api\/pos\/purchase-orders\/[^/]+\/status$/, resources: ['Persetujuan PO', 'Daftar Purchase Order', 'Transaksi'], action: 'edit' },
   { pattern: /^\/api\/pos\/purchase-orders(\/|$)/, resources: ['Daftar Purchase Order', 'Transaksi', 'Master Produk', 'POS'] },
   { pattern: /^\/api\/pos\/requisitions(\/|$)/, resources: ['Daftar Purchase Order', 'Penerimaan Barang', 'Produk & Inventori', 'Housekeeping', 'Transaksi', 'Master Produk', 'POS'] },
   { pattern: /^\/api\/pos\/assets(\/|$)/, resources: ['Daftar Purchase Order', 'Penerimaan Barang', 'Produk & Inventori', 'Master Produk', 'Transaksi'] },

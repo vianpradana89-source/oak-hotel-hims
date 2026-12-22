@@ -2445,7 +2445,11 @@ export async function getGuestPosMinibarHistory(
           ('POI-' || poi.id::text)::text AS id,
           po.id::bigint AS order_id,
           poi.id::bigint AS sort_id,
-          COALESCE(NULLIF(BTRIM(b.bid), ''), NULLIF(BTRIM(t.transaction_no), ''), po.order_number, 'POS-' || LPAD(po.id::text, 6, '0'))::text AS booking_or_order_no,
+          CASE
+            WHEN NULLIF(BTRIM(b.bid), '') IS NOT NULL
+            THEN 'POS-' || LPAD(po.id::text, 6, '0') || ' • ' || BTRIM(b.bid)
+            ELSE 'POS-' || LPAD(po.id::text, 6, '0')
+          END::text AS booking_or_order_no,
           to_char(COALESCE(t.transaction_date, ((po.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')::date), 'YYYY-MM-DD')::text AS tx_date,
           to_char(COALESCE(t.created_at, (po.created_at AT TIME ZONE 'UTC')) AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI')::text AS tx_datetime,
           COALESCE(NULLIF(BTRIM(rm.room_number), ''), NULLIF(BTRIM(t.room_number_snapshot), ''), NULLIF(BTRIM(po.table_number), ''), '-')::text AS room_or_table,
@@ -2525,7 +2529,26 @@ export async function getGuestPosMinibarHistory(
         ) t ON TRUE
         WHERE po.property_id = $1
           AND UPPER(COALESCE(po.status, 'OPEN')) IN ('PAID', 'COMPLETED', 'POSTED', 'CLOSED', 'BILLED_TO_ROOM')
-          AND t.id IS NOT NULL
+          AND (
+            t.id IS NOT NULL
+            OR NOT EXISTS (
+              SELECT 1 FROM transactions t_any
+              WHERE t_any.property_id = po.property_id
+                AND (
+                  (UPPER(COALESCE(t_any.source_type, '')) IN ('POS_ORDER', 'POS') AND (t_any.source_id = po.id::text OR t_any.source_reference = po.order_number))
+                  OR (
+                    UPPER(COALESCE(t_any.source_type, '')) = 'FOLIO_ENTRY'
+                    AND EXISTS (
+                      SELECT 1 FROM folio_entries fe_any
+                      WHERE fe_any.id::text = t_any.source_id
+                        AND fe_any.property_id = po.property_id
+                        AND fe_any.source_type = 'POS_ORDER'
+                        AND fe_any.source_id = po.id::text
+                    )
+                  )
+                )
+            )
+          )
           AND (
             po.reservation_id IS NULL
             OR (

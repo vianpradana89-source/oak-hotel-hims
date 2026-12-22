@@ -849,3 +849,123 @@ export async function ensureTableQrTokensForProperty(pool: Pool, propertyId: num
   );
   return res.rows;
 }
+
+export async function ensurePosOrderProjectedAndSettled(
+  pool: Pool,
+  params: {
+    propertyId: number;
+    posOrderId: number;
+    actorName?: string;
+    paymentMethod?: string | null;
+    referenceLabel?: string | null;
+  }
+): Promise<void> {
+  const { propertyId, posOrderId, actorName = 'Petugas OAK Restaurant' } = params;
+  if (!propertyId || !posOrderId || posOrderId <= 0) return;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const orderRes = await client.query(
+      `SELECT * FROM pos_orders WHERE id = $1 AND property_id = $2 FOR UPDATE`,
+      [posOrderId, propertyId]
+    );
+    if ((orderRes.rowCount ?? 0) === 0) {
+      await client.query('ROLLBACK');
+      return;
+    }
+    const orderRow = orderRes.rows[0];
+    const orderAmount = Math.round(Number(orderRow.total_amount ?? 0));
+    const orderDiscount = Math.round(Number(orderRow.discount_amount ?? 0));
+
+    // Check if an active SALE transaction already exists for this order
+    const existingTx = await client.query(
+      `SELECT id, transaction_no, payment_method
+         FROM transactions
+        WHERE property_id = $1
+          AND deleted_at IS NULL
+          AND transaction_type = 'SALE'
+          AND UPPER(COALESCE(transaction_status, 'POSTED')) NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
+          AND UPPER(COALESCE(source_type, '')) IN ('POS_ORDER', 'POS')
+          AND (source_id = $2 OR source_reference = $3)
+        ORDER BY id DESC
+        LIMIT 1`,
+      [propertyId, String(posOrderId), String(orderRow.order_number || '')]
+    );
+
+    const resolvedMethod = String(params.paymentMethod || existingTx.rows[0]?.payment_method || 'CASH').toUpperCase();
+    let txId: number | null = existingTx.rows[0]?.id ? Number(existingTx.rows[0].id) : null;
+    let txNo: string | null = existingTx.rows[0]?.transaction_no || null;
+
+    if (!txId) {
+      const sale = await projectPosOrderToTransaction(client, posOrderId, {
+        propertyId,
+        actorName,
+        actorUserId: undefined,
+        paymentMethod: resolvedMethod,
+        discountAmount: orderDiscount,
+      });
+      if (sale) {
+        txId = Number(sale.id);
+        txNo = sale.transaction_no;
+      }
+    }
+
+    if (txId && orderAmount > 0) {
+      const existingSettlement = await client.query(
+        `SELECT id FROM pos_settlements WHERE property_id = $1 AND pos_order_id = $2 AND status = 'SUCCESS' LIMIT 1`,
+        [propertyId, posOrderId]
+      );
+      if ((existingSettlement.rowCount ?? 0) === 0) {
+        const refStr = params.referenceLabel || `POS-${String(posOrderId).padStart(6, '0')}`;
+        await client.query(
+          `INSERT INTO pos_settlements (
+             property_id, pos_order_id, transaction_id, amount,
+             payment_method, status, idempotency_key, request_fingerprint,
+             created_by, cash_received, change_due,
+             payment_reference, verified_by, verified_at
+           ) VALUES (
+             $1, $2, $3, $4,
+             $5, 'SUCCESS', $6, $7,
+             $8, $9, '0',
+             $10, $11, NOW()
+           )
+           ON CONFLICT DO NOTHING`,
+          [
+            propertyId,
+            posOrderId,
+            txId,
+            String(orderAmount),
+            resolvedMethod,
+            `pos-auto-settle-${propertyId}-${posOrderId}`,
+            `pos-auto-fp-${propertyId}-${posOrderId}`,
+            actorName,
+            resolvedMethod === 'CASH' ? String(orderAmount) : null,
+            refStr,
+            actorName,
+          ]
+        );
+      }
+
+      if (txNo) {
+        try {
+          await deductStockForPosSale({
+            client,
+            propertyId,
+            orderId: posOrderId,
+            saleTransactionNo: txNo,
+            actorName,
+          });
+        } catch {
+          // non-fatal stock deduction
+        }
+      }
+    }
+
+    await client.query('COMMIT');
+  } catch {
+    await client.query('ROLLBACK').catch(() => {});
+  } finally {
+    client.release();
+  }
+}

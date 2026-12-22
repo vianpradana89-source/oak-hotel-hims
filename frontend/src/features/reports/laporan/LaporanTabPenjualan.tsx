@@ -196,8 +196,18 @@ function formatShortStatusBadge(source: 'POS' | 'KAMAR', rawStatus: string, isCo
   return rawStatus || 'Selesai';
 }
 
+function extractPrimaryOrderNoForCopy(raw: string): string {
+  const s = String(raw || '').trim();
+  const parts = s.split('•').map((p) => p.trim()).filter(Boolean);
+  return parts[0] || s;
+}
+
 function formatCompactOrderNo(raw: string): string {
   const s = String(raw || '').trim();
+  const parts = s.split('•').map((p) => p.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]} • ${parts[1]}`;
+  }
   const m = /^POS-(\d{4})(\d{4})-([0-9a-fA-F]{4,8})/i.exec(s);
   if (m) {
     return `POS-${m[1].slice(2)}${m[2]}-${m[3].slice(0, 4).toUpperCase()}`;
@@ -544,8 +554,9 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
     : allCompEstValue;
 
   const handleCopyBid = (bid: string) => {
+    const cleanToCopy = extractPrimaryOrderNoForCopy(bid);
     if (navigator?.clipboard) {
-      void navigator.clipboard.writeText(bid);
+      void navigator.clipboard.writeText(cleanToCopy);
     }
     setCopiedBid(bid);
     setTimeout(() => setCopiedBid((prev) => (prev === bid ? null : prev)), 1500);

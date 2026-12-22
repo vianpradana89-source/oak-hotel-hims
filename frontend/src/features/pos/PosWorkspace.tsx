@@ -73,6 +73,7 @@ export interface PosOrderItem {
   id: number;
   order_number: string;
   transaction_no?: string | null;
+  booking_bid?: string | null;
   reservation_id?: number | null;
   table_number?: string;
   guest_name?: string;
@@ -433,7 +434,7 @@ export default function PosWorkspace({
     setOrdersFetchError(null);
   }, [propertyId]);
 
-  const handleRefreshOrdersTab = useCallback(async () => {
+  const handleRefreshOrdersTab = useCallback(async (alsoRefreshParent = false) => {
     if (propertyId === null || propertyId === undefined) return;
     setRefreshingOrdersList(true);
     setOrdersFetchError(null);
@@ -447,7 +448,9 @@ export default function PosWorkspace({
       if (json?.status === 'OK' && Array.isArray(json.data)) {
         setDirectFetchedOrders(json.data);
       }
-      onRefresh?.();
+      if (alsoRefreshParent) {
+        onRefresh?.();
+      }
     } catch (err: any) {
       setOrdersFetchError(err?.message || 'Gagal memuat riwayat pesanan POS');
     } finally {
@@ -459,7 +462,7 @@ export default function PosWorkspace({
   // otomatis segarkan daftar order dari server agar order terbaru tidak pernah terlewat.
   useEffect(() => {
     if (activeTab === 'orders' && propertyId !== null && authFetch) {
-      void handleRefreshOrdersTab();
+      void handleRefreshOrdersTab(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, propertyId]);
@@ -544,23 +547,31 @@ export default function PosWorkspace({
   const searchAndDateFilteredOrders = useMemo(() => {
     if (!orderFilterQuery.trim()) return dateFilteredPosOrders;
     const q = orderFilterQuery.trim().toLowerCase();
-    return dateFilteredPosOrders.filter((order) => {
+    // Jika pengguna mengetik di kotak pencarian (misal menempelkan POS-000431, LWG-..., atau TRX-...),
+    // apabila orderDatePreset masih default 'TODAY', cari di seluruh visiblePosOrders agar tidak terhalang filter Hari Ini!
+    const sourcePool = orderDatePreset === 'TODAY' ? visiblePosOrders : dateFilteredPosOrders;
+    return sourcePool.filter((order) => {
       const shortRef = formatPosOrderDisplayRef(order.id).toLowerCase();
       const orderNum = (order.order_number || '').toLowerCase();
       const txNo = (order.transaction_no || '').toLowerCase();
+      const bid = (order.booking_bid || '').toLowerCase();
+      const combinedRef = bid ? `${shortRef} • ${bid}` : shortRef;
       const guest = (order.guest_name || '').toLowerCase();
       const tbl = (order.table_number || '').toLowerCase();
       const idStr = String(order.id);
       return (
         shortRef.includes(q) ||
+        q.includes(shortRef) ||
+        combinedRef.includes(q) ||
         orderNum.includes(q) ||
         txNo.includes(q) ||
+        bid.includes(q) ||
         guest.includes(q) ||
         tbl.includes(q) ||
         idStr.includes(q)
       );
     });
-  }, [dateFilteredPosOrders, orderFilterQuery]);
+  }, [dateFilteredPosOrders, visiblePosOrders, orderDatePreset, orderFilterQuery]);
 
   const prosesOrdersCount = useMemo(
     () => searchAndDateFilteredOrders.filter((o) => String(o.status || 'OPEN').toUpperCase() === 'OPEN').length,
@@ -5930,9 +5941,18 @@ export default function PosWorkspace({
                                 )}
                               </button>
                             </div>
-                            {order.transaction_no && (
-                              <div className="text-[10px] font-mono text-gray-500 mt-0.5">
-                                {order.transaction_no}
+                            {(order.booking_bid || order.transaction_no) && (
+                              <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                                {order.booking_bid && (
+                                  <span className="text-[10px] font-mono font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1 py-0.2 rounded">
+                                    {order.booking_bid}
+                                  </span>
+                                )}
+                                {order.transaction_no && (
+                                  <span className="text-[10px] font-mono text-gray-500">
+                                    {order.transaction_no}
+                                  </span>
+                                )}
                               </div>
                             )}
                           </td>

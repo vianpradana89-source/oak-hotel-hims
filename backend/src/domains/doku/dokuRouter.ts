@@ -13,6 +13,7 @@ import {
   sanitizeDokuCustomerId,
   extractDokuErrorMessage,
   settleDokuTransactionToPos,
+  ensurePosOrderProjectedAndSettled,
   syncPendingDokuTransactions,
   verifyDokuWebhookOrRemoteStatus,
   maskPublicPhone,
@@ -564,6 +565,12 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           return res.status(404).json({ status: 'ERROR', message: 'Pesanan tidak ditemukan' });
         }
         const pRow = posUpd.rows[0];
+        await ensurePosOrderProjectedAndSettled(pool, {
+          propertyId,
+          posOrderId: Number(pRow.id),
+          actorName,
+          paymentMethod: 'CASH',
+        });
         row = {
           id: dokuTxId,
           pos_order_id: pRow.id,
@@ -592,6 +599,13 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
             `UPDATE pos_orders SET status = 'PAID', updated_at = NOW() WHERE id = $1 AND property_id = $2 AND status = 'OPEN'`,
             [row.pos_order_id, propertyId]
           );
+          await ensurePosOrderProjectedAndSettled(pool, {
+            propertyId,
+            posOrderId: Number(row.pos_order_id),
+            actorName,
+            paymentMethod: row.pos_payment_method || row.payment_channel || 'CASH',
+            referenceLabel: row.invoice_number || null,
+          });
         }
       }
 
@@ -671,6 +685,12 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           return res.status(404).json({ status: 'ERROR', message: 'Pesanan tidak ditemukan' });
         }
         const pRow = posUpd.rows[0];
+        await ensurePosOrderProjectedAndSettled(pool, {
+          propertyId,
+          posOrderId: Number(pRow.id),
+          actorName,
+          paymentMethod: 'CASH',
+        });
         row = {
           id: dokuTxId,
           pos_order_id: pRow.id,
@@ -703,6 +723,13 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
             `UPDATE pos_orders SET status = 'COMPLETED', updated_at = NOW() WHERE id = $1 AND property_id = $2`,
             [row.pos_order_id, propertyId]
           );
+          await ensurePosOrderProjectedAndSettled(pool, {
+            propertyId,
+            posOrderId: Number(row.pos_order_id),
+            actorName,
+            paymentMethod: row.pos_payment_method || row.payment_channel || 'CASH',
+            referenceLabel: row.invoice_number || null,
+          });
         }
       }
 

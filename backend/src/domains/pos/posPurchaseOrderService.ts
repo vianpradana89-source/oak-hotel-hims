@@ -91,6 +91,18 @@ export interface PosPurchaseOrderLinkedInvoiceSummary {
   po_variance_summary: any | null;
   archived_at: string | Date | null;
   created_at: string | Date;
+  attachments?: Array<{
+    id: number;
+    transaction_id: number;
+    file_name: string;
+    original_name: string;
+    mime_type: string;
+    file_size: number;
+    storage_path: string;
+    attachment_purpose: string;
+    uploaded_by: string | null;
+    uploaded_at: string | Date;
+  }>;
 }
 
 export interface PosPurchaseOrderLinkedGrnSummary {
@@ -1153,7 +1165,28 @@ export async function getPurchaseOrderById(
             t.receiving_status, t.transaction_status,
             COALESCE(t.has_po_variance, FALSE) AS has_po_variance,
             t.po_variance_summary,
-            t.archived_at, t.created_at
+            t.archived_at, t.created_at,
+            COALESCE(
+              (
+                SELECT json_agg(
+                  json_build_object(
+                    'id', ta.id,
+                    'transaction_id', ta.transaction_id,
+                    'file_name', ta.file_name,
+                    'original_name', COALESCE(ta.original_name, ta.file_name),
+                    'mime_type', ta.mime_type,
+                    'file_size', ta.file_size,
+                    'storage_path', ta.storage_path,
+                    'attachment_purpose', ta.attachment_purpose,
+                    'uploaded_by', ta.uploaded_by,
+                    'uploaded_at', ta.uploaded_at
+                  ) ORDER BY ta.id ASC
+                )
+                FROM transaction_attachments ta
+                WHERE ta.property_id = t.property_id AND ta.transaction_id = t.id
+              ),
+              '[]'::json
+            ) AS attachments
        FROM transactions t
        LEFT JOIN suppliers s ON s.id = t.supplier_id AND s.property_id = t.property_id
        LEFT JOIN LATERAL (
@@ -1250,6 +1283,7 @@ export async function getPurchaseOrderById(
     po_variance_summary: inv.po_variance_summary ?? null,
     archived_at: inv.archived_at ?? null,
     created_at: inv.created_at,
+    attachments: Array.isArray(inv.attachments) ? inv.attachments : [],
   }));
 
   mappedPo.linked_goods_receipts = grnsRes.rows.map((gr: any) => ({
@@ -2214,18 +2248,37 @@ export async function updatePurchaseOrder(
             { statusCode: 409, code: 'PO_LINE_ALREADY_RECEIVED' }
           );
         }
-        const refCheck = await client.query(
-          `SELECT (SELECT COUNT(*)::int FROM pos_goods_receipt_items WHERE po_item_id = $1) +
-                  (SELECT COUNT(*)::int FROM transaction_lines WHERE po_item_id = $1) AS refs`,
+        const activeGrnCheck = await client.query(
+          `SELECT COUNT(*)::int AS cnt
+             FROM pos_goods_receipt_items gri
+             JOIN pos_goods_receipts gr ON gr.id = gri.receipt_id
+            WHERE gri.po_item_id = $1
+              AND gr.status IN ('POSTED', 'COMPLETED')`,
           [exId]
         );
-        if (Number(refCheck.rows[0]?.refs || 0) > 0) {
+        if (Number(activeGrnCheck.rows[0]?.cnt || 0) > 0) {
           throw Object.assign(
             new Error(
-              `Baris PO #${exId} sudah dirujuk oleh dokumen GRN atau Tagihan dan tidak dapat dihapus.`
+              `Baris PO #${exId} sudah memiliki dokumen Penerimaan Barang (GRN Posted) dan tidak dapat dihapus.`
             ),
-            { statusCode: 409, code: 'PO_LINE_REFERENCED' }
+            { statusCode: 409, code: 'PO_LINE_ALREADY_RECEIVED' }
           );
+        }
+        // Bersihkan baris otomatis di transaction_lines, draft/batal GRN, dan lepaskan tautan di pos_item_requisition_items
+        await client.query(`DELETE FROM transaction_lines WHERE po_item_id = $1 AND property_id = $2`, [
+          exId,
+          propertyId,
+        ]);
+        await client.query(`DELETE FROM pos_goods_receipt_items WHERE po_item_id = $1`, [exId]);
+        if (current.requisition_id) {
+          await client
+            .query(
+              `UPDATE pos_item_requisition_items
+                  SET linked_po_id = NULL
+                WHERE requisition_id = $1 AND linked_po_id = $2 AND product_id = $3`,
+              [Number(current.requisition_id), poId, Number(existingRow.product_id)]
+            )
+            .catch(() => {});
         }
         await client.query(`DELETE FROM pos_purchase_order_items WHERE id = $1 AND property_id = $2`, [
           exId,
@@ -2331,20 +2384,19 @@ export async function updatePurchaseOrder(
     const actorId = params.actor_user_id ? Number(params.actor_user_id) : null;
     const actorName = params.actor_name_snapshot || (actorId ? `User #${actorId}` : 'Staff');
 
-    if (wasApproved && hasMaterialChange) {
-      // Material change on an approved PO requires re-authorization
-      nextRevision += 1;
-      nextApprovalStatus = 'PENDING_APPROVAL';
-      nextStatus = anyReceived ? 'PARTIALLY_RECEIVED' : 'PENDING_APPROVAL';
-    } else if (params.submit_for_approval && nextApprovalStatus !== 'APPROVED') {
-      nextApprovalStatus = 'PENDING_APPROVAL';
-      nextStatus = 'PENDING_APPROVAL';
-    } else if (wasApproved) {
+    if (wasApproved) {
+      if (hasMaterialChange) {
+        nextRevision += 1;
+      }
+      nextApprovalStatus = 'APPROVED';
       nextStatus = allCompleted
         ? 'COMPLETED'
         : anyReceived
         ? 'PARTIALLY_RECEIVED'
-        : (current.status as PosPurchaseOrderStatus);
+        : (current.status === 'DRAFT' || current.status === 'PENDING_APPROVAL' ? 'ORDERED' : (current.status as PosPurchaseOrderStatus));
+    } else if (params.submit_for_approval && nextApprovalStatus !== 'APPROVED') {
+      nextApprovalStatus = 'PENDING_APPROVAL';
+      nextStatus = 'PENDING_APPROVAL';
     }
 
     const totalAmount = Number((subtotal + nextTaxAmount).toFixed(2));

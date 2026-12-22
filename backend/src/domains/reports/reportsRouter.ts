@@ -15,6 +15,7 @@ import { verifyToken, isPlatformSuperAdmin } from '../auth/authService';
 import { getEvidenceFileBuffer } from '../payments/evidenceStorageService';
 import { ensureReservationNoShowColumns } from '../reservations/reservationNoShowService';
 import { syncAllMenuProductsHppFromRecipes } from '../pos/posFoodCostService';
+import { ensurePosOrderProjectedAndSettled } from '../doku/dokuService';
 
 const payablesStorage = multer.diskStorage({
   destination: (_req: any, _file: any, cb: (error: Error | null, destination: string) => void) => {
@@ -793,6 +794,36 @@ export function createReportsRouter(pool: Pool): Router {
       await ensureReservationNoShowColumns(pool);
       await syncAllMenuProductsHppFromRecipes(pool, propertyId);
 
+      // Auto-backfill any COMPLETED/PAID pos_orders that were confirmed via notification bell
+      // without a transactions record (and never voided/deleted in transactions).
+      try {
+        const missingTxOrders = await pool.query(
+          `SELECT po.id
+             FROM pos_orders po
+            WHERE po.property_id = $1
+              AND UPPER(COALESCE(po.status, '')) IN ('COMPLETED', 'PAID')
+              AND NOT EXISTS (
+                SELECT 1 FROM transactions t
+                 WHERE t.property_id = po.property_id
+                   AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS')
+                   AND (t.source_id = po.id::text OR t.source_reference = po.order_number)
+              )
+            ORDER BY po.id DESC
+            LIMIT 20`,
+          [propertyId]
+        );
+        for (const mRow of missingTxOrders.rows) {
+          await ensurePosOrderProjectedAndSettled(pool, {
+            propertyId,
+            posOrderId: Number(mRow.id),
+            actorName: 'Petugas OAK Restaurant',
+            paymentMethod: 'CASH',
+          });
+        }
+      } catch {
+        // non-fatal auto-backfill
+      }
+
       // 1–6c. Run all independent operational report queries in parallel
       const [
         roomsRankingRes,
@@ -1004,7 +1035,11 @@ export function createReportsRouter(pool: Pool): Router {
           SELECT
             poi.id AS order_item_id,
             po.id AS order_id,
-            COALESCE(NULLIF(BTRIM(b.bid), ''), NULLIF(BTRIM(t.transaction_no), ''), po.order_number, 'POS-' || LPAD(po.id::text, 6, '0')) AS booking_or_order_no,
+            CASE
+              WHEN NULLIF(BTRIM(b.bid), '') IS NOT NULL
+              THEN 'POS-' || LPAD(po.id::text, 6, '0') || ' • ' || BTRIM(b.bid)
+              ELSE 'POS-' || LPAD(po.id::text, 6, '0')
+            END AS booking_or_order_no,
             to_char(COALESCE(t.transaction_date, ((po.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')::date), 'YYYY-MM-DD') AS tx_date,
             to_char(COALESCE(t.created_at, (po.created_at AT TIME ZONE 'UTC')) AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI') AS tx_datetime,
             COALESCE(NULLIF(BTRIM(po.guest_name), ''), NULLIF(BTRIM(t.guest_name_snapshot), ''), NULLIF(BTRIM(t.party_name), ''), NULLIF(BTRIM(r.guest_name), ''), 'Walk-In POS') AS customer_name,
@@ -1266,7 +1301,26 @@ export function createReportsRouter(pool: Pool): Router {
           ) t ON TRUE
           WHERE po.property_id = $1
             AND UPPER(COALESCE(po.status, 'OPEN')) IN ('PAID', 'COMPLETED', 'POSTED', 'CLOSED', 'BILLED_TO_ROOM')
-            AND t.id IS NOT NULL
+            AND (
+              t.id IS NOT NULL
+              OR NOT EXISTS (
+                SELECT 1 FROM transactions t_any
+                WHERE t_any.property_id = po.property_id
+                  AND (
+                    (UPPER(COALESCE(t_any.source_type, '')) IN ('POS_ORDER', 'POS') AND (t_any.source_id = po.id::text OR t_any.source_reference = po.order_number))
+                    OR (
+                      UPPER(COALESCE(t_any.source_type, '')) = 'FOLIO_ENTRY'
+                      AND EXISTS (
+                        SELECT 1 FROM folio_entries fe_any
+                        WHERE fe_any.id::text = t_any.source_id
+                          AND fe_any.property_id = po.property_id
+                          AND fe_any.source_type = 'POS_ORDER'
+                          AND fe_any.source_id = po.id::text
+                      )
+                    )
+                  )
+              )
+            )
             AND (
               po.reservation_id IS NULL
               OR (
@@ -1284,7 +1338,11 @@ export function createReportsRouter(pool: Pool): Router {
           SELECT
             t.id AS order_item_id,
             t.id AS order_id,
-            t.transaction_no AS booking_or_order_no,
+            CASE
+              WHEN COALESCE(t.source_id, '') ~ '^[0-9]+$' AND UPPER(COALESCE(t.source_type, '')) IN ('POS', 'POS_ORDER')
+              THEN 'POS-' || LPAD(t.source_id, 6, '0')
+              ELSE t.transaction_no
+            END AS booking_or_order_no,
             to_char(t.transaction_date, 'YYYY-MM-DD') AS tx_date,
             to_char(t.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI') AS tx_datetime,
             COALESCE(NULLIF(BTRIM(t.guest_name_snapshot), ''), NULLIF(BTRIM(t.party_name), ''), 'Walk-In POS') AS customer_name,

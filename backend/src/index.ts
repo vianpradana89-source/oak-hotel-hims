@@ -294,7 +294,7 @@ import {
 } from './domains/pos/posRequisitionAndAssetService';
 import { createFoodCostHandlers } from './domains/pos/posFoodCostHandlers';
 import { createDokuRouter, createPublicRoomOrderAndWebhookRouter } from './domains/doku/dokuRouter';
-import { ensureDokuSchema } from './domains/doku/dokuService';
+import { ensureDokuSchema, ensurePosOrderProjectedAndSettled } from './domains/doku/dokuService';
 
 
 const app: any = express();
@@ -7275,36 +7275,108 @@ app.get('/api/pos/orders', async (req, res) => {
       }
     }
 
+    // Auto-backfill any COMPLETED/PAID pos_orders that were confirmed via notification bell
+    // without a transactions record (and never voided/deleted in transactions).
+    try {
+      const missingTxOrders = await pool.query(
+        `SELECT po.id
+           FROM pos_orders po
+          WHERE po.property_id = $1
+            AND UPPER(COALESCE(po.status, '')) IN ('COMPLETED', 'PAID')
+            AND NOT EXISTS (
+              SELECT 1 FROM transactions t
+               WHERE t.property_id = po.property_id
+                 AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS')
+                 AND (t.source_id = po.id::text OR t.source_reference = po.order_number)
+            )
+          ORDER BY po.id DESC
+          LIMIT 20`,
+        [propertyId]
+      );
+      for (const mRow of missingTxOrders.rows) {
+        await ensurePosOrderProjectedAndSettled(pool, {
+          propertyId,
+          posOrderId: Number(mRow.id),
+          actorName: 'Petugas OAK Restaurant',
+          paymentMethod: 'CASH',
+        });
+      }
+    } catch {
+      // non-fatal auto-backfill
+    }
+
     const orderQuery = reservationFilter
       ? `
         SELECT po.*,
-               COUNT(poi.id) AS item_count,
-               COALESCE(SUM(poi.quantity), 0) AS total_qty,
-               COALESCE(
-                 (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1),
-                 (SELECT t.payment_method FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1)
-               ) AS payment_method,
-               (SELECT t.transaction_no FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1) AS transaction_no
+               b.bid AS booking_bid,
+               COALESCE(agg.item_count, 0) AS item_count,
+               COALESCE(agg.total_qty, 0) AS total_qty,
+               COALESCE(ps_lat.payment_method, tx_lat.payment_method) AS payment_method,
+               tx_lat.transaction_no AS transaction_no
         FROM pos_orders po
-        LEFT JOIN pos_order_items poi ON poi.order_id = po.id
+        LEFT JOIN reservations r ON r.id = po.reservation_id
+        LEFT JOIN bookings b ON b.id = r.booking_id
+        LEFT JOIN LATERAL (
+          SELECT COUNT(poi.id) AS item_count,
+                 COALESCE(SUM(poi.quantity), 0) AS total_qty
+          FROM pos_order_items poi
+          WHERE poi.order_id = po.id
+        ) agg ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT ps.payment_method
+          FROM pos_settlements ps
+          WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS'
+          ORDER BY ps.id DESC
+          LIMIT 1
+        ) ps_lat ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT t.transaction_no, t.payment_method
+          FROM transactions t
+          WHERE t.property_id = po.property_id
+            AND t.deleted_at IS NULL
+            AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS')
+            AND t.source_id = po.id::text
+          ORDER BY t.id DESC
+          LIMIT 1
+        ) tx_lat ON TRUE
         WHERE po.property_id = $1 AND po.reservation_id = $2
           AND COALESCE(po.status, 'OPEN') <> 'VOIDED'
-        GROUP BY po.id
         ORDER BY po.created_at DESC`
       : `
         SELECT po.*,
-               COUNT(poi.id) AS item_count,
-               COALESCE(SUM(poi.quantity), 0) AS total_qty,
-               COALESCE(
-                 (SELECT ps.payment_method FROM pos_settlements ps WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS' ORDER BY ps.id DESC LIMIT 1),
-                 (SELECT t.payment_method FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1)
-               ) AS payment_method,
-               (SELECT t.transaction_no FROM transactions t WHERE t.property_id = po.property_id AND t.deleted_at IS NULL AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS') AND (t.source_id = po.id::text OR t.source_reference = po.order_number) ORDER BY t.id DESC LIMIT 1) AS transaction_no
+               b.bid AS booking_bid,
+               COALESCE(agg.item_count, 0) AS item_count,
+               COALESCE(agg.total_qty, 0) AS total_qty,
+               COALESCE(ps_lat.payment_method, tx_lat.payment_method) AS payment_method,
+               tx_lat.transaction_no AS transaction_no
         FROM pos_orders po
-        LEFT JOIN pos_order_items poi ON poi.order_id = po.id
+        LEFT JOIN reservations r ON r.id = po.reservation_id
+        LEFT JOIN bookings b ON b.id = r.booking_id
+        LEFT JOIN LATERAL (
+          SELECT COUNT(poi.id) AS item_count,
+                 COALESCE(SUM(poi.quantity), 0) AS total_qty
+          FROM pos_order_items poi
+          WHERE poi.order_id = po.id
+        ) agg ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT ps.payment_method
+          FROM pos_settlements ps
+          WHERE ps.pos_order_id = po.id AND ps.status = 'SUCCESS'
+          ORDER BY ps.id DESC
+          LIMIT 1
+        ) ps_lat ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT t.transaction_no, t.payment_method
+          FROM transactions t
+          WHERE t.property_id = po.property_id
+            AND t.deleted_at IS NULL
+            AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS')
+            AND t.source_id = po.id::text
+          ORDER BY t.id DESC
+          LIMIT 1
+        ) tx_lat ON TRUE
         WHERE po.property_id = $1
           AND COALESCE(po.status, 'OPEN') <> 'VOIDED'
-        GROUP BY po.id
         ORDER BY po.created_at DESC`;
     const orderParams: any[] = reservationFilter ? [propertyId, reservationFilter] : [propertyId];
     const orders = await pool.query(orderQuery, orderParams);

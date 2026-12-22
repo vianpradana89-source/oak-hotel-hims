@@ -24,7 +24,8 @@ import {
 } from '../posInventory/posPurchaseOrderApi';
 import { fetchStockLocations } from '../posInventory/posInventoryApi';
 import type { StockLocation } from '../posInventory/posInventoryTypes';
-import { uploadTransactionAttachmentApi } from './transactionClient';
+import { uploadTransactionAttachmentApi, deleteTransactionAttachmentApi } from './transactionClient';
+import { buildTransactionAttachmentFilePath, fetchAuthenticatedBlobObjectUrl } from '../common/securePrivateMedia';
 import { authenticatedFetch } from '../../lib/authenticatedFetch';
 import { PaymentVoucherWorkspace } from './PaymentVoucherWorkspace';
 import {
@@ -46,6 +47,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Calendar,
+  Paperclip,
+  Trash2,
+  Eye,
 } from 'lucide-react';
 
 interface ProcurementPoSectionProps {
@@ -302,10 +306,20 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
   const [receivingPo, setReceivingPo] = useState<PosPurchaseOrder | null>(null);
   const [receiveLocationId, setReceiveLocationId] = useState<string>('');
   const [receiveInvoiceNo, setReceiveInvoiceNo] = useState<string>('');
+  const [receiveInvoiceFiles, setReceiveInvoiceFiles] = useState<File[]>([]);
   const [receiveNotes, setReceiveNotes] = useState<string>('');
   const [receiveQtys, setReceiveQtys] = useState<Record<number, string>>({});
   const [receiveError, setReceiveError] = useState<string | null>(null);
   const [isSubmittingReceive, setIsSubmittingReceive] = useState<boolean>(false);
+
+  // Attachment Preview Modal state (Multi-Nota)
+  const [notaPreview, setNotaPreview] = useState<{
+    title: string;
+    objectUrl: string;
+    mimeType: string;
+  } | null>(null);
+  const [notaPreviewLoadingId, setNotaPreviewLoadingId] = useState<number | null>(null);
+  const [deletingAttachmentId, setDeletingAttachmentId] = useState<number | null>(null);
 
   // Create / Edit PO Modal state
   const [showFormModal, setShowFormModal] = useState<boolean>(false);
@@ -324,7 +338,7 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
   const [formLocationId, setFormLocationId] = useState<string>('');
   const [formNotes, setFormNotes] = useState<string>('');
   const [formInvoiceRef, setFormInvoiceRef] = useState<string>('');
-  const [formInvoiceFile, setFormInvoiceFile] = useState<File | null>(null);
+  const [formInvoiceFiles, setFormInvoiceFiles] = useState<File[]>([]);
   const [formItems, setFormItems] = useState<PoFormLineItem[]>([
     {
       id: null,
@@ -429,7 +443,10 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
     [propertyId, packagingsByProduct]
   );
 
-  const preloadFormReferenceData = useCallback(async () => {
+  const preloadFormReferenceData = useCallback(async (forceRefresh = false) => {
+    if (!forceRefresh && suppliers.length > 0 && rawMaterials.length > 0 && locations.length > 0) {
+      return { supRes: suppliers, rawRes: rawMaterials, locRes: locations };
+    }
     try {
       const [supRes, rawRes, locRes, deptRes] = await Promise.all([
         fetchSuppliers(propertyId, { is_active: true }).catch(() => [] as PosSupplier[]),
@@ -451,9 +468,51 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
       }
       return { supRes: supRes || [], rawRes: rawRes || [], locRes: locRes || [] };
     } catch {
-      return { supRes: [], rawRes: [], locRes: [] };
+      return { supRes: suppliers, rawRes: rawMaterials, locRes: locations };
     }
-  }, [propertyId]);
+  }, [propertyId, suppliers, rawMaterials, locations]);
+
+  const handleOpenNotaPreview = useCallback(
+    async (att: { id: number; transaction_id: number; original_name?: string; file_name?: string; mime_type?: string }) => {
+      setNotaPreviewLoadingId(att.id);
+      try {
+        const pathUrl = buildTransactionAttachmentFilePath(att.transaction_id, att.id, propertyId);
+        const objectUrl = await fetchAuthenticatedBlobObjectUrl(pathUrl, authenticatedFetch);
+        setNotaPreview({
+          title: att.original_name || att.file_name || `Nota #${att.id}`,
+          objectUrl,
+          mimeType: att.mime_type || 'image/jpeg',
+        });
+      } catch (err: any) {
+        alert(err?.message || 'Gagal membuka file nota');
+      } finally {
+        setNotaPreviewLoadingId(null);
+      }
+    },
+    [propertyId]
+  );
+
+  const handleDeleteExistingNota = useCallback(
+    async (poId: number, att: { id: number; transaction_id: number; original_name?: string; file_name?: string }) => {
+      const label = att.original_name || att.file_name || `Nota #${att.id}`;
+      if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+        if (!window.confirm(`Hapus lampiran nota "${label}"?`)) return;
+      }
+      setDeletingAttachmentId(att.id);
+      try {
+        await deleteTransactionAttachmentApi(att.transaction_id, att.id, propertyId, currentStaffName);
+        const refreshed = await fetchPurchaseOrderById(propertyId, poId);
+        setEditingPo((prev) => (prev && prev.id === poId ? refreshed : prev));
+        setReceivingPo((prev) => (prev && prev.id === poId ? refreshed : prev));
+        setSelectedPo((prev) => (prev && prev.id === poId ? refreshed : prev));
+      } catch (err: any) {
+        alert(err?.message || 'Gagal menghapus lampiran nota');
+      } finally {
+        setDeletingAttachmentId(null);
+      }
+    },
+    [propertyId, currentStaffName]
+  );
 
   const openCreateRequisitionModal = useCallback(async () => {
     setEditingReq(null);
@@ -518,7 +577,7 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
           : ''
       );
       setFormInvoiceRef('');
-      setFormInvoiceFile(null);
+      setFormInvoiceFiles([]);
 
       if (fromReq && Array.isArray(fromReq.items) && fromReq.items.length > 0) {
         // Ambil item yang belum diterbitkan PO (linked_po_id kosong) untuk Split PO
@@ -586,6 +645,7 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
   const openQuickReceiveModal = async (poSummary: PosPurchaseOrder) => {
     setReceiveError(null);
     setReceiveInvoiceNo('');
+    setReceiveInvoiceFiles([]);
     setReceiveNotes('');
     try {
       const [detail, refData] = await Promise.all([
@@ -657,9 +717,19 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
         is_draft: false,
         items: itemsToReceive,
       });
+      const linkedTxId = receivingPo.linked_invoices?.[0]?.id || grn.transaction_id;
+      if (linkedTxId && receiveInvoiceFiles.length > 0) {
+        for (const file of receiveInvoiceFiles) {
+          await uploadTransactionAttachmentApi(linkedTxId, propertyId, file, 'INVOICE', currentStaffName);
+        }
+      }
+      const uploadedCount = receiveInvoiceFiles.length;
       setReceivingPo(null);
+      setReceiveInvoiceFiles([]);
       setBannerSuccess(
-        `Barang PO #${receivingPo.po_number} berhasil diterima (No. GRN: ${grn.grn_number}) dan otomatis dipisahkan ke Stok Gudang / Inventaris Aset / Pengeluaran sesuai kategori item.`
+        `Barang PO #${receivingPo.po_number} berhasil diterima (No. GRN: ${grn.grn_number})${
+          uploadedCount > 0 ? ` beserta ${uploadedCount} lampiran nota` : ''
+        } dan otomatis dipisahkan ke Stok Gudang / Inventaris Aset / Pengeluaran sesuai kategori item.`
       );
       await loadAllProcurementData();
       if (onRefreshParentTransactions) onRefreshParentTransactions();
@@ -802,8 +872,45 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
     setFormError(null);
     setSourceRequisitionForPo(null);
     setOpenSearchRowIdx(null);
-    setRowSearchQueryByIdx({});
     setHighlightedOptionIdx(0);
+
+    // 1. Buka modal seketika dengan data ringkasan PO agar tidak menunggu jaringan!
+    setEditingPo(poSummary);
+    setFormDepartment(poSummary.department || 'Housekeeping');
+    setFormIsDirectPurchase(Boolean(poSummary.is_direct_purchase));
+    setFormSupplierId(String(poSummary.canonical_supplier_id || poSummary.supplier_id || ''));
+    setFormOrderDate((poSummary.order_date || getJakartaDateToday()).slice(0, 10));
+    setFormExpectedDate(poSummary.expected_date ? String(poSummary.expected_date).slice(0, 10) : '');
+    setFormLocationId(poSummary.destination_location_id ? String(poSummary.destination_location_id) : '');
+    setFormNotes(poSummary.notes || '');
+    setFormInvoiceRef('');
+    setFormInvoiceFiles([]);
+
+    if (Array.isArray(poSummary.items) && poSummary.items.length > 0) {
+      const initQueries: Record<number, string> = {};
+      poSummary.items.forEach((it, idx) => {
+        initQueries[idx] = it.product_name || '';
+      });
+      setRowSearchQueryByIdx(initQueries);
+      setFormItems(
+        poSummary.items.map((it) => ({
+          id: it.id ? Number(it.id) : null,
+          product_id: String(it.product_id || ''),
+          packaging_id: it.packaging_id ? String(it.packaging_id) : '',
+          ordered_unit: String(it.ordered_unit || it.packaging_code || it.base_unit || 'PCS'),
+          conversion_factor: Number(it.conversion_factor || 1),
+          ordered_qty: String(Number(it.ordered_qty || 0)),
+          received_qty: Number(it.received_qty || 0),
+          unit_cost: String(Number(it.unit_cost || 0)),
+          notes: it.notes || '',
+        }))
+      );
+    } else {
+      setRowSearchQueryByIdx({});
+    }
+    setShowFormModal(true);
+
+    // 2. Muat detail lengkap PO + referensi di background secara paralel
     setDetailLoading(true);
     try {
       const [detail, refData] = await Promise.all([
@@ -818,15 +925,8 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
       setFormExpectedDate(detail.expected_date ? String(detail.expected_date).slice(0, 10) : '');
       setFormLocationId(detail.destination_location_id ? String(detail.destination_location_id) : '');
       setFormNotes(detail.notes || '');
-      setFormInvoiceRef('');
-      setFormInvoiceFile(null);
 
       const items = Array.isArray(detail.items) ? detail.items : [];
-      for (const it of items) {
-        if (it.product_id) {
-          await ensurePackagingsLoaded(Number(it.product_id));
-        }
-      }
       if (items.length > 0) {
         const initQueries: Record<number, string> = {};
         items.forEach((it, idx) => {
@@ -847,10 +947,15 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
             notes: it.notes || '',
           }))
         );
+
+        // Muat opsi kemasan secara paralel di background tanpa menahan tampilan modal
+        const uniqueProdIds = Array.from(
+          new Set(items.map((it) => Number(it.product_id)).filter((pid) => pid > 0))
+        );
+        void Promise.all(uniqueProdIds.map((pid) => ensurePackagingsLoaded(pid)));
       }
-      setShowFormModal(true);
     } catch (err: any) {
-      alert(err?.message || 'Gagal membuka PO untuk diedit');
+      setFormError(err?.message || 'Gagal memuat rincian lengkap PO');
     } finally {
       setDetailLoading(false);
     }
@@ -1067,11 +1172,14 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
           items: cleanedItems,
         });
         const linkedTxId = updated.linked_invoices?.[0]?.id;
-        if (linkedTxId && formInvoiceFile) {
-          await uploadTransactionAttachmentApi(linkedTxId, propertyId, formInvoiceFile, 'INVOICE', currentStaffName);
+        if (linkedTxId && formInvoiceFiles.length > 0) {
+          for (const file of formInvoiceFiles) {
+            await uploadTransactionAttachmentApi(linkedTxId, propertyId, file, 'INVOICE', currentStaffName);
+          }
         }
         setShowFormModal(false);
         setEditingPo(null);
+        setFormInvoiceFiles([]);
         setBannerSuccess(`PO #${updated.po_number} berhasil diperbarui.`);
         await loadAllProcurementData();
       } else {
@@ -1092,10 +1200,13 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
           items: cleanedItems,
         });
         const linkedTxId = created.linked_invoices?.[0]?.id;
-        if (linkedTxId && formInvoiceFile) {
-          await uploadTransactionAttachmentApi(linkedTxId, propertyId, formInvoiceFile, 'INVOICE', currentStaffName);
+        if (linkedTxId && formInvoiceFiles.length > 0) {
+          for (const file of formInvoiceFiles) {
+            await uploadTransactionAttachmentApi(linkedTxId, propertyId, file, 'INVOICE', currentStaffName);
+          }
         }
         setShowFormModal(false);
+        setFormInvoiceFiles([]);
 
         const currentReq = sourceRequisitionForPo;
         setSourceRequisitionForPo(null);
@@ -1134,6 +1245,14 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
       const input = window.prompt(`Masukkan alasan penolakan PO #${po.po_number}:`, 'Harga / kuantitas perlu direvisi');
       if (input === null) return;
       reason = input.trim() || 'Ditolak oleh pejabat berwenang';
+    } else if (action === 'CANCELLED') {
+      if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+        const ok = window.confirm(
+          `Batalkan / Hapus Purchase Order #${po.po_number} (${po.supplier_name || 'Supplier'})?\n\nPO dan tagihan pembelian terkait yang belum memiliki penerimaan barang akan dibatalkan.`
+        );
+        if (!ok) return;
+      }
+      reason = 'Dibatalkan oleh staf Purchasing';
     } else if (action === 'ARCHIVE') {
       reason = 'Diarsipkan dari halaman Pengadaan Terpadu';
     }
@@ -1343,14 +1462,45 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
     );
   };
 
+  const summarizePoReceivingProgress = (progressText?: string | null, itemCount?: number) => {
+    if (!progressText) return null;
+    const parts = progressText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return null;
+    if (parts.length <= 2) {
+      return { headline: parts.join(', '), subline: null, tooltip: progressText };
+    }
+    let receivedItemCount = 0;
+    let completedItemCount = 0;
+    for (const p of parts) {
+      const m = /^([\d.,]+)\s*\/\s*([\d.,]+)/.exec(p);
+      if (m) {
+        const rec = parseFloat(m[1].replace(',', '.')) || 0;
+        const ord = parseFloat(m[2].replace(',', '.')) || 0;
+        if (rec > 0) receivedItemCount += 1;
+        if (ord > 0 && rec + 0.0001 >= ord) completedItemCount += 1;
+      }
+    }
+    const total = itemCount || parts.length;
+    const headline =
+      completedItemCount > 0 || receivedItemCount > 0
+        ? `${completedItemCount}/${total} item selesai`
+        : `0/${total} item diterima`;
+    const subline = `${parts.slice(0, 2).join(', ')} (+${parts.length - 2} lainnya)`;
+    return { headline, subline, tooltip: progressText };
+  };
+
   const renderPoReceivingBadge = (po: PosPurchaseOrder) => {
     const rcv = po.receiving_status || 'BELUM_DITERIMA';
     const progress = po.receiving_progress_text;
+    const summary = summarizePoReceivingProgress(progress, po.item_count);
     const isHandoverOpen = po.requisition_id && po.handover_status !== 'CLOSED';
     if (rcv === 'DITERIMA_LENGKAP' || po.status === 'COMPLETED') {
       return (
-        <div className="inline-flex flex-col items-center gap-0.5">
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+        <div className="inline-flex flex-col items-center gap-0.5 max-w-[210px]" title={summary?.tooltip || undefined}>
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
             {isHandoverOpen ? (
               <>
                 <Bell className="w-3 h-3 text-emerald-700 shrink-0" />
@@ -1363,26 +1513,43 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
               </>
             )}
           </span>
-          {progress && <span className="text-[10px] font-mono text-emerald-700 font-semibold">{progress}</span>}
+          {summary && (
+            <span className="text-[10px] font-mono text-emerald-700 font-semibold truncate max-w-[200px]">
+              {summary.headline}
+            </span>
+          )}
         </div>
       );
     }
     if (rcv === 'DITERIMA_SEBAGIAN' || po.status === 'PARTIALLY_RECEIVED') {
       return (
-        <div className="inline-flex flex-col items-center gap-0.5">
-          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+        <div className="inline-flex flex-col items-center gap-0.5 max-w-[210px]" title={summary?.tooltip || undefined}>
+          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
             Diterima Sebagian (Partial)
           </span>
-          {progress && <span className="text-[10px] font-mono text-amber-700 font-semibold">{progress}</span>}
+          {summary && (
+            <span className="text-[10px] font-mono text-amber-700 font-semibold truncate max-w-[200px]">
+              {summary.headline}
+            </span>
+          )}
+          {summary?.subline && (
+            <span className="text-[9px] font-mono text-amber-600/80 truncate max-w-[200px]">
+              {summary.subline}
+            </span>
+          )}
         </div>
       );
     }
     return (
-      <div className="inline-flex flex-col items-center gap-0.5">
-        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
+      <div className="inline-flex flex-col items-center gap-0.5 max-w-[210px]" title={summary?.tooltip || undefined}>
+        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
           Menunggu Barang Tiba
         </span>
-        {progress && <span className="text-[10px] font-mono text-slate-500">{progress}</span>}
+        {summary && (
+          <span className="text-[10px] font-mono text-slate-500 font-medium truncate max-w-[200px]">
+            {summary.headline}
+          </span>
+        )}
       </div>
     );
   };
@@ -1952,7 +2119,7 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                         {renderPoApprovalBadge(po)}
                       </td>
 
-                      <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                      <td className="py-2.5 px-3 text-center max-w-[220px]">
                         {renderPoReceivingBadge(po)}
                       </td>
 
@@ -2039,6 +2206,22 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                               Edit
                             </button>
                           )}
+
+                          {!hasAnyGrn &&
+                            po.receiving_status !== 'DITERIMA_SEBAGIAN' &&
+                            po.receiving_status !== 'DITERIMA_LENGKAP' &&
+                            po.status !== 'CANCELLED' &&
+                            po.status !== 'COMPLETED' && (
+                              <button
+                                type="button"
+                                disabled={actionBusyId === po.id}
+                                onClick={() => void handlePoStatusAction(po, 'CANCELLED')}
+                                title="Batalkan / Hapus PO (selama belum ada penerimaan barang)"
+                                className="px-2 py-1 rounded-lg text-[10px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 cursor-pointer"
+                              >
+                                Batal PO
+                              </button>
+                            )}
                         </div>
                       </td>
                     </tr>
@@ -2611,7 +2794,7 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <label className="block font-bold text-slate-700 mb-1">Lokasi Gudang Penerima *</label>
                   <select
@@ -2632,7 +2815,7 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                     type="text"
                     value={receiveInvoiceNo}
                     onChange={(e) => setReceiveInvoiceNo(e.target.value)}
-                    placeholder="Contoh: SJ-00123..."
+                    placeholder="Contoh: SJ-00123 / Nota #2..."
                     className="w-full border border-slate-300 rounded-xl px-3 py-2 bg-white text-slate-800"
                   />
                 </div>
@@ -2642,11 +2825,97 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                     type="text"
                     value={receiveNotes}
                     onChange={(e) => setReceiveNotes(e.target.value)}
-                    placeholder="Kondisi barang baik / sesuai..."
+                    placeholder="Kedatangan ke-1 / ke-2 / kondisi baik..."
                     className="w-full border border-slate-300 rounded-xl px-3 py-2 bg-white text-slate-800"
                   />
                 </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    Lampiran Nota Kedatangan Ini (Multi-Nota)
+                  </label>
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/jpeg,image/png,image/webp,application/pdf"
+                    onChange={(e) => {
+                      const picked = e.target.files ? Array.from(e.target.files) : [];
+                      if (picked.length > 0) {
+                        setReceiveInvoiceFiles((prev) => [...prev, ...picked]);
+                      }
+                      e.target.value = '';
+                    }}
+                    className="w-full border border-slate-300 rounded-xl px-2.5 py-1.5 bg-white text-slate-700 text-[11px]"
+                  />
+                </div>
               </div>
+
+              {/* Daftar Nota Baru yang Akan Diunggah & Riwayat Multi-Nota PO di Modal Receiving */}
+              {(() => {
+                const existingAtts = (receivingPo.linked_invoices || []).flatMap(
+                  (inv: any) => (Array.isArray(inv.attachments) ? inv.attachments : [])
+                );
+                if (receiveInvoiceFiles.length === 0 && existingAtts.length === 0) return null;
+                return (
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                    {existingAtts.length > 0 && (
+                      <div>
+                        <div className="text-[11px] font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                          <Paperclip className="w-3.5 h-3.5 text-emerald-700" />
+                          <span>Nota / Bon yang Sudah Terunggah di PO Ini ({existingAtts.length} file):</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {existingAtts.map((att: any, idx: number) => (
+                            <div
+                              key={att.id}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] shadow-2xs"
+                            >
+                              <span className="font-bold text-emerald-800">Nota #{idx + 1}:</span>
+                              <span className="text-slate-700 max-w-[160px] truncate" title={att.original_name || att.file_name}>
+                                {att.original_name || att.file_name}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={notaPreviewLoadingId === att.id}
+                                onClick={() => void handleOpenNotaPreview(att)}
+                                className="px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-[10px] cursor-pointer"
+                              >
+                                {notaPreviewLoadingId === att.id ? '...' : 'Lihat'}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {receiveInvoiceFiles.length > 0 && (
+                      <div>
+                        <div className="text-[11px] font-bold text-amber-800 mb-1">
+                          Nota Baru Kedatangan Ini (Siap Diunggah: {receiveInvoiceFiles.length} file):
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {receiveInvoiceFiles.map((f, fIdx) => (
+                            <span
+                              key={`${f.name}-${fIdx}`}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-semibold"
+                            >
+                              <span className="max-w-[180px] truncate">{f.name}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReceiveInvoiceFiles((prev) => prev.filter((_, i) => i !== fIdx))
+                                }
+                                className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                                title="Batal lampirkan file ini"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="border border-slate-200 rounded-xl overflow-hidden">
                 <table className="w-full text-left text-[11px]">
@@ -2915,6 +3184,25 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                       Edit / Revisi PO
                     </button>
                   )}
+
+                  {Number(selectedPo.grn_posted_count || 0) === 0 &&
+                    selectedPo.receiving_status !== 'DITERIMA_SEBAGIAN' &&
+                    selectedPo.receiving_status !== 'DITERIMA_LENGKAP' &&
+                    selectedPo.status !== 'CANCELLED' &&
+                    selectedPo.status !== 'COMPLETED' && (
+                      <button
+                        type="button"
+                        disabled={actionBusyId === selectedPo.id}
+                        onClick={() => {
+                          const poRef = selectedPo;
+                          setSelectedPo(null);
+                          void handlePoStatusAction(poRef, 'CANCELLED');
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold cursor-pointer"
+                      >
+                        Batalkan / Hapus PO
+                      </button>
+                    )}
                 </div>
               </div>
 
@@ -2998,6 +3286,51 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                       ))}
                     </tbody>
                   </table>
+                  {(() => {
+                    const detailAtts = (selectedPo.linked_invoices || []).flatMap(
+                      (inv: any) => (Array.isArray(inv.attachments) ? inv.attachments : [])
+                    );
+                    if (detailAtts.length === 0) return null;
+                    return (
+                      <div className="px-4 py-3 bg-slate-50/70 border-t border-slate-200">
+                        <div className="text-[11px] font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                          <Paperclip className="w-3.5 h-3.5 text-emerald-700" />
+                          <span>Lampiran Multi-Nota / Bon ({detailAtts.length} file):</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {detailAtts.map((att: any, idx: number) => (
+                            <div
+                              key={att.id}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] shadow-2xs"
+                            >
+                              <span className="font-bold text-emerald-800">Nota #{idx + 1}:</span>
+                              <span className="text-slate-700 max-w-[180px] truncate" title={att.original_name || att.file_name}>
+                                {att.original_name || att.file_name}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={notaPreviewLoadingId === att.id}
+                                onClick={() => void handleOpenNotaPreview(att)}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-[10px] cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>{notaPreviewLoadingId === att.id ? '...' : 'Lihat'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={deletingAttachmentId === att.id}
+                                onClick={() => void handleDeleteExistingNota(selectedPo.id, att)}
+                                className="p-0.5 rounded text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                title="Hapus nota ini"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -3155,15 +3488,105 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-700 mb-1">Lampiran Nota / Bon (Opsional)</label>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    Lampiran Nota / Bon (Bisa Multi-Nota)
+                  </label>
                   <input
                     type="file"
+                    multiple
                     accept="image/jpeg,image/png,image/webp,application/pdf"
-                    onChange={(e) => setFormInvoiceFile(e.target.files?.[0] || null)}
+                    onChange={(e) => {
+                      const picked = e.target.files ? Array.from(e.target.files) : [];
+                      if (picked.length > 0) {
+                        setFormInvoiceFiles((prev) => [...prev, ...picked]);
+                      }
+                      e.target.value = '';
+                    }}
                     className="w-full border border-slate-300 rounded-xl px-2.5 py-1.5 bg-white text-slate-700 text-[11px]"
                   />
                 </div>
               </div>
+
+              {/* Galeri Multi-Nota (Nota yang sudah terunggah + Nota baru yang dipilih) */}
+              {(() => {
+                const existingAtts = (editingPo?.linked_invoices || []).flatMap(
+                  (inv: any) => (Array.isArray(inv.attachments) ? inv.attachments : [])
+                );
+                if (existingAtts.length === 0 && formInvoiceFiles.length === 0) return null;
+                return (
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                    {existingAtts.length > 0 && (
+                      <div>
+                        <div className="text-[11px] font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                          <Paperclip className="w-3.5 h-3.5 text-emerald-700" />
+                          <span>Daftar Nota / Bon Tersimpan pada PO Ini ({existingAtts.length} nota):</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {existingAtts.map((att: any, idx: number) => (
+                            <div
+                              key={att.id}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] shadow-2xs"
+                            >
+                              <span className="font-bold text-emerald-800">Nota #{idx + 1}:</span>
+                              <span className="text-slate-700 max-w-[180px] truncate" title={att.original_name || att.file_name}>
+                                {att.original_name || att.file_name}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={notaPreviewLoadingId === att.id}
+                                onClick={() => void handleOpenNotaPreview(att)}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-[10px] cursor-pointer"
+                                title="Lihat foto/PDF nota"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>{notaPreviewLoadingId === att.id ? '...' : 'Lihat'}</span>
+                              </button>
+                              {editingPo && (
+                                <button
+                                  type="button"
+                                  disabled={deletingAttachmentId === att.id}
+                                  onClick={() => void handleDeleteExistingNota(editingPo.id, att)}
+                                  className="p-0.5 rounded text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                  title="Hapus nota ini"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {formInvoiceFiles.length > 0 && (
+                      <div>
+                        <div className="text-[11px] font-bold text-amber-800 mb-1">
+                          Nota Baru yang Akan Diunggah Saat Simpan ({formInvoiceFiles.length} file):
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {formInvoiceFiles.map((f, fIdx) => (
+                            <span
+                              key={`${f.name}-${fIdx}`}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-semibold"
+                            >
+                              <span className="max-w-[200px] truncate">{f.name}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFormInvoiceFiles((prev) => prev.filter((_, i) => i !== fIdx))
+                                }
+                                className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                                title="Batal pilih file ini"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Info Split PO jika PO dibuat dari Requisition */}
               {sourceRequisitionForPo && (
@@ -3460,14 +3883,38 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
             </div>
 
             <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
-              <button
-                type="button"
-                disabled={isSubmittingForm}
-                onClick={() => setShowFormModal(false)}
-                className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
-              >
-                Batal
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isSubmittingForm}
+                  onClick={() => setShowFormModal(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
+                >
+                  Batal
+                </button>
+                {editingPo &&
+                  Number(editingPo.grn_posted_count || 0) === 0 &&
+                  editingPo.receiving_status !== 'DITERIMA_SEBAGIAN' &&
+                  editingPo.receiving_status !== 'DITERIMA_LENGKAP' &&
+                  editingPo.status !== 'CANCELLED' &&
+                  editingPo.status !== 'COMPLETED' && (
+                    <button
+                      type="button"
+                      disabled={isSubmittingForm || actionBusyId === editingPo.id}
+                      onClick={() => {
+                        const poRef = editingPo;
+                        setShowFormModal(false);
+                        setEditingPo(null);
+                        void handlePoStatusAction(poRef, 'CANCELLED');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-700 cursor-pointer"
+                      title="Batalkan seluruh Purchase Order ini"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Batalkan / Hapus PO</span>
+                    </button>
+                  )}
+              </div>
               <button
                 type="button"
                 disabled={isSubmittingForm}
@@ -3484,6 +3931,78 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                 ) : (
                   'Simpan & Terbitkan PO'
                 )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL PREVIEW LAMPIRAN NOTA / BON */}
+      {notaPreview && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs"
+          onClick={() => {
+            try {
+              URL.revokeObjectURL(notaPreview.objectUrl);
+            } catch {}
+            setNotaPreview(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div className="font-bold text-sm text-slate-900 truncate pr-4">
+                Lampiran Nota: {notaPreview.title}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    URL.revokeObjectURL(notaPreview.objectUrl);
+                  } catch {}
+                  setNotaPreview(null);
+                }}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-4 bg-slate-900/95 flex-1 overflow-auto flex items-center justify-center min-h-[320px]">
+              {notaPreview.mimeType.toLowerCase().includes('pdf') ? (
+                <iframe
+                  src={notaPreview.objectUrl}
+                  title={notaPreview.title}
+                  className="w-full h-[70vh] rounded bg-white"
+                />
+              ) : (
+                <img
+                  src={notaPreview.objectUrl}
+                  alt={notaPreview.title}
+                  className="max-h-[70vh] w-auto object-contain rounded-lg shadow-lg"
+                />
+              )}
+            </div>
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <a
+                href={notaPreview.objectUrl}
+                download={notaPreview.title}
+                className="px-4 py-1.5 rounded-xl bg-emerald-800 hover:bg-emerald-700 text-white text-xs font-bold"
+              >
+                Unduh Nota
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    URL.revokeObjectURL(notaPreview.objectUrl);
+                  } catch {}
+                  setNotaPreview(null);
+                }}
+                className="px-4 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                Tutup
               </button>
             </div>
           </div>
