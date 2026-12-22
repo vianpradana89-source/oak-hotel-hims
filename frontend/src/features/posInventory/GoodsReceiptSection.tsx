@@ -26,6 +26,7 @@ import {
 } from './posPurchaseOrderApi';
 import { fetchStockLocations } from './posInventoryApi';
 import type { StockLocation } from './posInventoryTypes';
+import { CopyCodeButton } from '../common/CopyCodeButton';
 
 interface Props {
   propertyId: number;
@@ -1563,14 +1564,17 @@ export default function GoodsReceiptSection({
                   return (
                     <tr key={grn.id} className="hover:bg-emerald-50/30 transition-colors">
                       <td className="py-3 px-4 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => void handleViewDetail(grn.id)}
-                          className="font-mono font-bold text-[#1b4332] hover:text-emerald-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 rounded px-1 -mx-1 cursor-pointer transition-colors text-left"
-                          title={`Lihat rincian ${grn.grn_number}`}
-                        >
-                          {grn.grn_number}
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleViewDetail(grn.id)}
+                            className="font-mono font-bold text-[#1b4332] hover:text-emerald-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 rounded px-1 -mx-1 cursor-pointer transition-colors text-left"
+                            title={`Lihat rincian ${grn.grn_number}`}
+                          >
+                            {grn.grn_number}
+                          </button>
+                          <CopyCodeButton value={grn.grn_number} />
+                        </div>
                       </td>
                       <td className="py-3 px-3 text-center whitespace-nowrap">
                         {isDraft && (
@@ -1594,12 +1598,14 @@ export default function GoodsReceiptSection({
                       <td className="py-3 px-4 text-gray-600 whitespace-nowrap">{formatDateOnly(grn.receipt_date)}</td>
                       <td className="py-3 px-4">
                         {grn.po_number ? (
-                          <span className="font-mono px-2 py-0.5 rounded bg-blue-50 text-blue-700 text-[11px] font-semibold border border-blue-200">
-                            PO: {grn.po_number}
+                          <span className="inline-flex items-center gap-1 font-mono px-2 py-0.5 rounded bg-blue-50 text-blue-700 text-[11px] font-semibold border border-blue-200">
+                            <span>PO: {grn.po_number}</span>
+                            <CopyCodeButton value={grn.po_number} iconClassName="w-3 h-3" />
                           </span>
                         ) : grn.transaction_number ? (
-                          <span className="font-mono px-2 py-0.5 rounded bg-purple-50 text-purple-700 text-[11px] font-semibold border border-purple-200">
-                            Faktur: {grn.transaction_number}
+                          <span className="inline-flex items-center gap-1 font-mono px-2 py-0.5 rounded bg-purple-50 text-purple-700 text-[11px] font-semibold border border-purple-200">
+                            <span>Faktur: {grn.transaction_number}</span>
+                            <CopyCodeButton value={grn.transaction_number} iconClassName="w-3 h-3" />
                           </span>
                         ) : (
                           <span className="text-gray-400 text-[11px] italic">Pembelian Langsung</span>

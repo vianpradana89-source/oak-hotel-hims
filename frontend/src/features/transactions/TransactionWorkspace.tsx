@@ -38,6 +38,7 @@ import { TransactionDetailDrawer } from './TransactionDetailDrawer';
 import { BookingSalesDetailDrawer } from './BookingSalesDetailDrawer';
 import { PurchaseTransactionEditor } from './PurchaseTransactionEditor';
 import { ExpenseTransactionEditor } from './ExpenseTransactionEditor';
+import { CopyCodeButton } from '../common/CopyCodeButton';
 import { IncomeTransactionEditor } from './IncomeTransactionEditor';
 import { VendorSupplierMasterPage } from '../vendors/VendorSupplierMasterPage';
 import { ProcurementPoSection } from './ProcurementPoSection';
@@ -1523,17 +1524,23 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
             <td className="py-2.5 px-3 whitespace-nowrap">
               {isPosSource ? (
                 <>
-                  <span
-                    className="font-mono font-semibold text-purple-900 bg-purple-50 px-2 py-0.5 rounded border border-purple-200 inline-block"
-                    title={posDisplayNo}
-                  >
-                    {posDisplayNo}
-                  </span>
+                  <div className="inline-flex items-center gap-1">
+                    <span
+                      className="font-mono font-semibold text-purple-900 bg-purple-50 px-2 py-0.5 rounded border border-purple-200 inline-block"
+                      title={posDisplayNo}
+                    >
+                      {posDisplayNo}
+                    </span>
+                    <CopyCodeButton value={posDisplayNo} />
+                  </div>
                   <div className="mt-0.5">{getSourceBadge(t.source_type)}</div>
                 </>
               ) : (
                 <>
-                  <span className="font-mono font-semibold text-slate-800">{t.transaction_no}</span>
+                  <div className="inline-flex items-center gap-1">
+                    <span className="font-mono font-semibold text-slate-800">{t.transaction_no}</span>
+                    <CopyCodeButton value={t.transaction_no} />
+                  </div>
                   {t.source_reference && (
                     <div className="text-[10px] font-mono text-slate-400">Ref: {t.source_reference}</div>
                   )}
@@ -1771,9 +1778,12 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
             </span>
           </td>
           <td className="py-2.5 px-3 max-w-[180px]">
-            <span className="font-mono font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 truncate block" title={group.bid}>
-              {group.bid}
-            </span>
+            <div className="flex items-center gap-1">
+              <span className="font-mono font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 truncate block" title={group.bid}>
+                {group.bid}
+              </span>
+              <CopyCodeButton value={group.bid} />
+            </div>
           </td>
           <td className="py-2.5 px-3 whitespace-nowrap">{renderStayTypeBadge(group.stay_type_label)}</td>
           <td className="py-2.5 px-3 whitespace-nowrap">
@@ -3143,7 +3153,10 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                           </div>
                         </td>
                         <td className="py-3 px-3 font-mono font-semibold text-slate-600 whitespace-nowrap">
-                          <span className="line-through">{t.transaction_no}</span>
+                          <div className="inline-flex items-center gap-1">
+                            <span className="line-through">{t.transaction_no}</span>
+                            <CopyCodeButton value={t.transaction_no} />
+                          </div>
                         </td>
                         <td className="py-3 px-3 font-semibold text-slate-700 truncate max-w-[150px]">
                           <div>{party}</div>
@@ -3227,7 +3240,7 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                             </div>
                           </td>
                         <td className="py-3 px-2.5 font-mono font-semibold text-slate-800 whitespace-nowrap">
-                          <div>
+                          <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
                               onClick={(e) => {
@@ -3239,10 +3252,12 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                             >
                               {t.transaction_no}
                             </button>
+                            <CopyCodeButton value={t.transaction_no} />
                           </div>
                           {(t.po_number_snapshot || t.po_id) && (
-                            <div className="text-[10px] font-bold text-emerald-700">
-                              PO: {t.po_number_snapshot || `#${t.po_id}`}
+                            <div className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 mt-0.5">
+                              <span>PO: {t.po_number_snapshot || `#${t.po_id}`}</span>
+                              {t.po_number_snapshot && <CopyCodeButton value={t.po_number_snapshot} iconClassName="w-3 h-3" />}
                             </div>
                           )}
                           {t.has_po_variance && (
@@ -3630,7 +3645,10 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                               </div>
                             </td>
                             <td className="py-3 px-3 font-mono font-semibold text-slate-800 whitespace-nowrap">
-                              {t.transaction_no}
+                              <div className="inline-flex items-center gap-1">
+                                <span>{t.transaction_no}</span>
+                                <CopyCodeButton value={t.transaction_no} />
+                              </div>
                             </td>
                             <td className="py-3 px-3 font-semibold text-slate-800 truncate max-w-[150px]">
                               <div>{party}</div>
@@ -3990,7 +4008,10 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                           </div>
                         </td>
                         <td className="py-3 px-3 font-mono font-semibold text-slate-800 whitespace-nowrap">
-                          {t.transaction_no}
+                          <div className="inline-flex items-center gap-1">
+                            <span>{t.transaction_no}</span>
+                            <CopyCodeButton value={t.transaction_no} />
+                          </div>
                         </td>
                         <td className="py-3 px-3 font-semibold text-slate-800 truncate max-w-[150px]">
                           <div>{party}</div>
@@ -4065,9 +4086,12 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                           <div className="text-[10px] text-slate-400" title={periodListHint}>Aktivitas Periode</div>
                         </td>
                          <td className="py-3 px-3 max-w-[180px]">
-                           <span className="font-mono font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 truncate block" title={group.bid}>
-                             {group.bid}
-                           </span>
+                           <div className="flex items-center gap-1">
+                             <span className="font-mono font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 truncate block" title={group.bid}>
+                               {group.bid}
+                             </span>
+                             <CopyCodeButton value={group.bid} />
+                           </div>
                          </td>
                         <td className="py-3 px-3 whitespace-nowrap">
                           <span className="inline-flex items-center text-[9px] font-bold px-1.5 py-0.5 rounded border bg-emerald-50 text-emerald-700 border-emerald-200">
@@ -4148,7 +4172,10 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
                         </div>
                       </td>
                       <td className="py-3 px-3 font-mono font-semibold text-slate-800 whitespace-nowrap">
-                        {getPosTransactionDisplayNo(t)}
+                        <div className="inline-flex items-center gap-1">
+                          <span>{getPosTransactionDisplayNo(t)}</span>
+                          <CopyCodeButton value={getPosTransactionDisplayNo(t)} />
+                        </div>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         <span

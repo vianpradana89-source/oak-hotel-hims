@@ -875,8 +875,63 @@ export async function ensurePosOrderProjectedAndSettled(
       return;
     }
     const orderRow = orderRes.rows[0];
+    const orderStatusUpper = String(orderRow.status || '').toUpperCase();
+    if (orderStatusUpper === 'VOIDED' || orderStatusUpper === 'CANCELLED') {
+      await client.query('ROLLBACK');
+      return;
+    }
     const orderAmount = Math.round(Number(orderRow.total_amount ?? 0));
     const orderDiscount = Math.round(Number(orderRow.discount_amount ?? 0));
+
+    // Look up DOKU payment transaction if any for accurate payment method & reference
+    const dokuTxRes = await client.query(
+      `SELECT invoice_number, pos_payment_method, payment_channel
+         FROM doku_payment_transactions
+        WHERE property_id = $1 AND pos_order_id = $2
+        ORDER BY id DESC
+        LIMIT 1`,
+      [propertyId, posOrderId]
+    );
+    const dokuRow = dokuTxRes.rows[0] || null;
+    const dokuMethod = dokuRow
+      ? mapDokuChannelToPosMethod(dokuRow.pos_payment_method || dokuRow.payment_channel).posMethod
+      : null;
+
+    // Reconcile pos_orders snapshot if items exist and service/tax snapshot differs from total_amount
+    const itemsAgg = await client.query(
+      `SELECT COALESCE(SUM(quantity * unit_price), 0)::numeric AS items_gross,
+              COALESCE(SUM(COALESCE(discount_amount, 0)), 0)::numeric AS items_discount,
+              COUNT(*)::int AS items_count
+         FROM pos_order_items
+        WHERE order_id = $1`,
+      [posOrderId]
+    );
+    const itemsCount = Number(itemsAgg.rows[0]?.items_count ?? 0);
+    const itemsGross = Math.round(Number(itemsAgg.rows[0]?.items_gross ?? 0));
+    const itemsDiscount = Math.round(Number(itemsAgg.rows[0]?.items_discount ?? 0));
+    const storedService = Math.round(Number(orderRow.service_amount ?? 0));
+    const storedTax = Math.round(Number(orderRow.tax_amount ?? 0));
+    if (itemsCount > 0) {
+      const totalDiscount = itemsDiscount + orderDiscount;
+      const lhs = itemsGross - totalDiscount + storedService + storedTax;
+      if (lhs !== orderAmount && orderAmount >= itemsGross - totalDiscount) {
+        const diff = orderAmount - (itemsGross - totalDiscount);
+        await client.query(
+          `UPDATE pos_orders
+              SET tax_amount = $1,
+                  service_amount = 0
+            WHERE id = $2 AND property_id = $3`,
+          [diff, posOrderId, propertyId]
+        );
+      } else if (lhs !== orderAmount && itemsGross - totalDiscount + storedService + storedTax > 0) {
+        await client.query(
+          `UPDATE pos_orders
+              SET total_amount = $1
+            WHERE id = $2 AND property_id = $3`,
+          [lhs, posOrderId, propertyId]
+        );
+      }
+    }
 
     // Check if an active SALE transaction already exists for this order
     const existingTx = await client.query(
@@ -893,7 +948,10 @@ export async function ensurePosOrderProjectedAndSettled(
       [propertyId, String(posOrderId), String(orderRow.order_number || '')]
     );
 
-    const resolvedMethod = String(params.paymentMethod || existingTx.rows[0]?.payment_method || 'CASH').toUpperCase();
+    const explicitMethod = params.paymentMethod && params.paymentMethod !== 'CASH' ? params.paymentMethod : null;
+    const resolvedMethod = String(
+      explicitMethod || dokuMethod || existingTx.rows[0]?.payment_method || params.paymentMethod || 'CASH'
+    ).toUpperCase();
     let txId: number | null = existingTx.rows[0]?.id ? Number(existingTx.rows[0].id) : null;
     let txNo: string | null = existingTx.rows[0]?.transaction_no || null;
 
@@ -917,7 +975,7 @@ export async function ensurePosOrderProjectedAndSettled(
         [propertyId, posOrderId]
       );
       if ((existingSettlement.rowCount ?? 0) === 0) {
-        const refStr = params.referenceLabel || `POS-${String(posOrderId).padStart(6, '0')}`;
+        const refStr = params.referenceLabel || dokuRow?.invoice_number || `POS-${String(posOrderId).padStart(6, '0')}`;
         await client.query(
           `INSERT INTO pos_settlements (
              property_id, pos_order_id, transaction_id, amount,

@@ -7286,11 +7286,13 @@ app.get('/api/pos/orders', async (req, res) => {
             AND NOT EXISTS (
               SELECT 1 FROM transactions t
                WHERE t.property_id = po.property_id
+                 AND t.deleted_at IS NULL
+                 AND UPPER(COALESCE(t.transaction_status, 'POSTED')) NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
                  AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS')
                  AND (t.source_id = po.id::text OR t.source_reference = po.order_number)
             )
           ORDER BY po.id DESC
-          LIMIT 20`,
+          LIMIT 50`,
         [propertyId]
       );
       for (const mRow of missingTxOrders.rows) {

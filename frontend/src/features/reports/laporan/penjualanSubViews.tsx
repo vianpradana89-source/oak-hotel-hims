@@ -24,6 +24,7 @@ import type {
   PosItemSaleRow,
   RoomSaleRow,
 } from './laporanTypes';
+import { CopyCodeButton } from '../../common/CopyCodeButton';
 
 // ============================================================================
 // 1. Excel-Style Column Header Filter & Sort Popover (Gambar 5)
@@ -492,8 +493,9 @@ export const BuktiBayarModal: React.FC<{
             <div className="text-xs font-bold uppercase tracking-wider text-emerald-800">
               Bukti Pembayaran
             </div>
-            <div className="text-sm font-extrabold text-slate-900 mt-0.5 font-mono">
-              {info.bookingOrOrderNo} — {info.customerName}
+            <div className="flex items-center gap-1.5 text-sm font-extrabold text-slate-900 mt-0.5 font-mono">
+              <span>{info.bookingOrOrderNo} — {info.customerName}</span>
+              <CopyCodeButton value={info.bookingOrOrderNo} />
             </div>
           </div>
           <button
@@ -1138,7 +1140,10 @@ export const SubViewSumberTransaksi: React.FC<{
                 pageSlice.map((row) => (
                   <tr key={row.key} className="hover:bg-slate-50/80">
                     <td className="py-2.5 px-3.5 font-mono text-[11px] font-semibold text-slate-800">
-                      {row.bid}
+                      <div className="inline-flex items-center gap-1">
+                        <span>{row.bid}</span>
+                        <CopyCodeButton value={row.bid} />
+                      </div>
                     </td>
                     <td className="py-2.5 px-3.5 text-slate-600">{row.date}</td>
                     <td className="py-2.5 px-3.5">
@@ -1443,9 +1448,12 @@ export const SubViewDibatalkan: React.FC<{ cancelled: CancelledBookingRow[] }> =
                           </span>
                         )}
                       </div>
-                      <div className="text-[11px] text-slate-500 font-mono">
-                        {c.booking_code} • {c.room_number} {c.room_type_name} • Check-in:{' '}
-                        {c.check_in} ({c.nights} malam)
+                      <div className="flex items-center gap-1 text-[11px] text-slate-500 font-mono">
+                        <span>{c.booking_code}</span>
+                        <CopyCodeButton value={c.booking_code} iconClassName="w-3 h-3" />
+                        <span>
+                          • {c.room_number} {c.room_type_name} • Check-in: {c.check_in} ({c.nights} malam)
+                        </span>
                       </div>
                       {c.cancel_reason && (
                         <div className="text-[11px] text-slate-600">
@@ -2015,7 +2023,10 @@ export const SubViewTipePelanggan: React.FC<{
                   {pagedDetail.map((r) => (
                     <tr key={r.id} className="hover:bg-slate-50/80">
                       <td className="py-2.5 px-3.5 font-mono text-[11px] font-semibold text-blue-700">
-                        {r.bid}
+                        <div className="inline-flex items-center gap-1">
+                          <span>{r.bid}</span>
+                          <CopyCodeButton value={r.bid} />
+                        </div>
                       </td>
                       <td className="py-2.5 px-3.5 text-slate-600">{r.date}</td>
                       <td className="py-2.5 px-3.5 font-semibold text-slate-800">{r.customer}</td>
@@ -2220,7 +2231,10 @@ export const SubViewLaporanPpn: React.FC<{ data: AnalyticsHubData }> = ({ data }
                   {pagedPpnRows.map((r) => (
                     <tr key={r.key} className="hover:bg-slate-50/80">
                       <td className="py-2.5 px-3.5 font-mono text-[11px] font-semibold text-blue-700">
-                        {r.bid}
+                        <div className="inline-flex items-center gap-1">
+                          <span>{r.bid}</span>
+                          <CopyCodeButton value={r.bid} />
+                        </div>
                       </td>
                       <td className="py-2.5 px-3.5 text-slate-600">{r.date}</td>
                       <td className="py-2.5 px-3.5 font-medium text-slate-800">{r.customer}</td>
@@ -2734,7 +2748,10 @@ export const SubViewOvernightVsDayUse: React.FC<{
                     return (
                       <tr key={r.reservation_id} className="hover:bg-slate-50/80">
                         <td className="py-2.5 px-3 font-mono text-[11px] font-semibold text-blue-700 whitespace-nowrap">
-                          {r.booking_code}
+                          <div className="inline-flex items-center gap-1">
+                            <span>{r.booking_code}</span>
+                            <CopyCodeButton value={r.booking_code} />
+                          </div>
                         </td>
                         <td className="py-2.5 px-3 text-center whitespace-nowrap">
                           <span

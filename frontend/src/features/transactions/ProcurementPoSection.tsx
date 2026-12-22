@@ -26,6 +26,8 @@ import { fetchStockLocations } from '../posInventory/posInventoryApi';
 import type { StockLocation } from '../posInventory/posInventoryTypes';
 import { uploadTransactionAttachmentApi, deleteTransactionAttachmentApi } from './transactionClient';
 import { buildTransactionAttachmentFilePath, fetchAuthenticatedBlobObjectUrl } from '../common/securePrivateMedia';
+import { AttachmentMiniThumb } from '../common/AttachmentMiniThumb';
+import { CopyCodeButton } from '../common/CopyCodeButton';
 import { authenticatedFetch } from '../../lib/authenticatedFetch';
 import { PaymentVoucherWorkspace } from './PaymentVoucherWorkspace';
 import {
@@ -49,7 +51,6 @@ import {
   Calendar,
   Paperclip,
   Trash2,
-  Eye,
 } from 'lucide-react';
 
 interface ProcurementPoSectionProps {
@@ -211,6 +212,12 @@ function renderDestinationBadge(dest?: string | null) {
       <span>{badge.label}</span>
     </span>
   );
+}
+
+function isPaymentProofAttachment(att: any): boolean {
+  const purpose = String(att?.attachment_purpose || '').toUpperCase();
+  const uploadedBy = String(att?.uploaded_by || '').trim();
+  return purpose === 'PAYMENT_PROOF' || uploadedBy === 'Akuntansi';
 }
 
 export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
@@ -1780,6 +1787,7 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                             REQUEST
                           </span>
                           <span className="font-mono font-bold text-teal-900">{reqRow.req_number}</span>
+                          <CopyCodeButton value={reqRow.req_number} />
                         </div>
                         <div className="text-xs text-slate-600 font-medium mt-1 flex items-center gap-1 flex-wrap">
                           <span>Tgl:</span>
@@ -1918,8 +1926,9 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                             </div>
                             <div className="flex flex-wrap items-center justify-center gap-1">
                               {(reqRow.linked_pos || (reqRow.linked_po_number ? [{ id: reqRow.linked_po_id!, po_number: reqRow.linked_po_number, status: 'ORDERED' }] : [])).map((lp) => (
-                                <span key={lp.id} className="font-mono text-[9px] px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold">
-                                  #{lp.po_number}
+                                <span key={lp.id} className="inline-flex items-center gap-0.5 font-mono text-[9px] px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold">
+                                  <span>#{lp.po_number}</span>
+                                  <CopyCodeButton value={lp.po_number} iconClassName="w-2.5 h-2.5" />
                                 </span>
                               ))}
                             </div>
@@ -2075,6 +2084,7 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                           >
                             {po.po_number}
                           </button>
+                          <CopyCodeButton value={po.po_number} />
                         </div>
                         <div className="text-xs text-slate-600 font-medium mt-1 flex items-center gap-1 flex-wrap">
                           <span>Tgl:</span>
@@ -2851,64 +2861,75 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
 
               {/* Daftar Nota Baru yang Akan Diunggah & Riwayat Multi-Nota PO di Modal Receiving */}
               {(() => {
-                const existingAtts = (receivingPo.linked_invoices || []).flatMap(
+                const allAtts = (receivingPo.linked_invoices || []).flatMap(
                   (inv: any) => (Array.isArray(inv.attachments) ? inv.attachments : [])
                 );
-                if (receiveInvoiceFiles.length === 0 && existingAtts.length === 0) return null;
+                const notaAtts = allAtts.filter((att: any) => !isPaymentProofAttachment(att));
+                const proofAtts = allAtts.filter((att: any) => isPaymentProofAttachment(att));
+                if (receiveInvoiceFiles.length === 0 && notaAtts.length === 0 && proofAtts.length === 0) return null;
                 return (
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                    {existingAtts.length > 0 && (
-                      <div>
-                        <div className="text-[11px] font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-start gap-6">
+                    {(notaAtts.length > 0 || receiveInvoiceFiles.length > 0) && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
                           <Paperclip className="w-3.5 h-3.5 text-emerald-700" />
-                          <span>Nota / Bon yang Sudah Terunggah di PO Ini ({existingAtts.length} file):</span>
+                          <span>Multi-Nota / Bon Barang ({notaAtts.length + receiveInvoiceFiles.length}):</span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {existingAtts.map((att: any, idx: number) => (
-                            <div
+                        <div className="flex flex-wrap items-center gap-2">
+                          {notaAtts.map((att: any, idx: number) => (
+                            <AttachmentMiniThumb
                               key={att.id}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] shadow-2xs"
-                            >
-                              <span className="font-bold text-emerald-800">Nota #{idx + 1}:</span>
-                              <span className="text-slate-700 max-w-[160px] truncate" title={att.original_name || att.file_name}>
-                                {att.original_name || att.file_name}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={notaPreviewLoadingId === att.id}
-                                onClick={() => void handleOpenNotaPreview(att)}
-                                className="px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-[10px] cursor-pointer"
-                              >
-                                {notaPreviewLoadingId === att.id ? '...' : 'Lihat'}
-                              </button>
-                            </div>
+                              filePath={buildTransactionAttachmentFilePath(att.transaction_id, att.id, propertyId)}
+                              mimeType={att.mime_type}
+                              badgeLabel={`Nota #${idx + 1}`}
+                              variant="emerald"
+                              busy={notaPreviewLoadingId === att.id}
+                              onClick={() => void handleOpenNotaPreview(att)}
+                              title={`Klik untuk lihat Nota #${idx + 1}`}
+                            />
+                          ))}
+                          {receiveInvoiceFiles.map((f, fIdx) => (
+                            <AttachmentMiniThumb
+                              key={`new-${f.name}-${fIdx}`}
+                              localFile={f}
+                              mimeType={f.type}
+                              badgeLabel={`Baru #${fIdx + 1}`}
+                              variant="amber"
+                              onClick={() => {
+                                const objUrl = URL.createObjectURL(f);
+                                setNotaPreview({
+                                  title: `Nota Baru #${fIdx + 1}`,
+                                  objectUrl: objUrl,
+                                  mimeType: f.type || 'image/jpeg',
+                                });
+                              }}
+                              onRemove={() =>
+                                setReceiveInvoiceFiles((prev) => prev.filter((_, i) => i !== fIdx))
+                              }
+                              title={`Nota Baru #${fIdx + 1} (Siap Diunggah)`}
+                            />
                           ))}
                         </div>
                       </div>
                     )}
-                    {receiveInvoiceFiles.length > 0 && (
-                      <div>
-                        <div className="text-[11px] font-bold text-amber-800 mb-1">
-                          Nota Baru Kedatangan Ini (Siap Diunggah: {receiveInvoiceFiles.length} file):
+                    {proofAtts.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
+                          <CreditCard className="w-3.5 h-3.5 text-blue-700" />
+                          <span>Bukti Bayar ({proofAtts.length}):</span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {receiveInvoiceFiles.map((f, fIdx) => (
-                            <span
-                              key={`${f.name}-${fIdx}`}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-semibold"
-                            >
-                              <span className="max-w-[180px] truncate">{f.name}</span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setReceiveInvoiceFiles((prev) => prev.filter((_, i) => i !== fIdx))
-                                }
-                                className="text-rose-600 hover:text-rose-800 cursor-pointer"
-                                title="Batal lampirkan file ini"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {proofAtts.map((att: any, idx: number) => (
+                            <AttachmentMiniThumb
+                              key={att.id}
+                              filePath={buildTransactionAttachmentFilePath(att.transaction_id, att.id, propertyId)}
+                              mimeType={att.mime_type}
+                              badgeLabel={proofAtts.length > 1 ? `Bukti #${idx + 1}` : 'Bukti Bayar'}
+                              variant="blue"
+                              busy={notaPreviewLoadingId === att.id}
+                              onClick={() => void handleOpenNotaPreview(att)}
+                              title="Klik untuk lihat Bukti Bayar"
+                            />
                           ))}
                         </div>
                       </div>
@@ -3055,7 +3076,10 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                     {assets.map((a) => (
                       <tr key={a.id}>
                         <td className="py-2 px-3 font-mono font-bold text-slate-800">
-                          <div>{a.asset_code}</div>
+                          <div className="flex items-center gap-1">
+                            <span>{a.asset_code}</span>
+                            <CopyCodeButton value={a.asset_code} />
+                          </div>
                           <div className="text-[10px] font-normal text-slate-400">{formatDateId(a.received_date)}</div>
                         </td>
                         <td className="py-2 px-3 font-semibold text-slate-900">{a.asset_name}</td>
@@ -3093,6 +3117,7 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                   <span className="font-mono text-base font-bold text-slate-900">
                     {selectedPo.po_number}
                   </span>
+                  <CopyCodeButton value={selectedPo.po_number} />
                   {renderPoApprovalBadge(selectedPo)}
                   {renderPoReceivingBadge(selectedPo)}
                   {renderPoPaymentSettlementBadge(selectedPo)}
@@ -3265,7 +3290,12 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                     <tbody className="divide-y divide-slate-100">
                       {selectedPo.linked_invoices.map((inv: any) => (
                         <tr key={inv.id}>
-                          <td className="py-2 px-3 font-mono font-bold text-emerald-800">{inv.transaction_no}</td>
+                          <td className="py-2 px-3 font-mono font-bold text-emerald-800">
+                            <span className="inline-flex items-center gap-1">
+                              <span>{inv.transaction_no}</span>
+                              <CopyCodeButton value={inv.transaction_no} />
+                            </span>
+                          </td>
                           <td className="py-2 px-3">{formatDateId(inv.transaction_date)}</td>
                           <td className="py-2 px-3 text-right font-mono font-semibold">
                             {formatIDR(inv.net_amount ?? inv.total_amount ?? 0)}
@@ -3290,44 +3320,57 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                     const detailAtts = (selectedPo.linked_invoices || []).flatMap(
                       (inv: any) => (Array.isArray(inv.attachments) ? inv.attachments : [])
                     );
-                    if (detailAtts.length === 0) return null;
+                    const notaAtts = detailAtts.filter((att: any) => !isPaymentProofAttachment(att));
+                    const proofAtts = detailAtts.filter((att: any) => isPaymentProofAttachment(att));
+                    if (notaAtts.length === 0 && proofAtts.length === 0) return null;
                     return (
-                      <div className="px-4 py-3 bg-slate-50/70 border-t border-slate-200">
-                        <div className="text-[11px] font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
-                          <Paperclip className="w-3.5 h-3.5 text-emerald-700" />
-                          <span>Lampiran Multi-Nota / Bon ({detailAtts.length} file):</span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {detailAtts.map((att: any, idx: number) => (
-                            <div
-                              key={att.id}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] shadow-2xs"
-                            >
-                              <span className="font-bold text-emerald-800">Nota #{idx + 1}:</span>
-                              <span className="text-slate-700 max-w-[180px] truncate" title={att.original_name || att.file_name}>
-                                {att.original_name || att.file_name}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={notaPreviewLoadingId === att.id}
-                                onClick={() => void handleOpenNotaPreview(att)}
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-[10px] cursor-pointer"
-                              >
-                                <Eye className="w-3 h-3" />
-                                <span>{notaPreviewLoadingId === att.id ? '...' : 'Lihat'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={deletingAttachmentId === att.id}
-                                onClick={() => void handleDeleteExistingNota(selectedPo.id, att)}
-                                className="p-0.5 rounded text-rose-600 hover:bg-rose-50 cursor-pointer"
-                                title="Hapus nota ini"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
+                      <div className="px-4 py-3 bg-slate-50/70 border-t border-slate-200 flex flex-wrap items-start gap-6">
+                        {notaAtts.length > 0 && (
+                          <div>
+                            <div className="text-[11px] font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                              <Paperclip className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>Multi-Nota / Bon Barang ({notaAtts.length}):</span>
                             </div>
-                          ))}
-                        </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {notaAtts.map((att: any, idx: number) => (
+                                <AttachmentMiniThumb
+                                  key={att.id}
+                                  filePath={buildTransactionAttachmentFilePath(att.transaction_id, att.id, propertyId)}
+                                  mimeType={att.mime_type}
+                                  badgeLabel={`Nota #${idx + 1}`}
+                                  variant="emerald"
+                                  busy={notaPreviewLoadingId === att.id}
+                                  onClick={() => void handleOpenNotaPreview(att)}
+                                  onRemove={() => void handleDeleteExistingNota(selectedPo.id, att)}
+                                  removeDisabled={deletingAttachmentId === att.id}
+                                  title={`Klik untuk lihat Nota #${idx + 1}`}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {proofAtts.length > 0 && (
+                          <div>
+                            <div className="text-[11px] font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                              <CreditCard className="w-3.5 h-3.5 text-blue-700" />
+                              <span>Bukti Bayar ({proofAtts.length}):</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {proofAtts.map((att: any, idx: number) => (
+                                <AttachmentMiniThumb
+                                  key={att.id}
+                                  filePath={buildTransactionAttachmentFilePath(att.transaction_id, att.id, propertyId)}
+                                  mimeType={att.mime_type}
+                                  badgeLabel={proofAtts.length > 1 ? `Bukti #${idx + 1}` : 'Bukti Bayar'}
+                                  variant="blue"
+                                  busy={notaPreviewLoadingId === att.id}
+                                  onClick={() => void handleOpenNotaPreview(att)}
+                                  title="Klik untuk lihat Bukti Bayar"
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })()}
@@ -3344,12 +3387,15 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
           <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-6xl h-[90vh] max-h-[92vh] flex flex-col overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-bold text-slate-900">
-                  {editingPo
-                    ? `Edit / Revisi Purchase Order #${editingPo.po_number}`
-                    : sourceRequisitionForPo
-                    ? `Terbitkan PO dari Permintaan #${sourceRequisitionForPo.req_number} (${sourceRequisitionForPo.department})`
-                    : 'Buat Purchase Order (PO) / Pembelian Langsung'}
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                  <span>
+                    {editingPo
+                      ? `Edit / Revisi Purchase Order #${editingPo.po_number}`
+                      : sourceRequisitionForPo
+                      ? `Terbitkan PO dari Permintaan #${sourceRequisitionForPo.req_number} (${sourceRequisitionForPo.department})`
+                      : 'Buat Purchase Order (PO) / Pembelian Langsung'}
+                  </span>
+                  {editingPo && <CopyCodeButton value={editingPo.po_number} />}
                 </h3>
               </div>
               <button
@@ -3507,79 +3553,83 @@ export const ProcurementPoSection: React.FC<ProcurementPoSectionProps> = ({
                 </div>
               </div>
 
-              {/* Galeri Multi-Nota (Nota yang sudah terunggah + Nota baru yang dipilih) */}
+              {/* Galeri Multi-Nota & Bukti Bayar Terpisah (Mini-Thumbnail Ringkas) */}
               {(() => {
-                const existingAtts = (editingPo?.linked_invoices || []).flatMap(
+                const allAtts = (editingPo?.linked_invoices || []).flatMap(
                   (inv: any) => (Array.isArray(inv.attachments) ? inv.attachments : [])
                 );
-                if (existingAtts.length === 0 && formInvoiceFiles.length === 0) return null;
+                const notaAtts = allAtts.filter((att: any) => !isPaymentProofAttachment(att));
+                const proofAtts = allAtts.filter((att: any) => isPaymentProofAttachment(att));
+                if (notaAtts.length === 0 && proofAtts.length === 0 && formInvoiceFiles.length === 0) return null;
                 return (
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                    {existingAtts.length > 0 && (
-                      <div>
-                        <div className="text-[11px] font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-start gap-6">
+                    {(notaAtts.length > 0 || formInvoiceFiles.length > 0) && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
                           <Paperclip className="w-3.5 h-3.5 text-emerald-700" />
-                          <span>Daftar Nota / Bon Tersimpan pada PO Ini ({existingAtts.length} nota):</span>
+                          <span>Multi-Nota / Bon Barang ({notaAtts.length + formInvoiceFiles.length}):</span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {existingAtts.map((att: any, idx: number) => (
-                            <div
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          {notaAtts.map((att: any, idx: number) => (
+                            <AttachmentMiniThumb
                               key={att.id}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] shadow-2xs"
-                            >
-                              <span className="font-bold text-emerald-800">Nota #{idx + 1}:</span>
-                              <span className="text-slate-700 max-w-[180px] truncate" title={att.original_name || att.file_name}>
-                                {att.original_name || att.file_name}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={notaPreviewLoadingId === att.id}
-                                onClick={() => void handleOpenNotaPreview(att)}
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-[10px] cursor-pointer"
-                                title="Lihat foto/PDF nota"
-                              >
-                                <Eye className="w-3 h-3" />
-                                <span>{notaPreviewLoadingId === att.id ? '...' : 'Lihat'}</span>
-                              </button>
-                              {editingPo && (
-                                <button
-                                  type="button"
-                                  disabled={deletingAttachmentId === att.id}
-                                  onClick={() => void handleDeleteExistingNota(editingPo.id, att)}
-                                  className="p-0.5 rounded text-rose-600 hover:bg-rose-50 cursor-pointer"
-                                  title="Hapus nota ini"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                </button>
-                              )}
-                            </div>
+                              filePath={buildTransactionAttachmentFilePath(att.transaction_id, att.id, propertyId)}
+                              mimeType={att.mime_type}
+                              badgeLabel={`Nota #${idx + 1}`}
+                              variant="emerald"
+                              busy={notaPreviewLoadingId === att.id}
+                              onClick={() => void handleOpenNotaPreview(att)}
+                              onRemove={
+                                editingPo
+                                  ? () => void handleDeleteExistingNota(editingPo.id, att)
+                                  : undefined
+                              }
+                              removeDisabled={deletingAttachmentId === att.id}
+                              title={`Klik untuk memperbesar Nota #${idx + 1}`}
+                            />
+                          ))}
+                          {formInvoiceFiles.map((f, fIdx) => (
+                            <AttachmentMiniThumb
+                              key={`new-form-${f.name}-${fIdx}`}
+                              localFile={f}
+                              mimeType={f.type}
+                              badgeLabel={`Baru #${fIdx + 1}`}
+                              variant="amber"
+                              onClick={() => {
+                                const objUrl = URL.createObjectURL(f);
+                                setNotaPreview({
+                                  title: `Nota Baru #${fIdx + 1}`,
+                                  objectUrl: objUrl,
+                                  mimeType: f.type || 'image/jpeg',
+                                });
+                              }}
+                              onRemove={() =>
+                                setFormInvoiceFiles((prev) => prev.filter((_, i) => i !== fIdx))
+                              }
+                              title={`Nota Baru #${fIdx + 1} (Akan diunggah saat simpan)`}
+                            />
                           ))}
                         </div>
                       </div>
                     )}
-                    {formInvoiceFiles.length > 0 && (
-                      <div>
-                        <div className="text-[11px] font-bold text-amber-800 mb-1">
-                          Nota Baru yang Akan Diunggah Saat Simpan ({formInvoiceFiles.length} file):
+                    {proofAtts.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
+                          <CreditCard className="w-3.5 h-3.5 text-blue-700" />
+                          <span>Bukti Bayar Voucher ({proofAtts.length}):</span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {formInvoiceFiles.map((f, fIdx) => (
-                            <span
-                              key={`${f.name}-${fIdx}`}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-semibold"
-                            >
-                              <span className="max-w-[200px] truncate">{f.name}</span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setFormInvoiceFiles((prev) => prev.filter((_, i) => i !== fIdx))
-                                }
-                                className="text-rose-600 hover:text-rose-800 cursor-pointer"
-                                title="Batal pilih file ini"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </span>
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          {proofAtts.map((att: any, idx: number) => (
+                            <AttachmentMiniThumb
+                              key={att.id}
+                              filePath={buildTransactionAttachmentFilePath(att.transaction_id, att.id, propertyId)}
+                              mimeType={att.mime_type}
+                              badgeLabel={proofAtts.length > 1 ? `Bukti #${idx + 1}` : 'Bukti Bayar'}
+                              variant="blue"
+                              busy={notaPreviewLoadingId === att.id}
+                              onClick={() => void handleOpenNotaPreview(att)}
+                              title="Klik untuk memperbesar Bukti Bayar"
+                            />
                           ))}
                         </div>
                       </div>

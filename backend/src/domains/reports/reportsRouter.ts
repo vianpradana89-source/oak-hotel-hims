@@ -805,11 +805,13 @@ export function createReportsRouter(pool: Pool): Router {
               AND NOT EXISTS (
                 SELECT 1 FROM transactions t
                  WHERE t.property_id = po.property_id
+                   AND t.deleted_at IS NULL
+                   AND UPPER(COALESCE(t.transaction_status, 'POSTED')) NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
                    AND UPPER(COALESCE(t.source_type, '')) IN ('POS_ORDER', 'POS')
                    AND (t.source_id = po.id::text OR t.source_reference = po.order_number)
               )
             ORDER BY po.id DESC
-            LIMIT 20`,
+            LIMIT 50`,
           [propertyId]
         );
         for (const mRow of missingTxOrders.rows) {
@@ -1033,7 +1035,7 @@ export function createReportsRouter(pool: Pool): Router {
         `
         SELECT * FROM (
           SELECT
-            poi.id AS order_item_id,
+            COALESCE(poi.id, po.id * 1000000)::bigint AS order_item_id,
             po.id AS order_id,
             CASE
               WHEN NULLIF(BTRIM(b.bid), '') IS NOT NULL
@@ -1044,22 +1046,28 @@ export function createReportsRouter(pool: Pool): Router {
             to_char(COALESCE(t.created_at, (po.created_at AT TIME ZONE 'UTC')) AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI') AS tx_datetime,
             COALESCE(NULLIF(BTRIM(po.guest_name), ''), NULLIF(BTRIM(t.guest_name_snapshot), ''), NULLIF(BTRIM(t.party_name), ''), NULLIF(BTRIM(r.guest_name), ''), 'Walk-In POS') AS customer_name,
             COALESCE(rm.room_number, t.room_number_snapshot, po.table_number, '-') AS room_or_table,
-            COALESCE(NULLIF(BTRIM(pmi.name), ''), 'Item POS') AS item_name,
-            COALESCE(NULLIF(BTRIM(pmi.item_code), ''), '') AS item_code,
+            COALESCE(NULLIF(BTRIM(pmi.name), ''), NULLIF(BTRIM(poi.item_name_snapshot), ''), 'Pesanan POS / In-Room Dining') AS item_name,
+            COALESCE(NULLIF(BTRIM(pmi.item_code), ''), NULLIF(BTRIM(poi.item_code_snapshot), ''), '') AS item_code,
             COALESCE(pmc.name, 'F&B / POS') AS category_name,
             COALESCE(poi.quantity, 1)::numeric(12,3) AS quantity,
-            COALESCE(poi.unit_price, 0)::numeric(14,2) AS unit_price,
+            COALESCE(
+              poi.unit_price,
+              GREATEST(0, COALESCE(po.total_amount, 0) - COALESCE(po.service_amount, 0) - COALESCE(po.tax_amount, 0) + COALESCE(po.discount_amount, 0))
+            )::numeric(14,2) AS unit_price,
             CASE
-              WHEN ROW_NUMBER() OVER (PARTITION BY po.id ORDER BY poi.id ASC) = 1
-              THEN COALESCE(t.discount_amount, 0)
+              WHEN ROW_NUMBER() OVER (PARTITION BY po.id ORDER BY poi.id ASC NULLS LAST) = 1
+              THEN COALESCE(t.discount_amount, po.discount_amount, 0)
               ELSE 0
             END::numeric(14,2) AS discount_amount,
             GREATEST(
               0,
-              (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0))
+              COALESCE(
+                poi.quantity * poi.unit_price,
+                GREATEST(0, COALESCE(po.total_amount, 0) - COALESCE(po.service_amount, 0) - COALESCE(po.tax_amount, 0) + COALESCE(po.discount_amount, 0))
+              )
               - CASE
-                  WHEN ROW_NUMBER() OVER (PARTITION BY po.id ORDER BY poi.id ASC) = 1
-                  THEN COALESCE(t.discount_amount, 0)
+                  WHEN ROW_NUMBER() OVER (PARTITION BY po.id ORDER BY poi.id ASC NULLS LAST) = 1
+                  THEN COALESCE(t.discount_amount, po.discount_amount, 0)
                   ELSE 0
                 END
             )::numeric(14,2) AS line_total,
@@ -1147,6 +1155,23 @@ export function createReportsRouter(pool: Pool): Router {
             )::numeric(14,2) AS unit_hpp,
             COALESCE(
               NULLIF(BTRIM(t.payment_method), ''),
+              (
+                SELECT NULLIF(BTRIM(ps.payment_method), '')
+                FROM pos_settlements ps
+                WHERE ps.property_id = po.property_id
+                  AND ps.pos_order_id = po.id
+                  AND ps.status = 'SUCCESS'
+                ORDER BY ps.id DESC
+                LIMIT 1
+              ),
+              (
+                SELECT NULLIF(BTRIM(COALESCE(dt.pos_payment_method, dt.payment_channel)), '')
+                FROM doku_payment_transactions dt
+                WHERE dt.property_id = po.property_id
+                  AND dt.pos_order_id = po.id
+                ORDER BY dt.id DESC
+                LIMIT 1
+              ),
               (
                 SELECT NULLIF(BTRIM(pt.payment_method), '')
                 FROM payment_transactions pt
@@ -1256,15 +1281,15 @@ export function createReportsRouter(pool: Pool): Router {
             ) AS bukti_bayar_path,
             po.reservation_id AS reservation_id,
             (
-              (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0)) = 0
+              (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, po.total_amount, 0)) = 0
               OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
               OR (UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%' AND UPPER(COALESCE(t.payment_status, '')) != 'COMPLETED')
               OR UPPER(COALESCE(po.status, '')) IN ('COMP', 'COMPLIMENTARY')
               OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMPLIMENT%'
             ) AS is_complimentary,
             'POS'::text AS sale_source
-          FROM pos_order_items poi
-          JOIN pos_orders po ON po.id = poi.order_id
+          FROM pos_orders po
+          LEFT JOIN pos_order_items poi ON poi.order_id = po.id
           LEFT JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id AND pmi.property_id = po.property_id
           LEFT JOIN pos_menu_categories pmc ON pmc.id = pmi.category_id AND pmc.property_id = po.property_id
           LEFT JOIN reservations r ON r.id = po.reservation_id
@@ -1303,6 +1328,7 @@ export function createReportsRouter(pool: Pool): Router {
             AND UPPER(COALESCE(po.status, 'OPEN')) IN ('PAID', 'COMPLETED', 'POSTED', 'CLOSED', 'BILLED_TO_ROOM')
             AND (
               t.id IS NOT NULL
+              OR UPPER(COALESCE(po.status, '')) IN ('PAID', 'COMPLETED', 'POSTED', 'CLOSED')
               OR NOT EXISTS (
                 SELECT 1 FROM transactions t_any
                 WHERE t_any.property_id = po.property_id
@@ -1358,6 +1384,23 @@ export function createReportsRouter(pool: Pool): Router {
             0::numeric(14,2) AS unit_hpp,
             COALESCE(
               NULLIF(BTRIM(t.payment_method), ''),
+              (
+                SELECT NULLIF(BTRIM(ps.payment_method), '')
+                FROM pos_settlements ps
+                WHERE ps.property_id = po.property_id
+                  AND ps.pos_order_id = po.id
+                  AND ps.status = 'SUCCESS'
+                ORDER BY ps.id DESC
+                LIMIT 1
+              ),
+              (
+                SELECT NULLIF(BTRIM(COALESCE(dt.pos_payment_method, dt.payment_channel)), '')
+                FROM doku_payment_transactions dt
+                WHERE dt.property_id = po.property_id
+                  AND dt.pos_order_id = po.id
+                ORDER BY dt.id DESC
+                LIMIT 1
+              ),
               (
                 SELECT NULLIF(BTRIM(pt.payment_method), '')
                 FROM payment_transactions pt
@@ -5192,7 +5235,7 @@ export function createReportsRouter(pool: Pool): Router {
               if (posIds.length > 0) {
                 await safeExec(`DELETE FROM pos_complimentary_usages WHERE pos_order_id = ANY($1::int[])`, [posIds]);
                 await safeExec(`DELETE FROM pos_order_edit_requests WHERE order_id = ANY($1::int[])`, [posIds]);
-                await safeExec(`DELETE FROM pos_settlements WHERE order_id = ANY($1::int[])`, [posIds]);
+                await safeExec(`DELETE FROM pos_settlements WHERE pos_order_id = ANY($1::int[])`, [posIds]);
                 await safeExec(`DELETE FROM pos_order_items WHERE order_id = ANY($1::int[])`, [posIds]);
                 await safeExec(`DELETE FROM pos_orders WHERE id = ANY($1::int[])`, [posIds]);
               }

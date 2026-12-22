@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Copy,
   FileSpreadsheet,
-  Paperclip,
   Printer,
   RefreshCw,
   Trash2,
@@ -14,6 +13,8 @@ import { authenticatedFetch } from '../../lib/authenticatedFetch';
 import { useAuth } from '../auth/AuthContext';
 import { addHotelDays, hotelDateFromInstant } from '../calendar/calendarDates';
 import { buildTransactionAttachmentFilePath } from '../common/securePrivateMedia';
+import { AttachmentMiniThumb } from '../common/AttachmentMiniThumb';
+import { CopyCodeButton } from '../common/CopyCodeButton';
 import {
   AddPayableOrReceivableModal,
   ConfirmDeleteModal,
@@ -1405,14 +1406,17 @@ export const PaymentVoucherWorkspace: React.FC<PaymentVoucherWorkspaceProps> = (
                       </td>
                       {/* 4. Transaksi */}
                       <td className="py-3 px-4 font-semibold whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedSummaryPayable(item)}
-                          className="text-emerald-800 hover:text-emerald-950 hover:underline font-bold text-left cursor-pointer transition-colors whitespace-nowrap"
-                          title="Klik untuk melihat rincian item"
-                        >
-                          {item.transaction_no}
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSummaryPayable(item)}
+                            className="text-emerald-800 hover:text-emerald-950 hover:underline font-bold text-left cursor-pointer transition-colors whitespace-nowrap"
+                            title="Klik untuk melihat rincian item"
+                          >
+                            {item.transaction_no}
+                          </button>
+                          <CopyCodeButton value={item.transaction_no} />
+                        </div>
                         {item.notes && (
                           <div
                             className="text-[10px] font-normal text-slate-500 truncate max-w-[200px]"
@@ -1474,29 +1478,40 @@ export const PaymentVoucherWorkspace: React.FC<PaymentVoucherWorkspaceProps> = (
                         {formatMediumDateId(item.due_date)}
                       </td>
                       {/* 12. Nota */}
-                      <td className="py-3 px-3 text-center whitespace-nowrap">
-                        {item.invoice_attachment ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSelectedProofModal({
-                                filePath: buildTransactionAttachmentFilePath(
-                                  item.raw_id,
-                                  item.invoice_attachment!.id
-                                ),
-                                title: `Nota Pengajuan — ${item.transaction_no}`,
-                                uploadId: null,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
-                            title="Lihat Lampiran Nota Pengajuan"
-                          >
-                            <Paperclip className="w-3 h-3 text-amber-700" />
-                            <span>Nota</span>
-                          </button>
-                        ) : (
-                          <span className="text-slate-400 text-xs">—</span>
-                        )}
+                      <td className="py-2 px-3 text-center whitespace-nowrap">
+                        {(() => {
+                          const notaList =
+                            Array.isArray(item.invoice_attachments) && item.invoice_attachments.length > 0
+                              ? item.invoice_attachments
+                              : item.invoice_attachment
+                              ? [item.invoice_attachment]
+                              : [];
+                          if (notaList.length === 0) {
+                            return <span className="text-slate-400 text-xs">—</span>;
+                          }
+                          return (
+                            <div className="inline-flex items-center justify-center gap-1 flex-wrap max-w-[140px]">
+                              {notaList.map((att, idx) => (
+                                <AttachmentMiniThumb
+                                  key={att.id}
+                                  size="sm"
+                                  variant="amber"
+                                  filePath={buildTransactionAttachmentFilePath(item.raw_id, att.id, effectivePropId)}
+                                  mimeType={att.mime_type}
+                                  badgeLabel={notaList.length > 1 ? `Nota ${idx + 1}` : 'Nota'}
+                                  onClick={() =>
+                                    setSelectedProofModal({
+                                      filePath: buildTransactionAttachmentFilePath(item.raw_id, att.id, effectivePropId),
+                                      title: `Nota #${idx + 1} — ${item.transaction_no}`,
+                                      uploadId: null,
+                                    })
+                                  }
+                                  title={`Lihat Nota #${idx + 1} (${item.transaction_no})`}
+                                />
+                              ))}
+                            </div>
+                          );
+                        })()}
                       </td>
                       {/* 13. Persetujuan */}
                       <td className="py-3 px-3 text-center whitespace-nowrap">
@@ -1585,29 +1600,37 @@ export const PaymentVoucherWorkspace: React.FC<PaymentVoucherWorkspaceProps> = (
                         )}
                       </td>
                       {/* 14. Bukti Bayar */}
-                      <td className="py-3 px-3 text-center whitespace-nowrap">
+                      <td className="py-2 px-3 text-center whitespace-nowrap">
                         {item.payment_proof_attachment ? (
-                          <button
-                            type="button"
+                          <AttachmentMiniThumb
+                            size="sm"
+                            variant="emerald"
+                            filePath={buildTransactionAttachmentFilePath(
+                              item.raw_id,
+                              item.payment_proof_attachment!.id,
+                              effectivePropId
+                            )}
+                            mimeType={(item.payment_proof_attachment as any).mime_type}
+                            badgeLabel="Bukti"
                             onClick={() =>
                               setSelectedProofModal({
                                 filePath: buildTransactionAttachmentFilePath(
                                   item.raw_id,
-                                  item.payment_proof_attachment!.id
+                                  item.payment_proof_attachment!.id,
+                                  effectivePropId
                                 ),
                                 title: `Bukti Bayar — ${item.transaction_no}`,
                                 uploadId: voucherPerms.canEdit ? item.id : null,
                               })
                             }
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
-                            title="Lihat Bukti Bayar"
-                          >
-                            <Paperclip className="w-3 h-3 text-emerald-600" />
-                            <span>Bukti</span>
-                          </button>
+                            title={`Lihat Bukti Bayar (${item.transaction_no})`}
+                          />
                         ) : item.proof_url ? (
-                          <button
-                            type="button"
+                          <AttachmentMiniThumb
+                            size="sm"
+                            variant="emerald"
+                            filePath={item.proof_url!}
+                            badgeLabel="Bukti"
                             onClick={() =>
                               setSelectedProofModal({
                                 filePath: item.proof_url!,
@@ -1615,12 +1638,8 @@ export const PaymentVoucherWorkspace: React.FC<PaymentVoucherWorkspaceProps> = (
                                 uploadId: voucherPerms.canEdit ? item.id : null,
                               })
                             }
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
-                            title="Lihat Bukti Bayar"
-                          >
-                            <Paperclip className="w-3 h-3 text-emerald-600" />
-                            <span>Bukti</span>
-                          </button>
+                            title={`Lihat Bukti Bayar (${item.transaction_no})`}
+                          />
                         ) : item.status === 'PAID' && voucherPerms.canEdit ? (
                           <button
                             type="button"

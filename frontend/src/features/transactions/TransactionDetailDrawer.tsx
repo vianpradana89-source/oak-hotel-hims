@@ -26,6 +26,7 @@ import {
 import { useSecureDocumentBlob } from '../common/useSecureDocumentBlob';
 import { buildTransactionAttachmentFilePath } from '../common/securePrivateMedia';
 import { formatPosOrderDisplayRef } from '../pos/posFormatUtils';
+import { CopyCodeButton } from '../common/CopyCodeButton';
 
 function TransactionAttachmentPreview({
   transactionId,
@@ -469,6 +470,11 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
                   {tx ? (isPosTx ? (formatPosOrderDisplayRef(tx.source_id) || tx.transaction_no) : tx.transaction_no) : 'Detail Transaksi'}
                 </h3>
                 {tx && (
+                  <CopyCodeButton
+                    value={isPosTx ? (formatPosOrderDisplayRef(tx.source_id) || tx.transaction_no) : tx.transaction_no}
+                  />
+                )}
+                {tx && (
                   <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
                     tx.transaction_type === 'SALE' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
                     tx.transaction_type === 'PURCHASE' ? 'bg-blue-50 text-blue-700 border-blue-200' :
@@ -622,8 +628,9 @@ export const TransactionDetailDrawer: React.FC<TransactionDetailDrawerProps> = (
                           <span className="inline-flex items-center text-xs font-bold px-2 py-0.5 rounded-lg border bg-emerald-50 border-emerald-200 text-emerald-800 w-fit">
                             Disetujui via PO
                           </span>
-                          <span className="text-[10px] font-mono font-bold text-slate-600">
-                            {tx.po_number || `PO #${tx.po_id}`}
+                          <span className="inline-flex items-center gap-1 text-[10px] font-mono font-bold text-slate-600">
+                            <span>{tx.po_number || `PO #${tx.po_id}`}</span>
+                            {tx.po_number && <CopyCodeButton value={tx.po_number} iconClassName="w-3 h-3" />}
                           </span>
                         </div>
                       ) : (() => {

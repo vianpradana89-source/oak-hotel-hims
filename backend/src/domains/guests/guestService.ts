@@ -2453,15 +2453,38 @@ export async function getGuestPosMinibarHistory(
           to_char(COALESCE(t.transaction_date, ((po.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')::date), 'YYYY-MM-DD')::text AS tx_date,
           to_char(COALESCE(t.created_at, (po.created_at AT TIME ZONE 'UTC')) AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI')::text AS tx_datetime,
           COALESCE(NULLIF(BTRIM(rm.room_number), ''), NULLIF(BTRIM(t.room_number_snapshot), ''), NULLIF(BTRIM(po.table_number), ''), '-')::text AS room_or_table,
-          COALESCE(NULLIF(BTRIM(pmi.name), ''), 'Item POS')::text AS item_name,
+          COALESCE(NULLIF(BTRIM(pmi.name), ''), NULLIF(BTRIM(poi.item_name_snapshot), ''), 'Pesanan POS / In-Room Dining')::text AS item_name,
           COALESCE(pmc.name, 'F&B / POS')::text AS category_name,
           'POS'::text AS sale_source,
           COALESCE(poi.quantity, 1)::numeric(12,3) AS quantity,
-          COALESCE(poi.unit_price, 0)::numeric(14,2) AS unit_price,
+          COALESCE(
+            poi.unit_price,
+            GREATEST(0, COALESCE(po.total_amount, 0) - COALESCE(po.service_amount, 0) - COALESCE(po.tax_amount, 0) + COALESCE(po.discount_amount, 0))
+          )::numeric(14,2) AS unit_price,
           0::numeric(14,2) AS discount_amount,
-          (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0))::numeric(14,2) AS line_total,
+          COALESCE(
+            poi.quantity * poi.unit_price,
+            GREATEST(0, COALESCE(po.total_amount, 0) - COALESCE(po.service_amount, 0) - COALESCE(po.tax_amount, 0) + COALESCE(po.discount_amount, 0))
+          )::numeric(14,2) AS line_total,
           COALESCE(
             NULLIF(BTRIM(t.payment_method), ''),
+            (
+              SELECT NULLIF(BTRIM(ps.payment_method), '')
+              FROM pos_settlements ps
+              WHERE ps.property_id = po.property_id
+                AND ps.pos_order_id = po.id
+                AND ps.status = 'SUCCESS'
+              ORDER BY ps.id DESC
+              LIMIT 1
+            ),
+            (
+              SELECT NULLIF(BTRIM(COALESCE(dt.pos_payment_method, dt.payment_channel)), '')
+              FROM doku_payment_transactions dt
+              WHERE dt.property_id = po.property_id
+                AND dt.pos_order_id = po.id
+              ORDER BY dt.id DESC
+              LIMIT 1
+            ),
             (
               SELECT NULLIF(BTRIM(pt.payment_method), '')
               FROM payment_transactions pt
@@ -2485,14 +2508,14 @@ export async function getGuestPosMinibarHistory(
             ELSE COALESCE(NULLIF(BTRIM(t.payment_status), ''), 'PAID')
           END)::text AS payment_status,
           (
-            (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, 0)) = 0
+            (COALESCE(poi.quantity, 1) * COALESCE(poi.unit_price, po.total_amount, 0)) = 0
             OR UPPER(COALESCE(t.payment_method, '')) LIKE '%COMP%'
             OR (UPPER(COALESCE(t.payment_status, '')) LIKE '%COMP%' AND UPPER(COALESCE(t.payment_status, '')) != 'COMPLETED')
             OR UPPER(COALESCE(po.status, '')) IN ('COMP', 'COMPLIMENTARY')
             OR UPPER(COALESCE(poi.notes, '')) LIKE '%COMPLIMENT%'
           )::boolean AS is_complimentary
-        FROM pos_order_items poi
-        JOIN pos_orders po ON po.id = poi.order_id
+        FROM pos_orders po
+        LEFT JOIN pos_order_items poi ON poi.order_id = po.id
         LEFT JOIN pos_menu_items pmi ON pmi.id = poi.menu_item_id AND pmi.property_id = po.property_id
         LEFT JOIN pos_menu_categories pmc ON pmc.id = pmi.category_id AND pmc.property_id = po.property_id
         LEFT JOIN reservations r ON r.id = po.reservation_id
@@ -2531,6 +2554,7 @@ export async function getGuestPosMinibarHistory(
           AND UPPER(COALESCE(po.status, 'OPEN')) IN ('PAID', 'COMPLETED', 'POSTED', 'CLOSED', 'BILLED_TO_ROOM')
           AND (
             t.id IS NOT NULL
+            OR UPPER(COALESCE(po.status, '')) IN ('PAID', 'COMPLETED', 'POSTED', 'CLOSED')
             OR NOT EXISTS (
               SELECT 1 FROM transactions t_any
               WHERE t_any.property_id = po.property_id

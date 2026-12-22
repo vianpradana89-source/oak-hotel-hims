@@ -17,6 +17,7 @@ import {
 } from './LaporanIcons';
 import type { FinancialsData, TransactionReportItemRow } from './laporanTypes';
 import type { LaporanError } from './useLaporanWorkspace';
+import { CopyCodeButton } from '../../common/CopyCodeButton';
 
 export interface LaporanTabPengeluaranProps {
   data: FinancialsData | null;
@@ -186,8 +187,11 @@ export const LaporanTabPengeluaran: React.FC<LaporanTabPengeluaranProps> = ({
                   const isSelesai = String(item.operational_status).toLowerCase() === 'selesai';
                   return (
                     <tr key={item.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-2.5 px-3.5 font-mono text-[11px] text-blue-700 font-semibold">
-                        {item.transaction_no}
+                      <td className="py-2.5 px-3.5 font-mono text-[11px] text-blue-700 font-semibold whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <span>{item.transaction_no}</span>
+                          <CopyCodeButton value={item.transaction_no} />
+                        </div>
                       </td>
                       <td className="py-2.5 px-3.5 text-slate-600 whitespace-nowrap">
                         {item.transaction_date}

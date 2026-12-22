@@ -386,7 +386,15 @@ export interface AccountingPayableItem {
     id: number;
     file_path?: string;
     original_name?: string;
+    mime_type?: string;
   } | null;
+  invoice_attachments?: Array<{
+    id: number;
+    file_path?: string;
+    original_name?: string;
+    file_name?: string;
+    mime_type?: string;
+  }>;
   payment_proof_attachment?: {
     id: number;
     file_path: string;

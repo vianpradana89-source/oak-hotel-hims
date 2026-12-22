@@ -558,6 +558,7 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           `UPDATE pos_orders
               SET status = 'PAID', updated_at = NOW()
             WHERE id = $1 AND property_id = $2
+              AND COALESCE(UPPER(status), 'OPEN') NOT IN ('VOIDED', 'CANCELLED')
             RETURNING *`,
           [standalonePosId, propertyId]
         );
@@ -678,6 +679,7 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           `UPDATE pos_orders
               SET status = 'COMPLETED', updated_at = NOW()
             WHERE id = $1 AND property_id = $2
+              AND COALESCE(UPPER(status), 'OPEN') NOT IN ('VOIDED', 'CANCELLED')
             RETURNING *`,
           [standalonePosId, propertyId]
         );
@@ -720,7 +722,7 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
         row = upd.rows[0];
         if (row.pos_order_id) {
           await pool.query(
-            `UPDATE pos_orders SET status = 'COMPLETED', updated_at = NOW() WHERE id = $1 AND property_id = $2`,
+            `UPDATE pos_orders SET status = 'COMPLETED', updated_at = NOW() WHERE id = $1 AND property_id = $2 AND COALESCE(UPPER(status), 'OPEN') NOT IN ('VOIDED', 'CANCELLED')`,
             [row.pos_order_id, propertyId]
           );
           await ensurePosOrderProjectedAndSettled(pool, {

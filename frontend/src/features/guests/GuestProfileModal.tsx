@@ -11,6 +11,7 @@ import {
 import { useSecureDocumentBlob } from '../common/useSecureDocumentBlob';
 import { IDENTITY_DOCUMENT_MISSING_MESSAGE } from '../identity/identityDocumentUi';
 import { authenticatedFetch } from '../../lib/authenticatedFetch';
+import { CopyCodeButton } from '../common/CopyCodeButton';
 
 interface GuestProfileModalProps {
   guestId: number | null;
@@ -147,8 +148,9 @@ export const GuestProfileModal: React.FC<GuestProfileModalProps> = ({
                   {guest?.full_name || 'Profil Tamu'}
                 </h3>
                 {guest?.guest_code && (
-                  <span className="text-xs px-2 py-0.5 rounded bg-stone-100 text-stone-700 font-mono font-bold border border-stone-200">
-                    {guest.guest_code}
+                  <span className="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded bg-stone-100 text-stone-700 font-mono font-bold border border-stone-200">
+                    <span>{guest.guest_code}</span>
+                    <CopyCodeButton value={guest.guest_code} />
                   </span>
                 )}
                 {vipBadge && (
@@ -475,7 +477,10 @@ export const GuestProfileModal: React.FC<GuestProfileModalProps> = ({
                           return (
                             <tr key={stay.reservation_id} className="hover:bg-stone-50">
                               <td className="py-2.5 px-3 font-mono font-medium text-stone-700">
-                                {stay.bid}
+                                <div className="inline-flex items-center gap-1">
+                                  <span>{stay.bid}</span>
+                                  <CopyCodeButton value={stay.bid} />
+                                </div>
                               </td>
                               <td className="py-2.5 px-3">
                                 {formatStayPeriodDisplay(stay.check_in, stay.check_out)}
@@ -590,7 +595,10 @@ export const GuestProfileModal: React.FC<GuestProfileModalProps> = ({
                           return (
                             <tr key={item.id} className="hover:bg-stone-50">
                               <td className="py-2.5 px-3 font-mono font-medium text-stone-700">
-                                {item.booking_or_order_no}
+                                <div className="inline-flex items-center gap-1">
+                                  <span>{item.booking_or_order_no}</span>
+                                  <CopyCodeButton value={item.booking_or_order_no} />
+                                </div>
                               </td>
                               <td className="py-2.5 px-3 font-mono text-stone-600">
                                 {item.tx_datetime || item.tx_date || '—'}

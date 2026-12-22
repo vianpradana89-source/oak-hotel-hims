@@ -19,6 +19,7 @@ import {
 } from './LaporanIcons';
 import type { AnalyticsHubData, FinancialsData } from './laporanTypes';
 import type { LaporanError } from './useLaporanWorkspace';
+import { CopyCodeButton } from '../../common/CopyCodeButton';
 
 export interface LaporanTabPembelianProps {
   data: AnalyticsHubData | null;
@@ -197,8 +198,11 @@ export const LaporanTabPembelian: React.FC<LaporanTabPembelianProps> = ({
                       key={`${l.transaction_id}-${idx}`}
                       className="hover:bg-slate-50/80 transition-colors"
                     >
-                      <td className="py-2.5 px-3.5 font-mono text-[11px] text-blue-700 font-semibold">
-                        {l.transaction_no}
+                      <td className="py-2.5 px-3.5 font-mono text-[11px] text-blue-700 font-semibold whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <span>{l.transaction_no}</span>
+                          <CopyCodeButton value={l.transaction_no} />
+                        </div>
                       </td>
                       <td className="py-2.5 px-3.5 text-slate-600 whitespace-nowrap">
                         {l.transaction_date}

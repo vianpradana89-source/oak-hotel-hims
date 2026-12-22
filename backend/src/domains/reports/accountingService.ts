@@ -511,6 +511,29 @@ export async function fetchAccountingPayablesOnly(pool: Pool, propertyId: number
              ORDER BY CASE WHEN ta.attachment_purpose = 'INVOICE' THEN 0 ELSE 1 END, ta.id DESC
              LIMIT 1
            ) AS invoice_attachment,
+           COALESCE(
+             (
+               SELECT json_agg(
+                 json_build_object(
+                   'id', ta.id,
+                   'original_name', ta.original_name,
+                   'file_name', ta.file_name,
+                   'mime_type', ta.mime_type
+                 ) ORDER BY ta.id ASC
+               )
+               FROM transaction_attachments ta
+               WHERE ta.transaction_id = t.id AND ta.property_id = t.property_id
+                 AND (
+                   ta.attachment_purpose = 'INVOICE'
+                   OR (
+                     t.transaction_type IN ('EXPENSE', 'PURCHASE')
+                     AND COALESCE(ta.uploaded_by, '') != 'Akuntansi'
+                     AND ta.attachment_purpose != 'PAYMENT_PROOF'
+                   )
+                 )
+             ),
+             '[]'::json
+           ) AS invoice_attachments,
            (
              SELECT json_build_object(
                'id', ta.id,
@@ -611,6 +634,7 @@ export async function fetchAccountingPayablesOnly(pool: Pool, propertyId: number
            COALESCE(s_pos.email, ps.email) AS supplier_email,
            COALESCE(sl_ppo.code, '—') AS warehouse_code,
            NULL::json AS invoice_attachment,
+           '[]'::json AS invoice_attachments,
            NULL::json AS payment_proof_attachment,
            COALESCE(UPPER(ppo.approval_status), 'APPROVED') AS approval_status,
            COALESCE(
@@ -669,6 +693,7 @@ export async function fetchAccountingPayablesOnly(pool: Pool, propertyId: number
     requested_by?: string | null;
     proof_url?: string | null;
     invoice_attachment?: any;
+    invoice_attachments?: any[];
     payment_proof_attachment?: any;
   }> = [];
 
@@ -712,6 +737,7 @@ export async function fetchAccountingPayablesOnly(pool: Pool, propertyId: number
       requested_by: p.requested_by ? String(p.requested_by) : 'Staff',
       proof_url: proofUrl,
       invoice_attachment: p.invoice_attachment || null,
+      invoice_attachments: Array.isArray(p.invoice_attachments) ? p.invoice_attachments : (p.invoice_attachment ? [p.invoice_attachment] : []),
       payment_proof_attachment: p.payment_proof_attachment || null,
     });
   }
@@ -984,6 +1010,29 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
              ORDER BY CASE WHEN ta.attachment_purpose = 'INVOICE' THEN 0 ELSE 1 END, ta.id DESC
              LIMIT 1
            ) AS invoice_attachment,
+           COALESCE(
+             (
+               SELECT json_agg(
+                 json_build_object(
+                   'id', ta.id,
+                   'original_name', ta.original_name,
+                   'file_name', ta.file_name,
+                   'mime_type', ta.mime_type
+                 ) ORDER BY ta.id ASC
+               )
+               FROM transaction_attachments ta
+               WHERE ta.transaction_id = t.id AND ta.property_id = t.property_id
+                 AND (
+                   ta.attachment_purpose = 'INVOICE'
+                   OR (
+                     t.transaction_type IN ('EXPENSE', 'PURCHASE')
+                     AND COALESCE(ta.uploaded_by, '') != 'Akuntansi'
+                     AND ta.attachment_purpose != 'PAYMENT_PROOF'
+                   )
+                 )
+             ),
+             '[]'::json
+           ) AS invoice_attachments,
            (
              SELECT json_build_object(
                'id', ta.id,
@@ -1084,6 +1133,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
            COALESCE(s_pos.email, ps.email) AS supplier_email,
            COALESCE(sl_ppo.code, '—') AS warehouse_code,
            NULL::json AS invoice_attachment,
+           '[]'::json AS invoice_attachments,
            NULL::json AS payment_proof_attachment,
            COALESCE(UPPER(ppo.approval_status), 'APPROVED') AS approval_status,
            COALESCE(
@@ -1360,6 +1410,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
     requested_by?: string | null;
     proof_url?: string | null;
     invoice_attachment?: any;
+    invoice_attachments?: any[];
     payment_proof_attachment?: any;
   }> = [];
 
@@ -1403,6 +1454,7 @@ export async function buildAccountingSubledgerData(pool: Pool, ctx: AccountingHu
       requested_by: p.requested_by ? String(p.requested_by) : 'Staff',
       proof_url: proofUrl,
       invoice_attachment: p.invoice_attachment || null,
+      invoice_attachments: Array.isArray(p.invoice_attachments) ? p.invoice_attachments : (p.invoice_attachment ? [p.invoice_attachment] : []),
       payment_proof_attachment: p.payment_proof_attachment || null,
     });
   }

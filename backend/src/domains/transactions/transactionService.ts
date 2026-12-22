@@ -983,83 +983,96 @@ export async function projectPosOrderToTransaction(
   const tableLabel = order.table_number ? ` (Meja ${order.table_number})` : '';
   const description = `Pesanan Restoran / POS #${order.order_number}${tableLabel}`;
 
-  if ((existingTx.rowCount ?? 0) > 0) {
-    const updated = await client.query(
-      `UPDATE transactions SET
-         amount = $1,
-         discount_amount = $2,
-         service_amount = $3,
-         tax_amount = $4,
-         net_amount = $5,
-         description = $6,
-         payment_status = $7,
-         payment_method = $8,
-         party_name = COALESCE($9, party_name),
-         guest_name_snapshot = COALESCE($9, guest_name_snapshot),
-         room_number_snapshot = COALESCE($10, room_number_snapshot),
-         metadata = $11,
-         updated_at = CURRENT_TIMESTAMP
-       WHERE id = $12
-       RETURNING *`,
-      [
-        gross,
-        totalDiscount,
-        storedService,
-        storedTax,
-        net,
-        description,
-        'PAID',
-        paymentMethod,
-        guestName,
-        order.room_number ? String(order.room_number) : null,
-        JSON.stringify({
-          pos_order_id: orderId,
-          order_number: order.order_number,
-          table_number: order.table_number,
-          items_count: itemsCount
-        }),
-        existingTx.rows[0].id
-      ]
-    );
-    return updated.rows[0];
-  }
+    if ((existingTx.rowCount ?? 0) > 0) {
+      await client.query(
+        `UPDATE transactions
+            SET deleted_at = NOW(),
+                updated_at = CURRENT_TIMESTAMP
+          WHERE property_id = $1
+            AND reversal_of_transaction_id = $2
+            AND deleted_at IS NULL`,
+        [propertyId, existingTx.rows[0].id]
+      );
+      const updated = await client.query(
+        `UPDATE transactions SET
+           amount = $1,
+           discount_amount = $2,
+           service_amount = $3,
+           tax_amount = $4,
+           net_amount = $5,
+           description = $6,
+           payment_status = $7,
+           payment_method = $8,
+           party_name = COALESCE($9, party_name),
+           guest_name_snapshot = COALESCE($9, guest_name_snapshot),
+           room_number_snapshot = COALESCE($10, room_number_snapshot),
+           metadata = $11,
+           deleted_at = NULL,
+           transaction_status = 'POSTED',
+           updated_at = CURRENT_TIMESTAMP
+         WHERE id = $12
+         RETURNING *`,
+        [
+          gross,
+          totalDiscount,
+          storedService,
+          storedTax,
+          net,
+          description,
+          'PAID',
+          paymentMethod,
+          guestName,
+          order.room_number ? String(order.room_number) : null,
+          JSON.stringify({
+            pos_order_id: orderId,
+            order_number: order.order_number,
+            table_number: order.table_number,
+            items_count: itemsCount
+          }),
+          existingTx.rows[0].id
+        ]
+      );
+      return updated.rows[0];
+    }
 
-  const txNumber = await generateTransactionNumber(client, propertyId, txDate);
+    const txNumber = await generateTransactionNumber(client, propertyId, txDate);
 
-  const insertRes = await client.query(
-    `INSERT INTO transactions (
-      property_id, transaction_no, transaction_date, transaction_time,
-      transaction_type, source_type, source_id, source_reference,
-      category_code, category_name, department_code, description,
-      amount, discount_amount, service_amount, tax_amount, net_amount,
-      payment_status, payment_method, transaction_status,
-      guest_id, guest_name_snapshot, room_number_snapshot,
-      reservation_id, booking_id, correction_group_id, notes, metadata,
-      created_by, party_name
-    ) VALUES (
-      $1, $2, $3, CURRENT_TIMESTAMP,
-      'SALE', 'POS_ORDER', $4, $5,
-      'FNB_SALES', 'Restoran / F&B / POS', 'FNB', $6,
-      $7, $8, $9, $10, $11,
-      'PAID', $12, 'POSTED',
-      $13, $14, $15,
-      $16, $17, null, null, $18,
-      $19, $20
-    )
-    ON CONFLICT (property_id, source_type, source_id)
-    WHERE source_id IS NOT NULL AND reversal_of_transaction_id IS NULL
-    DO UPDATE SET
-      amount = EXCLUDED.amount,
-      discount_amount = EXCLUDED.discount_amount,
-      service_amount = EXCLUDED.service_amount,
-      tax_amount = EXCLUDED.tax_amount,
-      net_amount = EXCLUDED.net_amount,
-      description = EXCLUDED.description,
-      payment_status = EXCLUDED.payment_status,
-      payment_method = EXCLUDED.payment_method,
-      party_name = EXCLUDED.party_name,
-      updated_at = CURRENT_TIMESTAMP
-    RETURNING *`,
+    const insertRes = await client.query(
+      `INSERT INTO transactions (
+        property_id, transaction_no, transaction_date, transaction_time,
+        transaction_type, source_type, source_id, source_reference,
+        category_code, category_name, department_code, description,
+        amount, discount_amount, service_amount, tax_amount, net_amount,
+        payment_status, payment_method, transaction_status,
+        guest_id, guest_name_snapshot, room_number_snapshot,
+        reservation_id, booking_id, correction_group_id, notes, metadata,
+        created_by, party_name
+      ) VALUES (
+        $1, $2, $3, CURRENT_TIMESTAMP,
+        'SALE', 'POS_ORDER', $4, $5,
+        'FNB_SALES', 'Restoran / F&B / POS', 'FNB', $6,
+        $7, $8, $9, $10, $11,
+        'PAID', $12, 'POSTED',
+        $13, $14, $15,
+        $16, $17, null, null, $18,
+        $19, $20
+      )
+      ON CONFLICT (property_id, source_type, source_id)
+      WHERE source_id IS NOT NULL AND reversal_of_transaction_id IS NULL
+      DO UPDATE SET
+        amount = EXCLUDED.amount,
+        discount_amount = EXCLUDED.discount_amount,
+        service_amount = EXCLUDED.service_amount,
+        tax_amount = EXCLUDED.tax_amount,
+        net_amount = EXCLUDED.net_amount,
+        description = EXCLUDED.description,
+        payment_status = EXCLUDED.payment_status,
+        payment_method = EXCLUDED.payment_method,
+        party_name = EXCLUDED.party_name,
+        deleted_at = NULL,
+        transaction_status = 'POSTED',
+        updated_at = CURRENT_TIMESTAMP
+      RETURNING *`,
     [
       propertyId,
       txNumber,
@@ -6835,7 +6848,7 @@ export async function hardDeleteTransaction(
         ];
         await safeExec(`DELETE FROM pos_complimentary_usages WHERE pos_order_id = ANY($1::int[])`, [deletedPosOrderIds]);
         await safeExec(`DELETE FROM pos_order_edit_requests WHERE order_id = ANY($1::int[])`, [deletedPosOrderIds]);
-        await safeExec(`DELETE FROM pos_settlements WHERE order_id = ANY($1::int[])`, [deletedPosOrderIds]);
+        await safeExec(`DELETE FROM pos_settlements WHERE pos_order_id = ANY($1::int[])`, [deletedPosOrderIds]);
         await safeExec(`DELETE FROM pos_order_items WHERE order_id = ANY($1::int[])`, [deletedPosOrderIds]);
         await safeExec(
           `UPDATE transactions SET reversal_of_transaction_id = NULL
@@ -7035,7 +7048,7 @@ export async function hardDeleteTransaction(
         );
         await safeExec(`DELETE FROM pos_complimentary_usages WHERE pos_order_id = $1`, [posOrderId]);
         await safeExec(`DELETE FROM pos_order_edit_requests WHERE order_id = $1`, [posOrderId]);
-        await safeExec(`DELETE FROM pos_settlements WHERE order_id = $1`, [posOrderId]);
+        await safeExec(`DELETE FROM pos_settlements WHERE pos_order_id = $1`, [posOrderId]);
         await safeExec(`DELETE FROM pos_order_items WHERE order_id = $1`, [posOrderId]);
         await safeExec(`DELETE FROM folio_entries WHERE property_id = $1 AND source_type = 'POS_ORDER' AND source_id = $2`, [
           propertyId,

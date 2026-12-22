@@ -4,6 +4,7 @@ import {buildPosOrderDraft, buildPosOrderEditPayload, previewPosDraft, normalize
 import { authenticatedFetch } from '../../lib/authenticatedFetch';
 import type { PosPayCashOrderContext } from './PosPayCashModal';
 import type { Guest, PropertyLoyaltySettings } from '../guests/guestTypes';
+import { CopyCodeButton } from '../common/CopyCodeButton';
 
 function formatPosOrderDisplayRef(orderId: number | string | null | undefined): string {
   if (orderId === null || orderId === undefined || orderId === '') return '';
@@ -1659,7 +1660,7 @@ export default function PosWorkspace({
           return false;
         }
         const status = String(order.status ?? '').toUpperCase();
-        if (status !== 'OPEN' && status !== 'PAID' && status !== 'VOIDED' && status !== 'BILLED_TO_ROOM') {
+        if (status !== 'OPEN' && status !== 'PAID' && status !== 'COMPLETED' && status !== 'VOIDED' && status !== 'BILLED_TO_ROOM') {
           const msg = `Status order tidak dikenal: ${status}`;
           reportSyncFailure(msg);
           setEditLoading(false);
@@ -5944,13 +5945,15 @@ export default function PosWorkspace({
                             {(order.booking_bid || order.transaction_no) && (
                               <div className="flex flex-wrap items-center gap-1 mt-0.5">
                                 {order.booking_bid && (
-                                  <span className="text-[10px] font-mono font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1 py-0.2 rounded">
-                                    {order.booking_bid}
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1 py-0.2 rounded">
+                                    <span>{order.booking_bid}</span>
+                                    <CopyCodeButton value={order.booking_bid} iconClassName="w-3 h-3" title={`Salin ${order.booking_bid}`} />
                                   </span>
                                 )}
                                 {order.transaction_no && (
-                                  <span className="text-[10px] font-mono text-gray-500">
-                                    {order.transaction_no}
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-mono text-gray-500">
+                                    <span>{order.transaction_no}</span>
+                                    <CopyCodeButton value={order.transaction_no} iconClassName="w-3 h-3" title={`Salin ${order.transaction_no}`} />
                                   </span>
                                 )}
                               </div>
