@@ -1385,23 +1385,6 @@ export function createReportsRouter(pool: Pool): Router {
             COALESCE(
               NULLIF(BTRIM(t.payment_method), ''),
               (
-                SELECT NULLIF(BTRIM(ps.payment_method), '')
-                FROM pos_settlements ps
-                WHERE ps.property_id = po.property_id
-                  AND ps.pos_order_id = po.id
-                  AND ps.status = 'SUCCESS'
-                ORDER BY ps.id DESC
-                LIMIT 1
-              ),
-              (
-                SELECT NULLIF(BTRIM(COALESCE(dt.pos_payment_method, dt.payment_channel)), '')
-                FROM doku_payment_transactions dt
-                WHERE dt.property_id = po.property_id
-                  AND dt.pos_order_id = po.id
-                ORDER BY dt.id DESC
-                LIMIT 1
-              ),
-              (
                 SELECT NULLIF(BTRIM(pt.payment_method), '')
                 FROM payment_transactions pt
                 WHERE pt.transaction_id = t.id
