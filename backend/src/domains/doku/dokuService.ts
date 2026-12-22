@@ -143,6 +143,18 @@ export async function ensureDokuSchema(pool: Pool | PoolClient): Promise<void> {
       ADD COLUMN IF NOT EXISTS is_visible_in_room_dining BOOLEAN NOT NULL DEFAULT TRUE,
       ADD COLUMN IF NOT EXISTS description TEXT;
 
+    ALTER TABLE property_doku_settings
+      ADD COLUMN IF NOT EXISTS room_order_hours_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS room_order_open_time VARCHAR(5) NOT NULL DEFAULT '07:00',
+      ADD COLUMN IF NOT EXISTS room_order_close_time VARCHAR(5) NOT NULL DEFAULT '22:00',
+      ADD COLUMN IF NOT EXISTS room_order_force_closed BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS room_order_closed_message TEXT,
+      ADD COLUMN IF NOT EXISTS table_order_hours_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS table_order_open_time VARCHAR(5) NOT NULL DEFAULT '07:00',
+      ADD COLUMN IF NOT EXISTS table_order_close_time VARCHAR(5) NOT NULL DEFAULT '22:00',
+      ADD COLUMN IF NOT EXISTS table_order_force_closed BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS table_order_closed_message TEXT;
+
     -- Bersihkan nilai room_number yang keliru terisi nama meja pada pesanan meja
     UPDATE doku_payment_transactions
        SET room_number = NULL
@@ -182,6 +194,89 @@ export function maskPublicPhone(phone: string | null | undefined): string | null
   if (!raw) return null;
   if (raw.length <= 6) return '***';
   return `${raw.slice(0, 4)}****${raw.slice(-3)}`;
+}
+
+export interface QrOperatingHoursStatus {
+  is_enabled: boolean;
+  open_time: string;
+  close_time: string;
+  force_closed: boolean;
+  closed_message: string;
+  current_time_wib: string;
+  is_open: boolean;
+  display_message: string;
+}
+
+export function normalizeHhMm(raw: unknown, fallback: string): string {
+  const s = String(raw || '').trim();
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(s);
+  if (!m) return fallback;
+  return `${m[1].padStart(2, '0')}:${m[2]}`;
+}
+
+export function getCurrentWibTimeHhMm(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jakarta',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const hh = parts.find((p) => p.type === 'hour')?.value || '00';
+  const mm = parts.find((p) => p.type === 'minute')?.value || '00';
+  return `${hh === '24' ? '00' : hh}:${mm}`;
+}
+
+function hhMmToMinutes(hhMm: string): number {
+  const [h, m] = hhMm.split(':').map((n) => parseInt(n, 10) || 0);
+  return h * 60 + m;
+}
+
+export function evaluateQrOperatingHours(params: {
+  channelLabel: string;
+  isEnabled?: unknown;
+  openTime?: unknown;
+  closeTime?: unknown;
+  forceClosed?: unknown;
+  closedMessage?: unknown;
+  now?: Date;
+}): QrOperatingHoursStatus {
+  const isEnabled = params.isEnabled === undefined || params.isEnabled === null ? true : Boolean(params.isEnabled);
+  const openTime = normalizeHhMm(params.openTime, '07:00');
+  const closeTime = normalizeHhMm(params.closeTime, '22:00');
+  const forceClosed = Boolean(params.forceClosed);
+  const customMsg = String(params.closedMessage || '').trim();
+  const currentWib = getCurrentWibTimeHhMm(params.now);
+
+  let withinSchedule = true;
+  if (isEnabled) {
+    const curMin = hhMmToMinutes(currentWib);
+    const openMin = hhMmToMinutes(openTime);
+    const closeMin = hhMmToMinutes(closeTime);
+    if (openMin === closeMin) {
+      withinSchedule = true;
+    } else if (openMin < closeMin) {
+      withinSchedule = curMin >= openMin && curMin < closeMin;
+    } else {
+      // Overnight schedule (e.g. 18:00 - 02:00)
+      withinSchedule = curMin >= openMin || curMin < closeMin;
+    }
+  }
+
+  const isOpen = !forceClosed && withinSchedule;
+  const defaultClosedMsg = forceClosed
+    ? `Mohon maaf, layanan pemesanan ${params.channelLabel} saat ini sedang ditutup sementara oleh restoran. Silakan hubungi Resepsionis atau Kasir untuk informasi lebih lanjut.`
+    : `Mohon maaf, layanan pemesanan ${params.channelLabel} saat ini sedang tutup (Waktu sekarang: ${currentWib} WIB). Jam operasional pemesanan adalah pukul ${openTime} – ${closeTime} WIB.`;
+
+  return {
+    is_enabled: isEnabled,
+    open_time: openTime,
+    close_time: closeTime,
+    force_closed: forceClosed,
+    closed_message: customMsg,
+    current_time_wib: currentWib,
+    is_open: isOpen,
+    display_message: customMsg || defaultClosedMsg,
+  };
 }
 
 export async function verifyDokuWebhookOrRemoteStatus(

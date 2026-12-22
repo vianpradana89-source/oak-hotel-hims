@@ -707,6 +707,13 @@ export const RoomOrderPortal: React.FC<RoomOrderPortalProps> = ({ qrToken }) => 
   const guest = contextData?.guest;
   const isCheckedIn = Boolean(guest?.is_checked_in);
   const categories: Array<{ id: number; name: string }> = contextData?.categories || [];
+  const operatingHours = contextData?.operating_hours;
+  const isRestaurantOpen = operatingHours?.is_open ?? true;
+  const openTimeLabel = operatingHours?.open_time || '07:00';
+  const closeTimeLabel = operatingHours?.close_time || '22:00';
+  const closedBannerMessage =
+    operatingHours?.display_message ||
+    `Mohon maaf, layanan pemesanan In-Room Dining saat ini sedang tutup. Jam operasional pemesanan adalah pukul ${openTimeLabel} – ${closeTimeLabel} WIB.`;
 
   return (
     <div
@@ -747,8 +754,28 @@ export const RoomOrderPortal: React.FC<RoomOrderPortalProps> = ({ qrToken }) => 
                     />
                   </div>
                   <div className="min-w-0">
-                    <div className="text-[10px] font-bold uppercase tracking-widest text-[#ebd5b3]">
-                      IN-ROOM DINING
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-widest text-[#ebd5b3]">
+                        IN-ROOM DINING
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-extrabold ${
+                          isRestaurantOpen
+                            ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                            : 'bg-rose-500/30 text-rose-100 border border-rose-400/50'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            isRestaurantOpen ? 'bg-emerald-400' : 'bg-rose-400'
+                          }`}
+                        />
+                        <span>
+                          {isRestaurantOpen
+                            ? `Buka ${openTimeLabel}–${closeTimeLabel}`
+                            : `Tutup • Buka ${openTimeLabel}`}
+                        </span>
+                      </span>
                     </div>
                     <h1 className="text-base font-extrabold tracking-tight text-white leading-tight truncate">
                       OAK Restaurant
@@ -812,6 +839,18 @@ export const RoomOrderPortal: React.FC<RoomOrderPortalProps> = ({ qrToken }) => 
             KONTEN UTAMA: NOTIFIKASI PESANAN & GRID MENU 3 BARIS KE SAMPING
            ===================================================================== */}
         <div className="px-3 pt-3 space-y-3">
+          {!isRestaurantOpen && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 border-2 border-amber-300 text-amber-950 shadow-xs space-y-1">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-amber-900">
+                <Clock className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>Layanan Pemesanan Sedang Tutup ({openTimeLabel} – {closeTimeLabel} WIB)</span>
+              </div>
+              <p className="text-[11px] text-amber-800 leading-relaxed">
+                {closedBannerMessage}
+              </p>
+            </div>
+          )}
+
           {error && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-semibold flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -1001,12 +1040,18 @@ export const RoomOrderPortal: React.FC<RoomOrderPortalProps> = ({ qrToken }) => 
                       {inCart === 0 ? (
                         <button
                           type="button"
-                          disabled={!isCheckedIn || hasUnpaidOrder}
+                          disabled={!isCheckedIn || hasUnpaidOrder || !isRestaurantOpen}
                           onClick={() => updateItemQty(item, 1)}
                           className="w-full py-1.5 rounded-xl bg-[#143527] text-white text-[11px] font-extrabold hover:bg-emerald-950 disabled:opacity-40 cursor-pointer transition flex items-center justify-center gap-1"
                         >
-                          <Plus className="w-3 h-3 text-[#c5a880]" />
-                          <span>Add</span>
+                          {isRestaurantOpen ? (
+                            <>
+                              <Plus className="w-3 h-3 text-[#c5a880]" />
+                              <span>Add</span>
+                            </>
+                          ) : (
+                            <span>Tutup ({openTimeLabel})</span>
+                          )}
                         </button>
                       ) : (
                         <div className="flex items-center justify-between bg-[#f3f0e6] border border-[#c5a880] rounded-xl px-1 py-0.5">
@@ -1118,20 +1163,22 @@ export const RoomOrderPortal: React.FC<RoomOrderPortalProps> = ({ qrToken }) => 
             <div className="shrink-0 pl-2 border-l border-[#e2dac2]">
               <button
                 type="button"
-                disabled={totalQty === 0 || hasUnpaidOrder}
+                disabled={totalQty === 0 || hasUnpaidOrder || !isRestaurantOpen}
                 onClick={() => setShowCheckoutSheet(true)}
                 className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
-                  totalQty > 0 && !hasUnpaidOrder
+                  totalQty > 0 && !hasUnpaidOrder && isRestaurantOpen
                     ? 'bg-gradient-to-r from-[#D4A346] via-[#E2B353] to-[#B8860B] hover:from-[#C59437] hover:to-[#A77808] text-[#143527] border border-[#f5e3ba] shadow-lg shadow-amber-900/25 ring-1 ring-amber-400/50'
                     : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                 }`}
               >
                 <ShoppingBag
                   className={`w-3.5 h-3.5 ${
-                    totalQty > 0 && !hasUnpaidOrder ? 'text-[#143527]' : 'text-slate-400'
+                    totalQty > 0 && !hasUnpaidOrder && isRestaurantOpen ? 'text-[#143527]' : 'text-slate-400'
                   }`}
                 />
-                {totalQty > 0 ? (
+                {!isRestaurantOpen ? (
+                  <span className="font-bold">Tutup</span>
+                ) : totalQty > 0 ? (
                   <div className="text-left leading-tight">
                     <div className="text-[11px] font-black text-[#143527] tracking-wide">
                       Bayar ({totalQty})
@@ -1216,7 +1263,7 @@ export const RoomOrderPortal: React.FC<RoomOrderPortalProps> = ({ qrToken }) => 
 
                 <button
                   type="button"
-                  disabled={!isCheckedIn || hasUnpaidOrder}
+                  disabled={!isCheckedIn || hasUnpaidOrder || !isRestaurantOpen}
                   onClick={() => {
                     const currentQty = cart[selectedDetailItem.id]?.quantity || 0;
                     if (currentQty === 0) {
@@ -1230,7 +1277,9 @@ export const RoomOrderPortal: React.FC<RoomOrderPortalProps> = ({ qrToken }) => 
                 >
                   <Plus className="w-4 h-4 text-[#c5a880]" />
                   <span>
-                    {hasUnpaidOrder
+                    {!isRestaurantOpen
+                      ? `Tutup (Buka ${openTimeLabel} – ${closeTimeLabel} WIB)`
+                      : hasUnpaidOrder
                       ? 'Selesaikan Pesanan Sebelumnya'
                       : `Add (${formatRp(selectedDetailItem.price)})`}
                   </span>
@@ -1367,16 +1416,18 @@ export const RoomOrderPortal: React.FC<RoomOrderPortalProps> = ({ qrToken }) => 
 
               <button
                 type="button"
-                disabled={submitting || !isCheckedIn}
+                disabled={submitting || !isCheckedIn || !isRestaurantOpen}
                 onClick={handleCheckoutDoku}
                 className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#D4A346] via-[#E2B353] to-[#B8860B] hover:from-[#C59437] hover:to-[#A77808] text-[#143527] text-xs font-black disabled:opacity-50 shadow-lg shadow-amber-900/25 border border-[#f5e3ba] cursor-pointer flex items-center justify-center gap-2 active:scale-[0.99] transition-all"
               >
                 <span>
-                  {submitting
+                  {!isRestaurantOpen
+                    ? `Layanan Sedang Tutup (${openTimeLabel}–${closeTimeLabel} WIB)`
+                    : submitting
                     ? 'Memproses Pembayaran...'
                     : `Bayar Sekarang (${formatRp(pricingSummary.grandTotal)})`}
                 </span>
-                {!submitting && <ChevronRight className="w-4 h-4 text-[#143527]" />}
+                {!submitting && isRestaurantOpen && <ChevronRight className="w-4 h-4 text-[#143527]" />}
               </button>
             </div>
           </div>

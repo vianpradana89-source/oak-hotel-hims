@@ -424,6 +424,13 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
   const property = contextData?.property;
   const categories = contextData?.categories || [];
   const dokuSettings = contextData?.doku || contextData?.doku_settings;
+  const operatingHours = contextData?.operating_hours;
+  const isRestaurantOpen = operatingHours?.is_open ?? true;
+  const openTimeLabel = operatingHours?.open_time || '07:00';
+  const closeTimeLabel = operatingHours?.close_time || '22:00';
+  const closedBannerMessage =
+    operatingHours?.display_message ||
+    `Mohon maaf, layanan pemesanan meja saat ini sedang tutup. Jam operasional pemesanan adalah pukul ${openTimeLabel} – ${closeTimeLabel} WIB.`;
 
   // ── Loading Screen ────────────────────────────────────────────────────────
   if (loading) {
@@ -496,8 +503,28 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
                     />
                   </div>
                   <div className="min-w-0">
-                    <div className="text-[10px] font-bold uppercase tracking-widest text-[#ebd5b3]">
-                      DINE-IN & TABLE ORDERING
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-widest text-[#ebd5b3]">
+                        DINE-IN & TABLE ORDERING
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-extrabold ${
+                          isRestaurantOpen
+                            ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                            : 'bg-rose-500/30 text-rose-100 border border-rose-400/50'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            isRestaurantOpen ? 'bg-emerald-400' : 'bg-rose-400'
+                          }`}
+                        />
+                        <span>
+                          {isRestaurantOpen
+                            ? `Buka ${openTimeLabel}–${closeTimeLabel}`
+                            : `Tutup • Buka ${openTimeLabel}`}
+                        </span>
+                      </span>
                     </div>
                     <h1 className="text-base font-extrabold tracking-tight text-white leading-tight truncate">
                       {property?.name || 'OAK Restaurant'}
@@ -561,6 +588,25 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
 
         {/* ── KONTEN UTAMA: BANNER, ALERT, DAN GRID MENU 3 KOLOM ── */}
         <div className="px-3 pt-3 space-y-3">
+          {!isRestaurantOpen && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 border-2 border-amber-300 text-amber-950 shadow-xs space-y-1">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-amber-900">
+                <Clock className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>Layanan Pemesanan Sedang Tutup ({openTimeLabel} – {closeTimeLabel} WIB)</span>
+              </div>
+              <p className="text-[11px] text-amber-800 leading-relaxed">
+                {closedBannerMessage}
+              </p>
+            </div>
+          )}
+
+          {error && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-semibold flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
+
           {/* Banner Sukses Pemesanan (jika ada pesanan yang baru diselesaikan) */}
           {completedOrder && (
             <div className="bg-emerald-50 border-2 border-emerald-600 rounded-2xl p-4 shadow-md space-y-2.5 animate-fade-in">
@@ -729,12 +775,18 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
                       {inCart === 0 ? (
                         <button
                           type="button"
-                          disabled={hasUnpaidOrder}
+                          disabled={hasUnpaidOrder || !isRestaurantOpen}
                           onClick={() => handleAddToCart(item, 1)}
                           className="w-full py-1.5 rounded-xl bg-[#143527] hover:bg-emerald-900 disabled:opacity-40 disabled:cursor-not-allowed text-white text-[11px] font-extrabold transition flex items-center justify-center gap-1 shadow-2xs cursor-pointer active:scale-95"
                         >
-                          <Plus className="w-3.5 h-3.5 text-[#c5a880]" />
-                          <span>Add</span>
+                          {isRestaurantOpen ? (
+                            <>
+                              <Plus className="w-3.5 h-3.5 text-[#c5a880]" />
+                              <span>Add</span>
+                            </>
+                          ) : (
+                            <span>Tutup ({openTimeLabel})</span>
+                          )}
                         </button>
                       ) : (
                         <div className="flex items-center justify-between bg-[#f6f4ee] border border-[#e2dac2] rounded-xl p-1">
@@ -846,20 +898,22 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
             <div className="shrink-0 pl-2 border-l border-[#e2dac2]">
               <button
                 type="button"
-                disabled={pricingSummary.totalItems === 0 || hasUnpaidOrder}
+                disabled={pricingSummary.totalItems === 0 || hasUnpaidOrder || !isRestaurantOpen}
                 onClick={() => setShowCheckoutSheet(true)}
                 className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
-                  pricingSummary.totalItems > 0 && !hasUnpaidOrder
+                  pricingSummary.totalItems > 0 && !hasUnpaidOrder && isRestaurantOpen
                     ? 'bg-gradient-to-r from-[#D4A346] via-[#E2B353] to-[#B8860B] hover:from-[#C59437] hover:to-[#A77808] text-[#143527] border border-[#f5e3ba] shadow-lg shadow-amber-900/25 ring-1 ring-amber-400/50'
                     : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                 }`}
               >
                 <ShoppingBag
                   className={`w-3.5 h-3.5 ${
-                    pricingSummary.totalItems > 0 && !hasUnpaidOrder ? 'text-[#143527]' : 'text-slate-400'
+                    pricingSummary.totalItems > 0 && !hasUnpaidOrder && isRestaurantOpen ? 'text-[#143527]' : 'text-slate-400'
                   }`}
                 />
-                {pricingSummary.totalItems > 0 ? (
+                {!isRestaurantOpen ? (
+                  <span className="font-bold">Tutup</span>
+                ) : pricingSummary.totalItems > 0 ? (
                   <div className="text-left leading-tight">
                     <div className="text-[11px] font-black text-[#143527] tracking-wide">
                       Bayar ({pricingSummary.totalItems})
@@ -932,14 +986,18 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
 
               <button
                 type="button"
-                disabled={hasUnpaidOrder}
+                disabled={hasUnpaidOrder || !isRestaurantOpen}
                 onClick={() => {
                   handleAddToCart(selectedDetailItem, 1, detailNoteDraft);
                   setSelectedDetailItem(null);
                 }}
                 className="w-full py-2.5 rounded-xl bg-amber-400 hover:bg-amber-500 disabled:opacity-40 disabled:cursor-not-allowed text-[#143527] text-xs font-black shadow-sm"
               >
-                {hasUnpaidOrder ? 'Selesaikan Pesanan Sebelumnya' : 'Tambahkan ke Pesanan'}
+                {!isRestaurantOpen
+                  ? `Tutup (Buka ${openTimeLabel} – ${closeTimeLabel} WIB)`
+                  : hasUnpaidOrder
+                  ? 'Selesaikan Pesanan Sebelumnya'
+                  : 'Tambahkan ke Pesanan'}
               </button>
             </div>
           </div>
@@ -1186,11 +1244,13 @@ export const TableOrderPortal: React.FC<TableOrderPortalProps> = ({ qrToken }) =
             {/* Tombol Submit Pesanan */}
             <button
               type="button"
-              disabled={submitting || cartLines.length === 0 || hasUnpaidOrder}
+              disabled={submitting || cartLines.length === 0 || hasUnpaidOrder || !isRestaurantOpen}
               onClick={handleCheckout}
               className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#D4A346] via-[#E2B353] to-[#B8860B] hover:from-[#C59437] hover:to-[#A77808] text-[#143527] text-xs font-black disabled:opacity-50 shadow-lg shadow-amber-900/25 border border-[#f5e3ba] cursor-pointer flex items-center justify-center gap-2 active:scale-[0.99] transition-all"
             >
-              {submitting ? (
+              {!isRestaurantOpen ? (
+                <span>Layanan Sedang Tutup ({openTimeLabel}–{closeTimeLabel} WIB)</span>
+              ) : submitting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin text-[#143527]" />
                   <span>Memproses Pesanan...</span>

@@ -349,8 +349,9 @@ Mengatur rekening dan metode pembayaran apa saja yang aktif di kasir hotel:
    - Teks instruksi transfer ini otomatis muncul di bagian bawah dokumen penawaran kamar (*Quotation*) dan *Proforma Invoice*.
 3. **Mesin EDC (Electronic Data Capture)**:
    - Daftarkan nama mesin EDC yang tersedia di meja resepsionis dan kasir restoran untuk gesek kartu debit/kredit.
-4. **QRIS & Gerbang Pembayaran Digital (Payment Gateway)**:
-   - Pengaturan integrasi scan QRIS dinamis (DOKU / Midtrans / Xendit) agar pembayaran tamu dapat langsung terverifikasi lunas otomatis tanpa cek mutasi manual.
+4. **QRIS & Gerbang Pembayaran Digital (Payment Gateway DOKU) & Jam Operasional QR Restoran**:
+   - Pengaturan integrasi scan QRIS dinamis (DOKU) agar pembayaran tamu dari **QR Kamar (In-Room Dining)** maupun **QR Meja Restoran** dapat langsung terverifikasi lunas otomatis tanpa cek mutasi manual.
+   - **Pengaturan Jam Operasional Pemesanan QR Restoran (Terpisah untuk QR Kamar & QR Meja)**: Pada menu **Payment Gateway (DOKU) &rarr; Tab Pengaturan**, manajemen dapat mengatur **Jam Buka** dan **Jam Tutup / Last Order (WIB)** secara terpisah antara **1. QR Kamar (In-Room Dining)** dan **2. QR Meja Restoran (Dine-In)** (standar bawaan: `07:00 – 22:00 WIB`), lengkap dengan opsi **Tutup Sementara (Force Close)** dan **Pesan Kustom Saat Tutup**. Di luar jam operasional, halaman menu QR di HP tamu otomatis menampilkan pemberitahuan tutup dan mengunci tombol pemesanan baru.
 5. **Direct Bill / City Ledger**:
    - Mengaktifkan opsi tagihan tempo khusus untuk tamu instansi pemerintah atau perusahaan yang memiliki perjanjian kerja sama resmi (PKS).
 

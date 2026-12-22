@@ -17,6 +17,8 @@ import {
   syncPendingDokuTransactions,
   verifyDokuWebhookOrRemoteStatus,
   maskPublicPhone,
+  normalizeHhMm,
+  evaluateQrOperatingHours,
   DOKU_DEFAULT_CHANNELS,
   DOKU_CHANNEL_CATALOG,
   type DokuDomainDeps,
@@ -47,7 +49,10 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
       await assertPropertyScope(req, propertyId);
 
       const q = await pool.query(
-        `SELECT property_id, is_enabled, environment, client_id, secret_key, enabled_channels, updated_by, updated_at
+        `SELECT property_id, is_enabled, environment, client_id, secret_key, enabled_channels,
+                room_order_hours_enabled, room_order_open_time, room_order_close_time, room_order_force_closed, room_order_closed_message,
+                table_order_hours_enabled, table_order_open_time, table_order_close_time, table_order_force_closed, table_order_closed_message,
+                updated_by, updated_at
            FROM property_doku_settings
           WHERE property_id = $1`,
         [propertyId]
@@ -61,6 +66,23 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           : '••••••••••••'
         : '';
 
+      const roomHoursStatus = evaluateQrOperatingHours({
+        channelLabel: 'QR Kamar (In-Room Dining)',
+        isEnabled: row?.room_order_hours_enabled ?? true,
+        openTime: row?.room_order_open_time ?? '07:00',
+        closeTime: row?.room_order_close_time ?? '22:00',
+        forceClosed: row?.room_order_force_closed ?? false,
+        closedMessage: row?.room_order_closed_message ?? '',
+      });
+      const tableHoursStatus = evaluateQrOperatingHours({
+        channelLabel: 'QR Meja Restoran',
+        isEnabled: row?.table_order_hours_enabled ?? true,
+        openTime: row?.table_order_open_time ?? '07:00',
+        closeTime: row?.table_order_close_time ?? '22:00',
+        forceClosed: row?.table_order_force_closed ?? false,
+        closedMessage: row?.table_order_closed_message ?? '',
+      });
+
       return res.json({
         status: 'OK',
         data: {
@@ -72,6 +94,19 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           secret_key_masked: secretMasked,
           enabled_channels: Array.isArray(row?.enabled_channels) ? row.enabled_channels : DOKU_DEFAULT_CHANNELS,
           channel_catalog: DOKU_CHANNEL_CATALOG,
+          room_order_hours_enabled: roomHoursStatus.is_enabled,
+          room_order_open_time: roomHoursStatus.open_time,
+          room_order_close_time: roomHoursStatus.close_time,
+          room_order_force_closed: roomHoursStatus.force_closed,
+          room_order_closed_message: roomHoursStatus.closed_message,
+          room_order_is_open_now: roomHoursStatus.is_open,
+          table_order_hours_enabled: tableHoursStatus.is_enabled,
+          table_order_open_time: tableHoursStatus.open_time,
+          table_order_close_time: tableHoursStatus.close_time,
+          table_order_force_closed: tableHoursStatus.force_closed,
+          table_order_closed_message: tableHoursStatus.closed_message,
+          table_order_is_open_now: tableHoursStatus.is_open,
+          current_time_wib: roomHoursStatus.current_time_wib,
           updated_by: row?.updated_by || null,
           updated_at: row?.updated_at || null,
         },
@@ -101,31 +136,105 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
         : DOKU_DEFAULT_CHANNELS;
 
       const existing = await pool.query(
-        `SELECT secret_key FROM property_doku_settings WHERE property_id = $1`,
+        `SELECT * FROM property_doku_settings WHERE property_id = $1`,
         [propertyId]
       );
-      const currentSecret = String(existing.rows[0]?.secret_key || '');
+      const prevRow = existing.rows[0] || {};
+      const currentSecret = String(prevRow.secret_key || '');
       const nextSecret =
         incomingSecret !== undefined && incomingSecret !== '' && !incomingSecret.includes('••••')
           ? incomingSecret
           : currentSecret;
 
+      const roomOrderHoursEnabled =
+        req.body?.room_order_hours_enabled !== undefined
+          ? Boolean(req.body.room_order_hours_enabled)
+          : Boolean(prevRow.room_order_hours_enabled ?? true);
+      const roomOrderOpenTime = normalizeHhMm(
+        req.body?.room_order_open_time ?? prevRow.room_order_open_time,
+        '07:00'
+      );
+      const roomOrderCloseTime = normalizeHhMm(
+        req.body?.room_order_close_time ?? prevRow.room_order_close_time,
+        '22:00'
+      );
+      const roomOrderForceClosed =
+        req.body?.room_order_force_closed !== undefined
+          ? Boolean(req.body.room_order_force_closed)
+          : Boolean(prevRow.room_order_force_closed ?? false);
+      const roomOrderClosedMessage =
+        req.body?.room_order_closed_message !== undefined
+          ? String(req.body.room_order_closed_message || '').trim()
+          : String(prevRow.room_order_closed_message || '').trim();
+
+      const tableOrderHoursEnabled =
+        req.body?.table_order_hours_enabled !== undefined
+          ? Boolean(req.body.table_order_hours_enabled)
+          : Boolean(prevRow.table_order_hours_enabled ?? true);
+      const tableOrderOpenTime = normalizeHhMm(
+        req.body?.table_order_open_time ?? prevRow.table_order_open_time,
+        '07:00'
+      );
+      const tableOrderCloseTime = normalizeHhMm(
+        req.body?.table_order_close_time ?? prevRow.table_order_close_time,
+        '22:00'
+      );
+      const tableOrderForceClosed =
+        req.body?.table_order_force_closed !== undefined
+          ? Boolean(req.body.table_order_force_closed)
+          : Boolean(prevRow.table_order_force_closed ?? false);
+      const tableOrderClosedMessage =
+        req.body?.table_order_closed_message !== undefined
+          ? String(req.body.table_order_closed_message || '').trim()
+          : String(prevRow.table_order_closed_message || '').trim();
+
       const actorName = (req as any).user?.full_name || (req as any).user?.username || 'Admin';
 
       const up = await pool.query(
         `INSERT INTO property_doku_settings (
-           property_id, is_enabled, environment, client_id, secret_key, enabled_channels, updated_by, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, NOW())
+           property_id, is_enabled, environment, client_id, secret_key, enabled_channels,
+           room_order_hours_enabled, room_order_open_time, room_order_close_time, room_order_force_closed, room_order_closed_message,
+           table_order_hours_enabled, table_order_open_time, table_order_close_time, table_order_force_closed, table_order_closed_message,
+           updated_by, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
          ON CONFLICT (property_id) DO UPDATE
            SET is_enabled = EXCLUDED.is_enabled,
                environment = EXCLUDED.environment,
                client_id = EXCLUDED.client_id,
                secret_key = EXCLUDED.secret_key,
                enabled_channels = EXCLUDED.enabled_channels,
+               room_order_hours_enabled = EXCLUDED.room_order_hours_enabled,
+               room_order_open_time = EXCLUDED.room_order_open_time,
+               room_order_close_time = EXCLUDED.room_order_close_time,
+               room_order_force_closed = EXCLUDED.room_order_force_closed,
+               room_order_closed_message = EXCLUDED.room_order_closed_message,
+               table_order_hours_enabled = EXCLUDED.table_order_hours_enabled,
+               table_order_open_time = EXCLUDED.table_order_open_time,
+               table_order_close_time = EXCLUDED.table_order_close_time,
+               table_order_force_closed = EXCLUDED.table_order_force_closed,
+               table_order_closed_message = EXCLUDED.table_order_closed_message,
                updated_by = EXCLUDED.updated_by,
                updated_at = NOW()
-         RETURNING property_id, is_enabled, environment, client_id, secret_key, enabled_channels, updated_by, updated_at`,
-        [propertyId, isEnabled, environment, clientId, nextSecret, JSON.stringify(enabledChannels), actorName]
+         RETURNING *`,
+        [
+          propertyId,
+          isEnabled,
+          environment,
+          clientId,
+          nextSecret,
+          JSON.stringify(enabledChannels),
+          roomOrderHoursEnabled,
+          roomOrderOpenTime,
+          roomOrderCloseTime,
+          roomOrderForceClosed,
+          roomOrderClosedMessage || null,
+          tableOrderHoursEnabled,
+          tableOrderOpenTime,
+          tableOrderCloseTime,
+          tableOrderForceClosed,
+          tableOrderClosedMessage || null,
+          actorName,
+        ]
       );
 
       const row = up.rows[0];
@@ -136,9 +245,26 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           : '••••••••••••'
         : '';
 
+      const roomHoursStatus = evaluateQrOperatingHours({
+        channelLabel: 'QR Kamar (In-Room Dining)',
+        isEnabled: row.room_order_hours_enabled,
+        openTime: row.room_order_open_time,
+        closeTime: row.room_order_close_time,
+        forceClosed: row.room_order_force_closed,
+        closedMessage: row.room_order_closed_message,
+      });
+      const tableHoursStatus = evaluateQrOperatingHours({
+        channelLabel: 'QR Meja Restoran',
+        isEnabled: row.table_order_hours_enabled,
+        openTime: row.table_order_open_time,
+        closeTime: row.table_order_close_time,
+        forceClosed: row.table_order_force_closed,
+        closedMessage: row.table_order_closed_message,
+      });
+
       return res.json({
         status: 'OK',
-        message: 'Pengaturan DOKU berhasil disimpan',
+        message: 'Pengaturan DOKU & Jam Operasional QR berhasil disimpan',
         data: {
           property_id: propertyId,
           is_enabled: Boolean(row.is_enabled),
@@ -147,6 +273,19 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
           has_secret_key: hasSecretKey,
           secret_key_masked: secretMasked,
           enabled_channels: row.enabled_channels,
+          room_order_hours_enabled: roomHoursStatus.is_enabled,
+          room_order_open_time: roomHoursStatus.open_time,
+          room_order_close_time: roomHoursStatus.close_time,
+          room_order_force_closed: roomHoursStatus.force_closed,
+          room_order_closed_message: roomHoursStatus.closed_message,
+          room_order_is_open_now: roomHoursStatus.is_open,
+          table_order_hours_enabled: tableHoursStatus.is_enabled,
+          table_order_open_time: tableHoursStatus.open_time,
+          table_order_close_time: tableHoursStatus.close_time,
+          table_order_force_closed: tableHoursStatus.force_closed,
+          table_order_closed_message: tableHoursStatus.closed_message,
+          table_order_is_open_now: tableHoursStatus.is_open,
+          current_time_wib: roomHoursStatus.current_time_wib,
           updated_by: row.updated_by,
           updated_at: row.updated_at,
         },
@@ -1478,14 +1617,24 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
         tax_percent: Number(pricingRow?.tax_percent ?? 0),
       };
 
-      // Ambil pengaturan DOKU
+      // Ambil pengaturan DOKU & Jam Operasional QR Kamar
       const dokuQ = await pool.query(
-        `SELECT is_enabled, environment, client_id, secret_key, enabled_channels
+        `SELECT is_enabled, environment, client_id, secret_key, enabled_channels,
+                room_order_hours_enabled, room_order_open_time, room_order_close_time,
+                room_order_force_closed, room_order_closed_message
            FROM property_doku_settings
           WHERE property_id = $1`,
         [propertyId]
       );
       const dokuCfg = dokuQ.rows[0];
+      const roomOperatingHours = evaluateQrOperatingHours({
+        channelLabel: 'QR Kamar (In-Room Dining)',
+        isEnabled: dokuCfg?.room_order_hours_enabled ?? true,
+        openTime: dokuCfg?.room_order_open_time ?? '07:00',
+        closeTime: dokuCfg?.room_order_close_time ?? '22:00',
+        forceClosed: dokuCfg?.room_order_force_closed ?? false,
+        closedMessage: dokuCfg?.room_order_closed_message ?? '',
+      });
 
       // Ambil kategori & item menu aktif yang diizinkan tampil di In-Room Dining
       const categoriesQ = await pool.query(
@@ -1608,6 +1757,7 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
                 bid: null,
               },
           pricing: pricingSettings,
+          operating_hours: roomOperatingHours,
           doku: {
             is_enabled: Boolean(dokuCfg?.is_enabled ?? true),
             environment: String(dokuCfg?.environment || 'SANDBOX'),
@@ -1710,6 +1860,33 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
         });
       }
       const { property_id: propertyId, room_id: roomId, room_number: roomNumber } = tokenRes.rows[0];
+
+      // Cek jam operasional QR Kamar (In-Room Dining)
+      const hoursCfgQ = await client.query(
+        `SELECT room_order_hours_enabled, room_order_open_time, room_order_close_time,
+                room_order_force_closed, room_order_closed_message
+           FROM property_doku_settings
+          WHERE property_id = $1`,
+        [propertyId]
+      );
+      const hoursCfg = hoursCfgQ.rows[0];
+      const roomHoursStatus = evaluateQrOperatingHours({
+        channelLabel: 'QR Kamar (In-Room Dining)',
+        isEnabled: hoursCfg?.room_order_hours_enabled ?? true,
+        openTime: hoursCfg?.room_order_open_time ?? '07:00',
+        closeTime: hoursCfg?.room_order_close_time ?? '22:00',
+        forceClosed: hoursCfg?.room_order_force_closed ?? false,
+        closedMessage: hoursCfg?.room_order_closed_message ?? '',
+      });
+      if (!roomHoursStatus.is_open) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          status: 'ERROR',
+          code: 'RESTAURANT_CLOSED',
+          message: roomHoursStatus.display_message,
+          data: { operating_hours: roomHoursStatus },
+        });
+      }
 
       // Pastikan ada tamu CHECKED_IN di kamar tersebut
       const resQ = await client.query(
@@ -2735,14 +2912,24 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
         tax_percent: Number(pricingRow?.tax_percent ?? 0),
       };
 
-      // Ambil pengaturan DOKU
+      // Ambil pengaturan DOKU & Jam Operasional QR Meja
       const dokuQ = await pool.query(
-        `SELECT is_enabled, environment, client_id, secret_key, enabled_channels
+        `SELECT is_enabled, environment, client_id, secret_key, enabled_channels,
+                table_order_hours_enabled, table_order_open_time, table_order_close_time,
+                table_order_force_closed, table_order_closed_message
            FROM property_doku_settings
           WHERE property_id = $1`,
         [propertyId]
       );
       const dokuCfg = dokuQ.rows[0];
+      const tableOperatingHours = evaluateQrOperatingHours({
+        channelLabel: 'QR Meja Restoran',
+        isEnabled: dokuCfg?.table_order_hours_enabled ?? true,
+        openTime: dokuCfg?.table_order_open_time ?? '07:00',
+        closeTime: dokuCfg?.table_order_close_time ?? '22:00',
+        forceClosed: dokuCfg?.table_order_force_closed ?? false,
+        closedMessage: dokuCfg?.table_order_closed_message ?? '',
+      });
 
       // Ambil kategori & item menu aktif
       const categoriesQ = await pool.query(
@@ -2857,6 +3044,7 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
             capacity: Number(tableInfo.capacity || 4),
           },
           pricing: pricingSettings,
+          operating_hours: tableOperatingHours,
           doku: {
             is_enabled: Boolean(dokuCfg?.is_enabled ?? true),
             environment: String(dokuCfg?.environment || 'SANDBOX'),
@@ -2992,6 +3180,33 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
       const tableId = Number(tableRow.table_id);
       const guestName = sanitizeDokuCustomerName(guestNameInput);
       const guestPhone = sanitizeDokuCustomerPhone(guestPhoneInput);
+
+      // Cek jam operasional QR Meja Restoran
+      const hoursCfgQ = await client.query(
+        `SELECT table_order_hours_enabled, table_order_open_time, table_order_close_time,
+                table_order_force_closed, table_order_closed_message
+           FROM property_doku_settings
+          WHERE property_id = $1`,
+        [propertyId]
+      );
+      const hoursCfg = hoursCfgQ.rows[0];
+      const tableHoursStatus = evaluateQrOperatingHours({
+        channelLabel: 'QR Meja Restoran',
+        isEnabled: hoursCfg?.table_order_hours_enabled ?? true,
+        openTime: hoursCfg?.table_order_open_time ?? '07:00',
+        closeTime: hoursCfg?.table_order_close_time ?? '22:00',
+        forceClosed: hoursCfg?.table_order_force_closed ?? false,
+        closedMessage: hoursCfg?.table_order_closed_message ?? '',
+      });
+      if (!tableHoursStatus.is_open) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          status: 'ERROR',
+          code: 'RESTAURANT_CLOSED',
+          message: tableHoursStatus.display_message,
+          data: { operating_hours: tableHoursStatus },
+        });
+      }
 
       // Cek apakah meja ini masih memiliki pesanan aktif yang belum dibayar hari ini (Aturan sama dengan QR Kamar)
       const unpaidQ = await client.query(

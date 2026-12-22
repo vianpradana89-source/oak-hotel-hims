@@ -25,6 +25,7 @@ import {
   ArrowRight,
   Trash2,
   Coffee,
+  Clock,
 } from 'lucide-react';
 import { OrderSoundSettingsSection } from './OrderSoundSettingsSection';
 
@@ -90,6 +91,19 @@ interface DokuSettingsData {
   secret_key_masked: string;
   enabled_channels: string[];
   channel_catalog: DokuChannelDef[];
+  room_order_hours_enabled?: boolean;
+  room_order_open_time?: string;
+  room_order_close_time?: string;
+  room_order_force_closed?: boolean;
+  room_order_closed_message?: string;
+  room_order_is_open_now?: boolean;
+  table_order_hours_enabled?: boolean;
+  table_order_open_time?: string;
+  table_order_close_time?: string;
+  table_order_force_closed?: boolean;
+  table_order_closed_message?: string;
+  table_order_is_open_now?: boolean;
+  current_time_wib?: string;
   updated_by: string | null;
   updated_at: string | null;
 }
@@ -262,6 +276,16 @@ export const DokuWorkspace: React.FC<DokuWorkspaceProps> = ({
   const [secretKeyDraft, setSecretKeyDraft] = useState('');
   const [showSecretKey, setShowSecretKey] = useState(false);
   const [channelsDraft, setChannelsDraft] = useState<string[]>([]);
+  const [roomHoursEnabledDraft, setRoomHoursEnabledDraft] = useState(true);
+  const [roomOpenTimeDraft, setRoomOpenTimeDraft] = useState('07:00');
+  const [roomCloseTimeDraft, setRoomCloseTimeDraft] = useState('22:00');
+  const [roomForceClosedDraft, setRoomForceClosedDraft] = useState(false);
+  const [roomClosedMsgDraft, setRoomClosedMsgDraft] = useState('');
+  const [tableHoursEnabledDraft, setTableHoursEnabledDraft] = useState(true);
+  const [tableOpenTimeDraft, setTableOpenTimeDraft] = useState('07:00');
+  const [tableCloseTimeDraft, setTableCloseTimeDraft] = useState('22:00');
+  const [tableForceClosedDraft, setTableForceClosedDraft] = useState(false);
+  const [tableClosedMsgDraft, setTableClosedMsgDraft] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
@@ -283,6 +307,16 @@ export const DokuWorkspace: React.FC<DokuWorkspaceProps> = ({
         setClientIdDraft(d.client_id);
         setSecretKeyDraft('');
         setChannelsDraft(d.enabled_channels || []);
+        setRoomHoursEnabledDraft(d.room_order_hours_enabled ?? true);
+        setRoomOpenTimeDraft(d.room_order_open_time || '07:00');
+        setRoomCloseTimeDraft(d.room_order_close_time || '22:00');
+        setRoomForceClosedDraft(Boolean(d.room_order_force_closed));
+        setRoomClosedMsgDraft(d.room_order_closed_message || '');
+        setTableHoursEnabledDraft(d.table_order_hours_enabled ?? true);
+        setTableOpenTimeDraft(d.table_order_open_time || '07:00');
+        setTableCloseTimeDraft(d.table_order_close_time || '22:00');
+        setTableForceClosedDraft(Boolean(d.table_order_force_closed));
+        setTableClosedMsgDraft(d.table_order_closed_message || '');
       }
     } catch {
       // ignore
@@ -430,6 +464,16 @@ export const DokuWorkspace: React.FC<DokuWorkspaceProps> = ({
           client_id: clientIdDraft.trim(),
           secret_key: secretKeyDraft.trim() || undefined,
           enabled_channels: channelsDraft,
+          room_order_hours_enabled: roomHoursEnabledDraft,
+          room_order_open_time: roomOpenTimeDraft,
+          room_order_close_time: roomCloseTimeDraft,
+          room_order_force_closed: roomForceClosedDraft,
+          room_order_closed_message: roomClosedMsgDraft.trim(),
+          table_order_hours_enabled: tableHoursEnabledDraft,
+          table_order_open_time: tableOpenTimeDraft,
+          table_order_close_time: tableCloseTimeDraft,
+          table_order_force_closed: tableForceClosedDraft,
+          table_order_closed_message: tableClosedMsgDraft.trim(),
         }),
       });
       const json = await res.json();
@@ -2488,6 +2532,221 @@ export const DokuWorkspace: React.FC<DokuWorkspaceProps> = ({
         <div className="space-y-6">
           {/* Suara Notifikasi Pesanan Masuk (Volume, Pengulangan, & Uji Suara) */}
           <OrderSoundSettingsSection />
+
+          {/* Pengaturan Jam Operasional Pemesanan QR (Kamar & Meja Restoran Terpisah) */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+              <div>
+                <div className="flex items-center gap-2 text-base font-bold text-slate-900">
+                  <Clock className="w-5 h-5 text-[#14532d]" />
+                  <span>Jam Operasional Pemesanan QR Restoran (WIB)</span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Atur jam buka & tutup pemesanan mandiri tamu secara terpisah untuk <strong>QR Kamar (In-Room Dining)</strong> dan <strong>QR Meja Restoran</strong>.
+                  {settings?.current_time_wib ? ` Waktu server saat ini: ${settings.current_time_wib} WIB.` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSaveSettings}
+                disabled={settingsSaving || settingsLoading}
+                className="px-5 py-2.5 rounded-xl bg-[#14532d] text-white text-xs font-bold hover:bg-emerald-900 disabled:opacity-50 shadow-sm flex items-center gap-2 cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                <span>{settingsSaving ? 'Menyimpan...' : 'Simpan Jam Operasional'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              {/* KARTU 1: QR KAMAR (IN-ROOM DINING) */}
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                      <span>1. QR Kamar (In-Room Dining)</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          !roomForceClosedDraft && (settings?.room_order_is_open_now ?? true)
+                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                            : 'bg-rose-100 text-rose-800 border border-rose-200'
+                        }`}
+                      >
+                        {!roomForceClosedDraft && (settings?.room_order_is_open_now ?? true)
+                          ? '● Sedang Buka'
+                          : '● Sedang Tutup'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Batasi waktu pemesanan makanan/minuman dari QR di dalam kamar tamu.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRoomHoursEnabledDraft(!roomHoursEnabledDraft)}
+                    className={`w-12 h-6 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer ${
+                      roomHoursEnabledDraft ? 'bg-emerald-700' : 'bg-slate-300'
+                    }`}
+                    title="Aktifkan pembatasan jam operasional QR Kamar"
+                  >
+                    <div
+                      className={`w-5 h-5 rounded-full bg-white shadow transform transition-transform ${
+                        roomHoursEnabledDraft ? 'translate-x-6' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Jam Buka (WIB)
+                    </label>
+                    <input
+                      type="time"
+                      value={roomOpenTimeDraft}
+                      disabled={!roomHoursEnabledDraft}
+                      onChange={(e) => setRoomOpenTimeDraft(e.target.value || '07:00')}
+                      className="w-full px-3 py-2 text-xs font-bold rounded-xl border border-slate-200 bg-white text-slate-900 disabled:opacity-50"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Jam Tutup / Last Order (WIB)
+                    </label>
+                    <input
+                      type="time"
+                      value={roomCloseTimeDraft}
+                      disabled={!roomHoursEnabledDraft}
+                      onChange={(e) => setRoomCloseTimeDraft(e.target.value || '22:00')}
+                      className="w-full px-3 py-2 text-xs font-bold rounded-xl border border-slate-200 bg-white text-slate-900 disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-white border border-slate-200">
+                  <div>
+                    <div className="text-xs font-bold text-slate-800">Tutup Sementara (Force Close)</div>
+                    <div className="text-[11px] text-slate-500">
+                      Aktifkan jika dapur sedang penuh/istirahat meskipun masih di jam buka.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={roomForceClosedDraft}
+                    onChange={(e) => setRoomForceClosedDraft(e.target.checked)}
+                    className="w-4 h-4 rounded text-rose-600 focus:ring-rose-500 cursor-pointer"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Pesan Kustom Saat Tutup (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={roomClosedMsgDraft}
+                    onChange={(e) => setRoomClosedMsgDraft(e.target.value)}
+                    placeholder={`Default: Jam operasional pemesanan pukul ${roomOpenTimeDraft} – ${roomCloseTimeDraft} WIB`}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white text-slate-800"
+                  />
+                </div>
+              </div>
+
+              {/* KARTU 2: QR MEJA RESTORAN (DINE-IN) */}
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                      <span>2. QR Meja Restoran (Dine-In)</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          !tableForceClosedDraft && (settings?.table_order_is_open_now ?? true)
+                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                            : 'bg-rose-100 text-rose-800 border border-rose-200'
+                        }`}
+                      >
+                        {!tableForceClosedDraft && (settings?.table_order_is_open_now ?? true)
+                          ? '● Sedang Buka'
+                          : '● Sedang Tutup'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Batasi waktu pemesanan dari QR di meja restoran, gazebo, atau area kolam.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTableHoursEnabledDraft(!tableHoursEnabledDraft)}
+                    className={`w-12 h-6 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer ${
+                      tableHoursEnabledDraft ? 'bg-emerald-700' : 'bg-slate-300'
+                    }`}
+                    title="Aktifkan pembatasan jam operasional QR Meja"
+                  >
+                    <div
+                      className={`w-5 h-5 rounded-full bg-white shadow transform transition-transform ${
+                        tableHoursEnabledDraft ? 'translate-x-6' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Jam Buka (WIB)
+                    </label>
+                    <input
+                      type="time"
+                      value={tableOpenTimeDraft}
+                      disabled={!tableHoursEnabledDraft}
+                      onChange={(e) => setTableOpenTimeDraft(e.target.value || '07:00')}
+                      className="w-full px-3 py-2 text-xs font-bold rounded-xl border border-slate-200 bg-white text-slate-900 disabled:opacity-50"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Jam Tutup / Last Order (WIB)
+                    </label>
+                    <input
+                      type="time"
+                      value={tableCloseTimeDraft}
+                      disabled={!tableHoursEnabledDraft}
+                      onChange={(e) => setTableCloseTimeDraft(e.target.value || '22:00')}
+                      className="w-full px-3 py-2 text-xs font-bold rounded-xl border border-slate-200 bg-white text-slate-900 disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-white border border-slate-200">
+                  <div>
+                    <div className="text-xs font-bold text-slate-800">Tutup Sementara (Force Close)</div>
+                    <div className="text-[11px] text-slate-500">
+                      Aktifkan jika restoran/meja sedang ditutup sementara untuk umum.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={tableForceClosedDraft}
+                    onChange={(e) => setTableForceClosedDraft(e.target.checked)}
+                    className="w-4 h-4 rounded text-rose-600 focus:ring-rose-500 cursor-pointer"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Pesan Kustom Saat Tutup (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={tableClosedMsgDraft}
+                    onChange={(e) => setTableClosedMsgDraft(e.target.value)}
+                    placeholder={`Default: Jam operasional pemesanan pukul ${tableOpenTimeDraft} – ${tableCloseTimeDraft} WIB`}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white text-slate-800"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
 
           <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-6">
           {/* Top Bar */}
