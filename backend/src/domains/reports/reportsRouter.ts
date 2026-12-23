@@ -875,6 +875,7 @@ export function createReportsRouter(pool: Pool): Router {
                   WHERE t.property_id = b.property_id
                     AND t.reservation_id = r.id
                     AND t.transaction_type = 'SALE'
+                    AND UPPER(COALESCE(t.category_code, '')) NOT IN ('MINIBAR_SALES', 'PENALTY_INCOME', 'OTHER_INCOME')
                     AND t.deleted_at IS NULL
                     AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
                 ),
@@ -889,9 +890,9 @@ export function createReportsRouter(pool: Pool): Router {
                     AND COALESCE(fe_ex.is_voided, FALSE) = FALSE
                     AND COALESCE(UPPER(fe_ex.status), 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
                     AND (
-                      UPPER(COALESCE(fe_ex.entry_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
-                      OR UPPER(COALESCE(fe_ex.source_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
-                      OR UPPER(COALESCE(fe_ex.revenue_category, '')) = 'MINIBAR_SALES'
+                      UPPER(COALESCE(fe_ex.entry_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST', 'PENALTY')
+                      OR UPPER(COALESCE(fe_ex.source_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST', 'PENALTY')
+                      OR UPPER(COALESCE(fe_ex.revenue_category, '')) IN ('MINIBAR_SALES', 'OTHER_INCOME', 'PENALTY_INCOME')
                     )
                 ),
                 0
@@ -2194,7 +2195,7 @@ export function createReportsRouter(pool: Pool): Router {
                   WHERE t.property_id = b.property_id
                     AND t.reservation_id = r.id
                     AND t.transaction_type = 'SALE'
-                    AND UPPER(COALESCE(t.category_code, '')) != 'MINIBAR_SALES'
+                    AND UPPER(COALESCE(t.category_code, '')) NOT IN ('MINIBAR_SALES', 'PENALTY_INCOME', 'OTHER_INCOME')
                     AND t.deleted_at IS NULL
                     AND COALESCE(t.transaction_status, 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
                 ),
@@ -2209,16 +2210,18 @@ export function createReportsRouter(pool: Pool): Router {
                     AND COALESCE(fe_ex.is_voided, FALSE) = FALSE
                     AND COALESCE(UPPER(fe_ex.status), 'POSTED') NOT IN ('VOIDED', 'CANCELLED', 'REVERSED')
                     AND (
-                      UPPER(COALESCE(fe_ex.entry_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
-                      OR UPPER(COALESCE(fe_ex.source_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
-                      OR UPPER(COALESCE(fe_ex.revenue_category, '')) = 'MINIBAR_SALES'
+                      UPPER(COALESCE(fe_ex.entry_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST', 'PENALTY')
+                      OR UPPER(COALESCE(fe_ex.source_type, '')) IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST', 'PENALTY')
+                      OR UPPER(COALESCE(fe_ex.revenue_category, '')) IN ('MINIBAR_SALES', 'OTHER_INCOME', 'PENALTY_INCOME')
                     )
                     AND EXISTS (
                       SELECT 1 FROM folio_entries fe_rc
                       WHERE fe_rc.reservation_id = r.id
                         AND fe_rc.direction = 'DEBIT'
                         AND COALESCE(fe_rc.is_voided, FALSE) = FALSE
-                        AND UPPER(COALESCE(fe_rc.entry_type, '')) NOT IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST')
+                        AND UPPER(COALESCE(fe_rc.entry_type, '')) NOT IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST', 'PENALTY')
+                        AND UPPER(COALESCE(fe_rc.source_type, '')) NOT IN ('MINIBAR', 'POS_ORDER', 'POS', 'EXTRA_BREAKFAST', 'PENALTY')
+                        AND UPPER(COALESCE(fe_rc.revenue_category, '')) NOT IN ('MINIBAR_SALES', 'OTHER_INCOME', 'PENALTY_INCOME')
                     )
                 ),
                 0
