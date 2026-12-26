@@ -2,6 +2,14 @@ import { Router, Request, Response } from 'express';
 import type { Pool } from 'pg';
 import { requireAuth } from '../auth/authMiddleware';
 import {
+  getHolidaysInRange,
+  classifyDateSeason,
+  calculateAiAdjustmentPercent,
+  roundHotelRate,
+  PricingStrategyMode,
+  AiRateRecommendationItem
+} from './indonesianHolidays';
+import {
   applyBatchInlineRateUpdates,
   applyBulkRateOverrides,
   calculatePriceQuote,
@@ -443,6 +451,104 @@ export function createPricingRouter(pool: Pool): Router {
       res.json(snapshots);
     } catch (err: any) {
       res.status(400).json({ error: err.message || 'Failed to fetch reservation rate snapshots' });
+    }
+  });
+
+  // ==========================================================================
+  // AI RATE ADVISOR & INDONESIAN HOLIDAYS
+  // ==========================================================================
+
+  router.get('/ai-rate-advisor/holidays', async (req: Request, res: Response) => {
+    try {
+      const startDate = String(req.query.start_date || '');
+      const endDate = String(req.query.end_date || '');
+      if (!startDate || !endDate) {
+        return res.status(400).json({ error: 'start_date and end_date are required (YYYY-MM-DD).' });
+      }
+      const holidays = getHolidaysInRange(startDate, endDate);
+      res.json({ success: true, holidays });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Failed to fetch holidays' });
+    }
+  });
+
+  router.get('/ai-rate-advisor/recommendations', async (req: Request, res: Response) => {
+    try {
+      const propertyId = getPropertyId(req);
+      const startDate = String(req.query.start_date || '');
+      const endDate = String(req.query.end_date || '');
+      const strategy = (String(req.query.strategy || 'MODERATE').toUpperCase() as PricingStrategyMode);
+      const roomTypeId = req.query.room_type_id ? Number(req.query.room_type_id) : undefined;
+
+      if (!startDate || !endDate) {
+        return res.status(400).json({ error: 'start_date and end_date are required (YYYY-MM-DD).' });
+      }
+
+      // Fetch matrix data for the date window
+      const matrix = await getPropertyRateInventoryMatrix(pool, propertyId, startDate, endDate);
+
+      const items: AiRateRecommendationItem[] = [];
+
+      const targetRoomTypes = roomTypeId
+        ? matrix.room_types.filter((rt) => rt.room_type_id === roomTypeId)
+        : matrix.room_types;
+
+      for (const d of matrix.dates) {
+        const dateStr = d.date;
+        const { season, holiday, isLongWeekend, reason } = classifyDateSeason(dateStr);
+        const percentChange = calculateAiAdjustmentPercent(dateStr, season, strategy);
+
+        // Only include dates where adjustment is recommended or there's an official holiday/season
+        const isActionable = percentChange !== 0 || holiday !== null;
+        if (!isActionable) continue;
+
+        const plans: AiRateRecommendationItem['plans'] = [];
+
+        for (const rt of targetRoomTypes) {
+          for (const rp of rt.rate_plans) {
+            const baseRate = Number(rp.rate_plan.base_rate);
+            const dayCell = rp.days[dateStr];
+            const currentRate = dayCell ? Number(dayCell.effective_rate) : baseRate;
+            const recommendedRate = roundHotelRate(baseRate * (1 + percentChange / 100));
+
+            plans.push({
+              rate_plan_id: rp.rate_plan.id,
+              rate_plan_name: rp.rate_plan.name,
+              room_type_id: rt.room_type_id,
+              room_type_name: rt.name,
+              base_rate: baseRate,
+              current_rate: currentRate,
+              recommended_rate: recommendedRate
+            });
+          }
+        }
+
+        items.push({
+          date: dateStr,
+          day_of_week: d.day_of_week,
+          day_name: d.day_name,
+          holiday_name: holiday ? holiday.name : null,
+          holiday_type: holiday ? holiday.type : isLongWeekend ? 'PEAK_CELEBRATION' : season === 'REGULAR_WEEKEND' ? 'WEEKEND' : season === 'LOW_SEASON' ? 'LOW_SEASON' : null,
+          holiday_source: holiday ? holiday.source : isLongWeekend ? 'Kalender Wisata / Long Weekend' : null,
+          is_long_weekend: isLongWeekend,
+          season_category: season,
+          percent_change: percentChange,
+          reason,
+          plans
+        });
+      }
+
+      res.json({
+        success: true,
+        property_id: propertyId,
+        strategy,
+        start_date: startDate,
+        end_date: endDate,
+        recommendations_count: items.length,
+        items
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Failed to generate AI rate recommendations' });
     }
   });
 

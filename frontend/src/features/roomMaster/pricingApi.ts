@@ -344,6 +344,51 @@ export interface PriceQuoteResult {
   };
 }
 
+export interface IndonesianHoliday {
+  date: string;
+  name: string;
+  type: 'NATIONAL_HOLIDAY' | 'JOINT_LEAVE' | 'PEAK_CELEBRATION';
+  source: string;
+  is_high_season?: boolean;
+  notes?: string;
+}
+
+export type PricingStrategyMode = 'MODERATE' | 'AGGRESSIVE' | 'VOLUME';
+
+export interface AiRateRecommendationPlanItem {
+  rate_plan_id: number;
+  rate_plan_name: string;
+  room_type_id: number;
+  room_type_name: string;
+  base_rate: number;
+  current_rate: number;
+  recommended_rate: number;
+}
+
+export interface AiRateRecommendationItem {
+  date: string;
+  day_of_week: number;
+  day_name: string;
+  holiday_name: string | null;
+  holiday_type: 'NATIONAL_HOLIDAY' | 'JOINT_LEAVE' | 'PEAK_CELEBRATION' | 'WEEKEND' | 'LOW_SEASON' | null;
+  holiday_source: string | null;
+  is_long_weekend: boolean;
+  season_category: 'PEAK' | 'HIGH' | 'REGULAR_WEEKEND' | 'LOW_SEASON' | 'NORMAL';
+  percent_change: number;
+  reason: string;
+  plans: AiRateRecommendationPlanItem[];
+}
+
+export interface AiRateRecommendationResponse {
+  success: boolean;
+  property_id: number;
+  strategy: PricingStrategyMode;
+  start_date: string;
+  end_date: string;
+  recommendations_count: number;
+  items: AiRateRecommendationItem[];
+}
+
 const API_BASE = '/api/pricing';
 
 async function handleResponse<T>(res: Response): Promise<T> {
@@ -609,5 +654,35 @@ export const pricingApi = {
   async getReservationRateSnapshots(propertyId: number, reservationId: number): Promise<ReservationNightlyRate[]> {
     const res = await authenticatedFetch(`${API_BASE}/reservations/${reservationId}/rate-snapshots?property_id=${propertyId}`);
     return handleResponse<ReservationNightlyRate[]>(res);
+  },
+
+  async getHolidays(startDate: string, endDate: string): Promise<IndonesianHoliday[]> {
+    const res = await authenticatedFetch(
+      `${API_BASE}/ai-rate-advisor/holidays?start_date=${encodeURIComponent(startDate)}&end_date=${encodeURIComponent(endDate)}`
+    );
+    const json = await handleResponse<{ success: boolean; holidays: IndonesianHoliday[] }>(res);
+    return json.holidays || [];
+  },
+
+  async getAiRateRecommendations(
+    propertyId: number,
+    params: {
+      startDate: string;
+      endDate: string;
+      strategy?: PricingStrategyMode;
+      roomTypeId?: number;
+    }
+  ): Promise<AiRateRecommendationResponse> {
+    const query = new URLSearchParams({
+      property_id: String(propertyId),
+      start_date: params.startDate,
+      end_date: params.endDate,
+      strategy: params.strategy || 'MODERATE'
+    });
+    if (params.roomTypeId) {
+      query.set('room_type_id', String(params.roomTypeId));
+    }
+    const res = await authenticatedFetch(`${API_BASE}/ai-rate-advisor/recommendations?${query.toString()}`);
+    return handleResponse<AiRateRecommendationResponse>(res);
   }
 };

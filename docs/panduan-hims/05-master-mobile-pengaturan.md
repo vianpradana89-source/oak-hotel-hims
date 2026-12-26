@@ -152,6 +152,23 @@ Digunakan untuk memantau ketersediaan kamar harian sekaligus mengatur perubahan 
    - Klik tombol **Bulk Update Tarif** untuk mengubah harga dalam rentang periode panjang sekaligus (misal: 1 Januari s/d 1 Maret).
    - **Pengecualian Tanggal (Lewati Tanggal Tertentu)**: Jika terdapat tanggal tertentu di tengah periode yang tidak ingin ikut diubah (contoh: tanggal 6, 7, 8 Februari saat libur khusus), pilih tanggal tersebut pada bagian **Pengecualian Tanggal** lalu klik **+ Kecualikan Tanggal** (atau gunakan tombol **Pilih Cepat dari Daftar Tanggal**).
    - Klik **Pratinjau Perubahan** untuk memeriksa rincian tanggal yang akan diperbarui beserta jumlah hari yang dikecualikan, kemudian klik **Terapkan Perubahan Massal**.
+3. **Fitur Analisa AI & Rekomendasi Tarif Dinamis (Hari Libur Nasional Setneg & Musim)**:
+   - **Lencana Hari Libur Resmi di Matriks Harga**: Sistem secara otomatis memuat kalender hari libur nasional dan cuti bersama resmi Republik Indonesia (SKB 3 Menteri via Sekretariat Negara RI / `setneg.go.id`) dan menampilkan lencana (*badge*) merah/oranye beserta nama hari libur pada kolom tanggal matriks (contoh: *Tahun Baru Masehi*, *Hari Raya Idul Fitri*, *Waisak*, dll.).
+   - **Tombol Analisa AI & Tarif**: Klik tombol bergradasi emas **Analisa AI & Tarif** di bilah atas untuk membuka modul asisten harga pintar.
+   - **Rekomendasi Tarif Otomatis (+% dan -%)**:
+     - **Peak Season & Libur Akbar** (Tahun Baru, Idul Fitri): Rekomendasi kenaikan +30% s/d +50%.
+     - **Hari Libur Nasional & Long Weekend / Harpitnas**: Rekomendasi kenaikan +15% s/d +25%.
+     - **Reguler Akhir Pekan** (Jumat & Sabtu): Rekomendasi penyesuaian +10% s/d +15%.
+     - **Low Season Weekday** (Senin s/d Kamis): Rekomendasi harga promo -10% s/d -20% untuk memicu volume penjualan kamar.
+   - **Pilihan Strategi Harga**:
+     - *Moderat (Rekomendasi)*: Keseimbangan optimal antara margin tarif dan tingkat keterisian (*occupancy*).
+     - *Agresif (Maksimal Revenue)*: Memaksimalkan pendapatan kamar pada puncak permintaan pasar.
+     - *Volume (Tingkatkan Okupansi)*: Menurunkan tarif dasar saat hari sepi untuk menarik tamu menginap.
+   - **Filter Cepat & Pemilihan Tanggal Tertentu**:
+     - Anda bebas memilih apakah ingin menerapkan rekomendasi ke **Semua Tanggal**, hanya **Libur Nasional & Cuti Bersama Setneg**, **Peak Season & Long Weekend**, atau **Promo Low Season**.
+     - Setiap tanggal memiliki kotak centang (*checkbox*), sehingga Anda dapat memilih tanggal tertentu saja sesuai kebutuhan tanpa harus merubah seluruh sel kalender.
+     - Tersedia pratinjau perbandingan harga dasar (BAR), harga berlaku, dan harga rekomendasi AI per paket tarif sebelum diterapkan.
+   - **Terapkan 1-Klik**: Klik **Terapkan Rekomendasi AI** untuk memperbarui kalender tarif secara otomatis.
 
 ---
 

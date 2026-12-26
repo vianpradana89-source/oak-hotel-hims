@@ -19,12 +19,14 @@ import {
 } from 'lucide-react';
 import { pricingApi } from './pricingApi';
 import { roomMasterApi } from './roomMasterApi';
+import AiRateAdvisorModal from './AiRateAdvisorModal';
 import type {
   RatePlan,
   RateCalendarMatrix,
   RateCalendarDay,
   BulkRateOverridePreviewResult,
-  RateInventoryMatrixResponse
+  RateInventoryMatrixResponse,
+  IndonesianHoliday
 } from './pricingApi';
 import type { RoomType } from './roomMasterTypes';
 
@@ -133,6 +135,10 @@ export default function RateCalendarView({
   const [showOrderModal, setShowOrderModal] = useState<boolean>(false);
   const [reorderingTypes, setReorderingTypes] = useState<boolean>(false);
 
+  // AI Rate Advisor Modal & National Holiday Badges
+  const [showAiAdvisorModal, setShowAiAdvisorModal] = useState<boolean>(false);
+  const [holidaysMap, setHolidaysMap] = useState<Record<string, IndonesianHoliday>>({});
+
   // Reset to BAR per Room Type & Rate Plan State
   const [confirmResetGroup, setConfirmResetGroup] = useState<RateInventoryMatrixResponse['room_types'][number] | null>(null);
   const [resettingRoomTypeId, setResettingRoomTypeId] = useState<number | null>(null);
@@ -234,6 +240,27 @@ export default function RateCalendarView({
   useEffect(() => {
     void loadRateInventoryGrid();
   }, [loadRateInventoryGrid]);
+
+  // Load National Holidays (Setneg/SKB 3 Menteri) for active matrix dates
+  useEffect(() => {
+    let active = true;
+    pricingApi
+      .getHolidays(matrixStartDate, matrixEndDate)
+      .then((hols) => {
+        if (!active) return;
+        const map: Record<string, IndonesianHoliday> = {};
+        for (const h of hols) {
+          map[h.date] = h;
+        }
+        setHolidaysMap(map);
+      })
+      .catch((err) => {
+        console.error('Gagal memuat daftar libur nasional:', err);
+      });
+    return () => {
+      active = false;
+    };
+  }, [matrixStartDate, matrixEndDate]);
 
   // Filtered Rate Plans by selectedRoomTypeId
   const filteredRatePlans = useMemo(() => {
@@ -910,18 +937,29 @@ export default function RateCalendarView({
             <button
               type="button"
               onClick={() => setShowOrderModal(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-stone-700 bg-white hover:bg-stone-50 rounded-lg border border-stone-300 transition"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-stone-700 bg-white hover:bg-stone-50 rounded-lg border border-stone-300 transition cursor-pointer"
               title="Atur urutan posisi tampilan tipe kamar (contoh: Deluxe 1, Standard 2)"
             >
               <ListOrdered className="w-3.5 h-3.5 text-emerald-800" />
               Susun Tipe Kamar
             </button>
 
+            {/* AI Rate Advisor CTA */}
+            <button
+              type="button"
+              onClick={() => setShowAiAdvisorModal(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-extrabold text-amber-950 bg-gradient-to-r from-amber-200 via-amber-300 to-amber-200 hover:from-amber-300 hover:to-amber-400 border border-amber-400/80 rounded-lg shadow-xs transition cursor-pointer"
+              title="Analisa Libur Nasional (Setneg), Peak Season, Long Weekend, dan Rekomendasi Kenaikan/Penurunan Tarif Dinamis"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-800 fill-amber-400" />
+              <span>Analisa AI &amp; Tarif</span>
+            </button>
+
             {/* Bulk Update CTA */}
             <button
               type="button"
               onClick={() => handleOpenBulkModal()}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-[#123524] hover:bg-emerald-950 rounded-lg shadow-sm transition"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-[#123524] hover:bg-emerald-950 rounded-lg shadow-sm transition cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5 text-amber-300" />
               Bulk Update Tarif
@@ -1030,23 +1068,42 @@ export default function RateCalendarView({
                       const [, mNum, dayNum] = d.date.split('-').map(Number);
                       const isWeekend = d.day_of_week >= 6;
                       const isToday = d.date === todayStr;
+                      const holiday = holidaysMap[d.date];
+                      const isCutiBersama = holiday?.type === 'JOINT_LEAVE';
+
                       return (
                         <th
                           key={d.date}
                           className={`min-w-[92px] px-1.5 py-1.5 text-center border-r border-stone-200/80 ${
                             isToday
                               ? 'bg-emerald-900/10 text-emerald-950'
-                              : isWeekend
-                                ? 'bg-amber-50/70 text-amber-900'
-                                : 'bg-stone-50 text-stone-700'
+                              : holiday
+                                ? isCutiBersama
+                                  ? 'bg-amber-50/90 text-amber-950 border-b-2 border-b-amber-400'
+                                  : 'bg-rose-50/90 text-rose-950 border-b-2 border-b-rose-400'
+                                : isWeekend
+                                  ? 'bg-amber-50/70 text-amber-900'
+                                  : 'bg-stone-50 text-stone-700'
                           }`}
                         >
-                          <div className="text-[10px] font-semibold uppercase tracking-tight opacity-75">
-                            {d.day_name}
+                          <div className="flex items-center justify-center gap-1 text-[10px] font-semibold uppercase tracking-tight opacity-75">
+                            <span>{d.day_name}</span>
+                            {holiday && (
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  isCutiBersama ? 'bg-amber-500' : 'bg-rose-500'
+                                }`}
+                                title={isCutiBersama ? 'Cuti Bersama' : 'Hari Libur Nasional'}
+                              />
+                            )}
                           </div>
                           <div
                             className={`text-sm font-extrabold leading-tight ${
-                              isToday ? 'text-emerald-900 underline decoration-2' : ''
+                              isToday
+                                ? 'text-emerald-900 underline decoration-2'
+                                : holiday && !isCutiBersama
+                                  ? 'text-rose-700'
+                                  : ''
                             }`}
                           >
                             {String(dayNum).padStart(2, '0')}
@@ -1054,6 +1111,18 @@ export default function RateCalendarView({
                           <div className="text-[10px] font-medium opacity-70">
                             {SHORT_MONTHS[(mNum || 1) - 1]}
                           </div>
+                          {holiday && (
+                            <div
+                              className={`mt-0.5 px-1 py-0.2 text-[9px] font-bold rounded truncate max-w-[86px] mx-auto cursor-help ${
+                                isCutiBersama
+                                  ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                  : 'bg-rose-100 text-rose-900 border border-rose-300'
+                              }`}
+                              title={`${isCutiBersama ? 'Cuti Bersama' : 'Libur Nasional'} (Setneg): ${holiday.name}`}
+                            >
+                              {holiday.name}
+                            </div>
+                          )}
                         </th>
                       );
                     })}
@@ -2083,6 +2152,21 @@ export default function RateCalendarView({
           </div>
         </div>
       )}
+
+      {/* MODAL: AI RATE ADVISOR & NATIONAL HOLIDAY PRICING */}
+      <AiRateAdvisorModal
+        isOpen={showAiAdvisorModal}
+        onClose={() => setShowAiAdvisorModal(false)}
+        propertyId={propertyId}
+        initialStartDate={matrixStartDate}
+        initialEndDate={matrixEndDate}
+        roomTypes={roomTypes}
+        onApplied={(msg) => {
+          onChanged(msg);
+          void loadRateInventoryGrid();
+          void loadMatrix();
+        }}
+      />
     </div>
   );
 }
