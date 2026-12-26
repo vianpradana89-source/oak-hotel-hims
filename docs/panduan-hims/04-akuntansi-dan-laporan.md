@@ -320,7 +320,7 @@ Tab Penjualan menyediakan dropdown sub-mode untuk membedah sumber pendapatan:
 
 ##### Ringkasan Kartu Metrik (KPI) Penjualan & Rekonsiliasi Kas/Piutang:
 Header Tab Penjualan dilengkapi 8 kartu indikator finansial:
-1. **Total Transaksi**: Akumulasi seluruh transaksi pada tampilan aktif (kamar menginap, pesanan F&B POS, dan minibar).
+1. **Total Transaksi**: Akumulasi seluruh transaksi pada tampilan aktif (kamar menginap, pesanan F&B POS, dan minibar). Pada mode *Ringkas per Transaksi*, kartu menampilkan jumlah total transaksi/kamar ringkas dengan keterangan jumlah baris rincian item (contoh: `145` transaksi ringkas dari `551` rincian item).
 2. **Total Biaya**: Total tagihan kotor (*Gross Revenue*) sebelum potongan diskon, dilengkapi rincian nilai bersih (*Net: Rp ... setelah diskon*).
 3. **Total Diskon**: Akumulasi potongan harga kamar dan promo POS. Kartu ini beradaptasi secara dinamis mengikuti filter aktif (misalnya saat memfilter *Laporan Penjualan Item* atau menyaring nama tamu tertentu).
 4. **Jumlah Bayar**: Uang riil yang **sudah diterima / disetor lunas** (*Realized Cash / Bank / QRIS*), termasuk kamar jaminan voucher OTA (*OTA Collect Settled*).
@@ -328,6 +328,19 @@ Header Tab Penjualan dilengkapi 8 kartu indikator finansial:
 6. **Total HPP**: Beban pokok penjualan dari master produk/menu makanan.
 7. **Total Laba**: Estimasi laba kotor operasional (*Net Sales - Total HPP*).
 8. **Complimentary**: Jumlah transaksi kamar atau produk gratis untuk promosi/relasi hotel.
+
+##### Tampilan Ringkas per Transaksi (Mode Akordeon) vs Semua Baris:
+Untuk mencegah tabel memanjang dan menampilkan nama tamu berulang-ulang ketika memesan beberapa item sarapan, minibar, atau reservasi multi-kamar, OAK HIMS menyediakan fitur pengelompokan transaksi otomatis:
+1. **Mode Ringkas per Transaksi (Bawaan / Default)**:
+   - **Laporan Penjualan Item & Minibar**: Mengelompokkan seluruh menu/item yang dipesan dalam satu kamar atau satu pesanan POS ke dalam 1 baris utama (misal: kamar 201 memesan `BF OMELET` dan `BF POTONGAN BUAH`, keduanya dirangkum menjadi 1 baris ringkas dengan lencana jumlah item `2 item`).
+   - **Laporan Penjualan Kamar**: Mengelompokkan reservasi multi-kamar dengan nomor booking yang sama ke dalam 1 baris ringkas (misal: pemesanan 2 kamar sekaligus menampilkan lencana `2 Kamar (202, 205)`). Untuk reservasi 1 kamar tetap tampil normal.
+   - **Laporan Rincian Penjualan**: Menggabungkan seluruh tagihan kamar menginap dan pesanan resto/minibar dalam satu folio reservasi ke dalam 1 baris utama (misal: `1 Kamar + 4 Item POS/Minibar`).
+2. **Buka / Tutup Rincian Transaksi (Akordeon)**:
+   - Di sebelah kiri nomor booking terdapat ikon panah (**`▶`** / **`▼`**). Klik pada baris atau ikon tersebut untuk membuka rincian satuan di bawahnya yang ditandai dengan garis tepi hijau emerald dan label panah (`↳ item #1`, `↳ kamar #1`).
+   - Tersedia tombol pintasan **Buka Semua** dan **Tutup Semua** di sisi kanan bilah tabel untuk membuka atau menutup seluruh rincian transaksi sekaligus.
+3. **Peralihan ke Mode `Semua Baris`**:
+   - Klik tombol **Semua Baris** pada bilah tabel jika ingin melihat tabel data mendatar (*flat*) di mana setiap item atau kamar tampil satu per satu per baris seperti format laporan klasik.
+   - Seluruh perhitungan angka finansial (Total Biaya, Diskon, Jumlah Bayar, Piutang, HPP, dan Laba) tetap 100% konsisten dan identik di kedua mode tampilan.
 
 > [!TIP]
 > **Rumus Rekonsiliasi Finansial Laporan Penjualan**:

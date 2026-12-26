@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   LoadingState,
   ErrorState,
@@ -15,6 +15,8 @@ import {
   IconBarChart3,
   IconBedDouble,
   IconCheck,
+  IconChevronDown,
+  IconChevronRight,
   IconCopy,
   IconFileText,
   IconGift,
@@ -22,6 +24,7 @@ import {
   IconLayers,
   IconPackage,
   IconReceipt,
+  IconRows2,
   IconSearch,
   IconUsers,
   IconXCircle,
@@ -182,6 +185,192 @@ interface UnifiedSaleRow {
   estimatedCompValue: number;
 }
 
+interface GroupedSaleRow {
+  groupKey: string;
+  source: 'POS' | 'KAMAR' | 'MINIBAR' | 'MIXED';
+  bookingOrOrderNo: string;
+  txDate: string;
+  txDisplayDate: string;
+  customerName: string;
+  summaryItemName: string;
+  roomLabel: string;
+  durationOrQty: string;
+  grossTotal: number;
+  netTotal: number;
+  roomRate: number;
+  discountAmount: number;
+  amountPaid: number;
+  statusBadge: string;
+  paymentMethod: string;
+  attachmentId: number | null;
+  paymentEvidenceId: number | null;
+  otaVoucherId: number | null;
+  buktiBayarPath: string | null;
+  reservationId: number | null;
+  hpp: number;
+  unitPrice: number;
+  profit: number;
+  isComplimentary: boolean;
+  estimatedCompValue: number;
+  items: UnifiedSaleRow[];
+}
+
+function buildGroupedSaleRows(rows: UnifiedSaleRow[], mode: SalesReportMode): GroupedSaleRow[] {
+  const map = new Map<string, UnifiedSaleRow[]>();
+
+  for (const r of rows) {
+    let groupKey = '';
+    if (mode === 'penjualan_item' || mode === 'penjualan_minibar') {
+      const cleanRoom = r.roomLabel && r.roomLabel !== '-' ? r.roomLabel.trim() : '';
+      if (cleanRoom) {
+        groupKey = `${r.bookingOrOrderNo || 'NO_BID'}__${cleanRoom}`;
+      } else {
+        groupKey = r.bookingOrOrderNo || r.key;
+      }
+    } else {
+      groupKey = r.bookingOrOrderNo || r.key;
+    }
+
+    if (!map.has(groupKey)) {
+      map.set(groupKey, []);
+    }
+    map.get(groupKey)!.push(r);
+  }
+
+  const result: GroupedSaleRow[] = [];
+
+  for (const [groupKey, items] of map.entries()) {
+    const first = items[0];
+    const isSingle = items.length === 1;
+
+    let grossTotal = 0;
+    let netTotal = 0;
+    let discountAmount = 0;
+    let amountPaid = 0;
+    let hpp = 0;
+    let profit = 0;
+    let estimatedCompValue = 0;
+    let isComplimentary = true;
+
+    for (const it of items) {
+      grossTotal += it.grossTotal;
+      netTotal += it.netTotal;
+      discountAmount += it.discountAmount;
+      amountPaid += it.amountPaid;
+      hpp += it.hpp;
+      profit += it.profit;
+      estimatedCompValue += it.estimatedCompValue;
+      if (!it.isComplimentary) isComplimentary = false;
+    }
+
+    const hasRoom = items.some((it) => it.source === 'KAMAR');
+    const hasPos = items.some((it) => it.source === 'POS');
+    const hasMinibar = items.some((it) => it.source === 'MINIBAR');
+    let source: 'POS' | 'KAMAR' | 'MINIBAR' | 'MIXED' = first.source;
+    if (hasRoom && (hasPos || hasMinibar)) {
+      source = 'MIXED';
+    } else if (hasPos && hasMinibar) {
+      source = 'MIXED';
+    }
+
+    const uniqueRooms = Array.from(
+      new Set(items.map((it) => it.roomLabel).filter((l) => l && l !== '-'))
+    );
+    let roomLabel = first.roomLabel;
+    if (uniqueRooms.length > 1) {
+      roomLabel = `${uniqueRooms.length} Kamar (${uniqueRooms.join(', ')})`;
+    } else if (uniqueRooms.length === 1) {
+      roomLabel = uniqueRooms[0];
+    }
+
+    let summaryItemName = first.itemName;
+    if (!isSingle) {
+      if (mode === 'penjualan_item' || mode === 'penjualan_minibar') {
+        const cleanedNames = items.map((it) => it.itemName.replace(/^\[Minibar\]\s*/, ''));
+        if (cleanedNames.length <= 2) {
+          summaryItemName = cleanedNames.join(' + ');
+        } else {
+          summaryItemName = `${cleanedNames[0]} (+${items.length - 1} item lainnya)`;
+        }
+      } else if (mode === 'penjualan_kamar') {
+        summaryItemName = `${items.length} Kamar (${uniqueRooms.join(', ') || 'Reservasi Grup'})`;
+      } else {
+        const roomCount = items.filter((it) => it.source === 'KAMAR').length;
+        const posCount = items.filter((it) => it.source === 'POS' || it.source === 'MINIBAR').length;
+        if (roomCount > 0 && posCount > 0) {
+          summaryItemName = `${roomCount} Kamar + ${posCount} Item POS/Minibar`;
+        } else if (roomCount > 0) {
+          summaryItemName = `${roomCount} Kamar`;
+        } else {
+          summaryItemName = `${posCount} Item Pesanan`;
+        }
+      }
+    }
+
+    let durationOrQty = first.durationOrQty;
+    if (!isSingle) {
+      if (mode === 'penjualan_item' || mode === 'penjualan_minibar') {
+        const totalItemsCount = items.reduce((sum, it) => {
+          const match = /(\d+)\s*item/.exec(it.durationOrQty);
+          return sum + (match ? parseInt(match[1], 10) : 1);
+        }, 0);
+        durationOrQty = `${totalItemsCount} item`;
+      } else if (mode === 'penjualan_kamar') {
+        durationOrQty = `${items.length} kamar`;
+      } else {
+        durationOrQty = `${items.length} rincian`;
+      }
+    }
+
+    const uniqueStatuses = Array.from(new Set(items.map((it) => it.statusBadge)));
+    const statusBadge = uniqueStatuses.length === 1 ? uniqueStatuses[0] : first.statusBadge;
+
+    const uniquePayMethods = Array.from(new Set(items.map((it) => it.paymentMethod)));
+    const paymentMethod = uniquePayMethods.length === 1 ? uniquePayMethods[0] : uniquePayMethods.join(', ');
+
+    const itemWithEvidence =
+      items.find(
+        (it) =>
+          it.paymentEvidenceId ||
+          it.attachmentId ||
+          it.otaVoucherId ||
+          (it.buktiBayarPath && it.buktiBayarPath.trim())
+      ) || first;
+
+    result.push({
+      groupKey,
+      source,
+      bookingOrOrderNo: first.bookingOrOrderNo,
+      txDate: first.txDate,
+      txDisplayDate: first.txDisplayDate,
+      customerName: first.customerName,
+      summaryItemName,
+      roomLabel,
+      durationOrQty,
+      grossTotal,
+      netTotal,
+      roomRate: first.roomRate,
+      discountAmount,
+      amountPaid,
+      statusBadge,
+      paymentMethod,
+      attachmentId: itemWithEvidence.attachmentId,
+      paymentEvidenceId: itemWithEvidence.paymentEvidenceId,
+      otaVoucherId: itemWithEvidence.otaVoucherId,
+      buktiBayarPath: itemWithEvidence.buktiBayarPath,
+      reservationId: first.reservationId,
+      hpp,
+      unitPrice: first.unitPrice,
+      profit,
+      isComplimentary,
+      estimatedCompValue,
+      items,
+    });
+  }
+
+  return result;
+}
+
 function formatShortStatusBadge(source: 'POS' | 'KAMAR', rawStatus: string, isComp: boolean): string {
   if (isComp) return 'COMP';
   const u = String(rawStatus || '').toUpperCase();
@@ -230,6 +419,9 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
   const [internalMode, setInternalMode] = useState<SalesReportMode>('rincian_penjualan');
   const reportMode = subView ?? internalMode;
   const setReportMode = onSubViewChange ?? setInternalMode;
+
+  const [isGroupedView, setIsGroupedView] = useState<boolean>(true);
+  const [expandedGroupKeys, setExpandedGroupKeys] = useState<Set<string>>(new Set());
 
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [copiedBid, setCopiedBid] = useState<string | null>(null);
@@ -564,55 +756,190 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
 
   const isPosItemOnlyView = reportMode === 'penjualan_item' || reportMode === 'penjualan_minibar';
   const isRoomOnlyView = reportMode === 'penjualan_kamar';
+  const isGroupableMode =
+    reportMode === 'penjualan_item' ||
+    reportMode === 'penjualan_minibar' ||
+    reportMode === 'penjualan_kamar' ||
+    reportMode === 'rincian_penjualan' ||
+    reportMode === 'complimentary_only' ||
+    reportMode === 'discounted_only';
+
+  const toggleGroupExpand = (key: string) => {
+    setExpandedGroupKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  };
+
+  const handleExpandAll = () => {
+    setExpandedGroupKeys(new Set(groupedRows.map((g) => g.groupKey)));
+  };
+
+  const handleCollapseAll = () => {
+    setExpandedGroupKeys(new Set());
+  };
+
+  const groupedRows = useMemo(() => {
+    if (!isGroupedView || !isGroupableMode) return [];
+    const groups = buildGroupedSaleRows(filteredRows, reportMode);
+
+    if (activeSortCol && activeSortCol.dir) {
+      const { col, dir } = activeSortCol;
+      const numericCols = new Set([
+        'grossTotal',
+        'roomRate',
+        'discountAmount',
+        'amountPaid',
+        'hpp',
+        'unitPrice',
+        'profit',
+      ]);
+      groups.sort((a, b) => {
+        if (numericCols.has(col)) {
+          const na = Number((a as any)[col]) || 0;
+          const nb = Number((b as any)[col]) || 0;
+          return dir === 'asc' ? na - nb : nb - na;
+        }
+        const va = String((a as any)[col] || '');
+        const vb = String((b as any)[col] || '');
+        return dir === 'asc' ? va.localeCompare(vb, 'id-ID') : vb.localeCompare(va, 'id-ID');
+      });
+    }
+    return groups;
+  }, [filteredRows, isGroupedView, isGroupableMode, reportMode, activeSortCol]);
 
   const colVals = (colKey: string) => modeRows.map((r) => getColumnDisplayValue(r, colKey));
-  const { paginatedRows, safePage } = paginateRows(filteredRows, page, pageSize);
+  const { paginatedRows: paginatedFlatRows, safePage: safeFlatPage } = paginateRows(
+    filteredRows,
+    page,
+    pageSize
+  );
+  const { paginatedRows: paginatedGroupRows, safePage: safeGroupPage } = paginateRows(
+    groupedRows,
+    page,
+    pageSize
+  );
+
+  const activeSafePage = isGroupedView && isGroupableMode ? safeGroupPage : safeFlatPage;
+  const activeTotalFiltered =
+    isGroupedView && isGroupableMode ? groupedRows.length : filteredRows.length;
+  const activeTotalAll =
+    isGroupedView && isGroupableMode ? groupedRows.length : modeRows.length;
 
   return (
     <div className="space-y-4 min-w-0">
       {/* Top Search & Optional Mode Switcher (if not rendered in parent leftSlot) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        {!subView && (
-          <LaporanDropdown<SalesReportMode>
-            value={reportMode}
-            options={SALES_MODE_OPTIONS}
-            onChange={(m) => {
-              setReportMode(m);
-              setPage(1);
-            }}
-            variant="primary"
-          />
-        )}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {!subView && (
+            <LaporanDropdown<SalesReportMode>
+              value={reportMode}
+              options={SALES_MODE_OPTIONS}
+              onChange={(m) => {
+                setReportMode(m);
+                setPage(1);
+                setExpandedGroupKeys(new Set());
+              }}
+              variant="primary"
+            />
+          )}
 
-        <div className="flex-1 min-w-[220px] max-w-md relative">
-          <IconSearch className="w-3.5 h-3.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              setPage(1);
-            }}
-            placeholder="Cari No. Booking, pelanggan, item, kamar..."
-            className="w-full border border-slate-300 bg-white rounded-lg pl-9 pr-3.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:ring-1 focus:ring-emerald-600"
-          />
+          {isGroupableMode && (
+            <div className="inline-flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 shadow-2xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsGroupedView(true);
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  isGroupedView
+                    ? 'bg-white text-emerald-800 shadow-xs border border-slate-200/80 font-bold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+                title="Kelompokkan transaksi kamar / booking yang sama ke dalam 1 baris ringkas dengan rincian accordion"
+              >
+                <IconLayers className="w-3.5 h-3.5 text-emerald-700" />
+                <span>Ringkas per Transaksi</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsGroupedView(false);
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  !isGroupedView
+                    ? 'bg-white text-emerald-800 shadow-xs border border-slate-200/80 font-bold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+                title="Tampilkan semua baris data secara terpisah tanpa pengelompokan"
+              >
+                <IconRows2 className="w-3.5 h-3.5 text-slate-500" />
+                <span>Semua Baris ({totalTxCount})</span>
+              </button>
+            </div>
+          )}
+
+          {isGroupableMode && isGroupedView && (
+            <div className="hidden sm:flex items-center gap-1 text-[11px] text-slate-600 bg-white border border-slate-200 px-2 py-1 rounded-lg">
+              <button
+                type="button"
+                onClick={handleExpandAll}
+                className="hover:text-emerald-700 font-medium cursor-pointer"
+                title="Buka seluruh rincian transaksi"
+              >
+                Buka Semua
+              </button>
+              <span className="text-slate-300">|</span>
+              <button
+                type="button"
+                onClick={handleCollapseAll}
+                className="hover:text-rose-700 font-medium cursor-pointer"
+                title="Tutup seluruh rincian transaksi"
+              >
+                Tutup Semua
+              </button>
+            </div>
+          )}
         </div>
 
-        {Object.keys(columnFilters).some(
-          (k) => columnFilters[k]?.selectedValues !== undefined || columnFilters[k]?.sortDir
-        ) && (
-          <button
-            type="button"
-            onClick={() => {
-              setColumnFilters({});
-              setActiveSortCol(null);
-              setPage(1);
-            }}
-            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50 cursor-pointer"
-          >
-            Reset Filter Kolom
-          </button>
-        )}
+        <div className="flex items-center gap-2 flex-1 min-w-[220px] max-w-md justify-end">
+          <div className="w-full relative">
+            <IconSearch className="w-3.5 h-3.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Cari No. Booking, pelanggan, item, kamar..."
+              className="w-full border border-slate-300 bg-white rounded-lg pl-9 pr-3.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:ring-1 focus:ring-emerald-600"
+            />
+          </div>
+
+          {Object.keys(columnFilters).some(
+            (k) => columnFilters[k]?.selectedValues !== undefined || columnFilters[k]?.sortDir
+          ) && (
+            <button
+              type="button"
+              onClick={() => {
+                setColumnFilters({});
+                setActiveSortCol(null);
+                setPage(1);
+              }}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50 cursor-pointer whitespace-nowrap"
+            >
+              Reset Filter Kolom
+            </button>
+          )}
+        </div>
       </div>
 
       {/* 8 KPI Cards (Total Transaksi, Total Biaya, Total Diskon, Jumlah Bayar, Sisa Piutang, Total HPP, Total Laba, Complimentary) */}
@@ -620,7 +947,12 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs min-w-0">
           <div className="text-[11px] text-slate-500 font-medium truncate">Total Transaksi</div>
           <div className="text-lg font-extrabold text-slate-900 mt-1 tabular-nums truncate">
-            {formatNumber(totalTxCount)}
+            {formatNumber(isGroupedView && isGroupableMode ? groupedRows.length : totalTxCount)}
+          </div>
+          <div className="text-[10px] text-slate-500 mt-0.5 truncate">
+            {isGroupedView && isGroupableMode
+              ? `Ringkas (${formatNumber(totalTxCount)} baris rincian)`
+              : `${formatNumber(totalTxCount)} baris data`}
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs min-w-0">
@@ -799,14 +1131,172 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
-                {filteredRows.length === 0 ? (
+                {activeTotalFiltered === 0 ? (
                   <tr>
                     <td colSpan={11} className="py-10 text-center text-slate-400">
                       Tidak ada data penjualan item pada filter ini
                     </td>
                   </tr>
+                ) : isGroupedView && isGroupableMode ? (
+                  paginatedGroupRows.map((groupRow) => {
+                    const hasSubRows = groupRow.items.length > 1;
+                    const isExpanded = expandedGroupKeys.has(groupRow.groupKey);
+
+                    return (
+                      <React.Fragment key={groupRow.groupKey}>
+                        <tr
+                          className={`hover:bg-slate-50/80 transition-colors ${
+                            hasSubRows && isExpanded ? 'bg-emerald-50/25' : ''
+                          }`}
+                        >
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-blue-700 font-semibold whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              {hasSubRows ? (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleGroupExpand(groupRow.groupKey)}
+                                  title={isExpanded ? 'Tutup rincian item' : 'Buka rincian item'}
+                                  className="p-1 -ml-1 rounded hover:bg-slate-200/80 text-slate-500 hover:text-emerald-700 transition-colors cursor-pointer"
+                                >
+                                  {isExpanded ? (
+                                    <IconChevronDown className="w-3.5 h-3.5 text-emerald-700" />
+                                  ) : (
+                                    <IconChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                                  )}
+                                </button>
+                              ) : (
+                                <span className="w-4 inline-block shrink-0" />
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleCopyBid(groupRow.bookingOrOrderNo)}
+                                title="Salin No. Booking"
+                                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                              >
+                                {copiedBid === groupRow.bookingOrOrderNo ? (
+                                  <IconCheck className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <IconCopy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <span title={groupRow.bookingOrOrderNo}>
+                                {formatCompactOrderNo(groupRow.bookingOrOrderNo)}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                            {groupRow.txDisplayDate}
+                          </td>
+                          <td className="py-2.5 px-3 font-semibold text-blue-700">
+                            {groupRow.customerName}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap font-medium">
+                            {groupRow.roomLabel}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-800">
+                            {hasSubRows ? (
+                              <button
+                                type="button"
+                                onClick={() => toggleGroupExpand(groupRow.groupKey)}
+                                className="flex items-center gap-1.5 text-left font-semibold text-slate-800 hover:text-emerald-700 cursor-pointer group"
+                                title="Klik untuk melihat rincian item"
+                              >
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 shrink-0 group-hover:bg-emerald-100">
+                                  {groupRow.items.length} item
+                                </span>
+                                <span className="truncate max-w-[280px]">
+                                  {groupRow.summaryItemName}
+                                </span>
+                              </button>
+                            ) : (
+                              <span>{groupRow.summaryItemName}</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-orange-600">
+                            {groupRow.hpp > 0 ? formatIdr(groupRow.hpp) : '-'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
+                            {formatIdr(groupRow.netTotal)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-blue-600 font-semibold">
+                            {formatIdr(groupRow.profit)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-bold tabular-nums text-emerald-700">
+                            {formatIdr(groupRow.amountPaid)}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-700">{groupRow.paymentMethod}</td>
+                          <td className="py-1.5 px-3">
+                            <BuktiBayarThumbnailCell
+                              info={{
+                                bookingOrOrderNo: groupRow.bookingOrOrderNo,
+                                txDate: groupRow.txDisplayDate,
+                                customerName: groupRow.customerName,
+                                roomLabel: groupRow.roomLabel,
+                                itemLabel: groupRow.summaryItemName,
+                                totalAmount: groupRow.grossTotal,
+                                amountPaid: groupRow.amountPaid,
+                                paymentMethod: groupRow.paymentMethod,
+                                statusLabel: groupRow.statusBadge,
+                                propertyId: data.property_id,
+                                reservationId: groupRow.reservationId,
+                                attachmentId: groupRow.attachmentId,
+                                paymentEvidenceId: groupRow.paymentEvidenceId,
+                                otaVoucherId: groupRow.otaVoucherId,
+                                buktiBayarPath: groupRow.buktiBayarPath,
+                              }}
+                              onOpenModal={setBuktiModal}
+                            />
+                          </td>
+                        </tr>
+
+                        {/* Expandable Sub-rows */}
+                        {hasSubRows &&
+                          isExpanded &&
+                          groupRow.items.map((child, idx) => (
+                            <tr
+                              key={child.key}
+                              className="bg-slate-50/75 hover:bg-slate-100/70 border-l-2 border-emerald-500 transition-colors text-[11px]"
+                            >
+                              <td className="py-2 px-3 font-mono text-[10px] text-slate-400 whitespace-nowrap pl-8">
+                                ↳ item #{idx + 1}
+                              </td>
+                              <td className="py-2 px-3 text-slate-500 whitespace-nowrap">
+                                {child.txDisplayDate}
+                              </td>
+                              <td className="py-2 px-3 text-slate-500">
+                                {child.customerName}
+                              </td>
+                              <td className="py-2 px-3 text-slate-500 whitespace-nowrap">
+                                {child.roomLabel}
+                              </td>
+                              <td className="py-2 px-3 text-slate-800 font-medium pl-4">
+                                {child.itemName}
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums text-orange-600">
+                                {child.hpp > 0 ? formatIdr(child.hpp) : '-'}
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums text-slate-600">
+                                {formatIdr(child.unitPrice)}
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums text-blue-600 font-medium">
+                                {formatIdr(child.profit)}
+                              </td>
+                              <td className="py-2 px-3 text-right font-semibold tabular-nums text-emerald-700">
+                                {formatIdr(child.amountPaid)}
+                              </td>
+                              <td className="py-2 px-3 text-slate-500">
+                                {child.paymentMethod}
+                              </td>
+                              <td className="py-1.5 px-3">
+                                <span className="text-slate-300">-</span>
+                              </td>
+                            </tr>
+                          ))}
+                      </React.Fragment>
+                    );
+                  })
                 ) : (
-                  paginatedRows.map((row) => (
+                  paginatedFlatRows.map((row) => (
                     <tr key={row.key} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-2.5 px-3 font-mono text-[11px] text-blue-700 font-semibold whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
@@ -1024,7 +1514,7 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
-                {filteredRows.length === 0 ? (
+                {activeTotalFiltered === 0 ? (
                   <tr>
                     <td
                       colSpan={(isRoomOnlyView ? 13 : 14) + (showRoomRateCol ? 1 : 0)}
@@ -1033,8 +1523,275 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
                       Tidak ada data penjualan pada filter ini
                     </td>
                   </tr>
+                ) : isGroupedView && isGroupableMode ? (
+                  paginatedGroupRows.map((groupRow) => {
+                    const hasSubRows = groupRow.items.length > 1;
+                    const isExpanded = expandedGroupKeys.has(groupRow.groupKey);
+
+                    return (
+                      <React.Fragment key={groupRow.groupKey}>
+                        <tr
+                          className={`hover:bg-slate-50/80 transition-colors ${
+                            hasSubRows && isExpanded ? 'bg-emerald-50/25' : ''
+                          }`}
+                        >
+                          {/* 1. No. Booking */}
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-blue-700 font-semibold whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              {hasSubRows ? (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleGroupExpand(groupRow.groupKey)}
+                                  title={isExpanded ? 'Tutup rincian' : 'Buka rincian'}
+                                  className="p-1 -ml-1 rounded hover:bg-slate-200/80 text-slate-500 hover:text-emerald-700 transition-colors cursor-pointer"
+                                >
+                                  {isExpanded ? (
+                                    <IconChevronDown className="w-3.5 h-3.5 text-emerald-700" />
+                                  ) : (
+                                    <IconChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                                  )}
+                                </button>
+                              ) : (
+                                <span className="w-4 inline-block shrink-0" />
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleCopyBid(groupRow.bookingOrOrderNo)}
+                                title="Salin No. Booking"
+                                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                              >
+                                {copiedBid === groupRow.bookingOrOrderNo ? (
+                                  <IconCheck className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <IconCopy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <span title={groupRow.bookingOrOrderNo}>
+                                {formatCompactOrderNo(groupRow.bookingOrOrderNo)}
+                              </span>
+                            </div>
+                          </td>
+
+                          {/* 2. Tanggal */}
+                          <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                            {groupRow.txDisplayDate}
+                          </td>
+
+                          {/* 3. Pelanggan */}
+                          <td className="py-2.5 px-3 font-semibold text-blue-700 whitespace-nowrap">
+                            {groupRow.customerName}
+                          </td>
+
+                          {/* 4. Item (hidden in Room-only view per Gambar 15) */}
+                          {!isRoomOnlyView && (
+                            <td className="py-2.5 px-3 text-slate-800 whitespace-nowrap">
+                              {hasSubRows ? (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleGroupExpand(groupRow.groupKey)}
+                                  className="flex items-center gap-1.5 text-left font-semibold text-slate-800 hover:text-emerald-700 cursor-pointer group"
+                                  title="Klik untuk melihat rincian transaksi"
+                                >
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 shrink-0 group-hover:bg-emerald-100">
+                                    {groupRow.items.length} rincian
+                                  </span>
+                                  <span className="truncate max-w-[220px]">
+                                    {groupRow.summaryItemName}
+                                  </span>
+                                </button>
+                              ) : (
+                                <span>{groupRow.summaryItemName}</span>
+                              )}
+                            </td>
+                          )}
+
+                          {/* 5. Room */}
+                          <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap font-medium">
+                            {isRoomOnlyView && hasSubRows ? (
+                              <button
+                                type="button"
+                                onClick={() => toggleGroupExpand(groupRow.groupKey)}
+                                className="flex items-center gap-1.5 text-left font-semibold text-blue-700 hover:text-emerald-700 cursor-pointer group"
+                                title="Klik untuk melihat rincian kamar"
+                              >
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-200 shrink-0 group-hover:bg-blue-100">
+                                  {groupRow.items.length} kamar
+                                </span>
+                                <span className="truncate max-w-[220px]">
+                                  {groupRow.roomLabel}
+                                </span>
+                              </button>
+                            ) : (
+                              <span>{groupRow.roomLabel}</span>
+                            )}
+                          </td>
+
+                          {/* 6. Durasi/Qty */}
+                          <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                            {groupRow.durationOrQty}
+                          </td>
+
+                          {/* 7. Total Biaya */}
+                          <td className="py-2.5 px-3 text-right font-semibold tabular-nums text-emerald-700 whitespace-nowrap">
+                            {formatIdr(groupRow.grossTotal)}
+                          </td>
+
+                          {/* 7b. Room Rate (Total Biaya / Malam, hanya ditampilkan jika periode > 1 hari) */}
+                          {showRoomRateCol && (
+                            <td className="py-2.5 px-3 text-right font-semibold tabular-nums text-slate-700 whitespace-nowrap">
+                              {groupRow.source === 'KAMAR' ? formatIdr(groupRow.roomRate) : '-'}
+                            </td>
+                          )}
+
+                          {/* 8. Diskon */}
+                          <td className="py-2.5 px-3 text-right tabular-nums text-purple-700 whitespace-nowrap">
+                            {groupRow.discountAmount > 0 ? formatIdr(groupRow.discountAmount) : '-'}
+                          </td>
+
+                          {/* 9. Jumlah Bayar */}
+                          <td className="py-2.5 px-3 text-right font-bold tabular-nums text-emerald-700 whitespace-nowrap">
+                            {formatIdr(groupRow.amountPaid)}
+                          </td>
+
+                          {/* 10. Status (BO / CI / CO / Selesai / COMP) */}
+                          <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                            <span
+                              className={`inline-block text-[10px] px-2.5 py-0.5 rounded font-bold ${
+                                groupRow.statusBadge === 'COMP'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : groupRow.statusBadge === 'CO' || groupRow.statusBadge === 'Selesai'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : groupRow.statusBadge === 'CI'
+                                  ? 'bg-blue-100 text-blue-800'
+                                  : groupRow.statusBadge === 'Sebagian' ||
+                                    groupRow.statusBadge === 'PARTIAL'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-rose-100 text-rose-800'
+                              }`}
+                            >
+                              {groupRow.statusBadge}
+                            </span>
+                          </td>
+
+                          {/* 11. Metode Bayar */}
+                          <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                            {groupRow.paymentMethod}
+                          </td>
+
+                          {/* 12. Bukti Bayar */}
+                          <td className="py-1.5 px-3 whitespace-nowrap">
+                            <BuktiBayarThumbnailCell
+                              info={{
+                                bookingOrOrderNo: groupRow.bookingOrOrderNo,
+                                txDate: groupRow.txDisplayDate,
+                                customerName: groupRow.customerName,
+                                roomLabel: groupRow.roomLabel,
+                                itemLabel: groupRow.summaryItemName,
+                                totalAmount: groupRow.grossTotal,
+                                amountPaid: groupRow.amountPaid,
+                                paymentMethod: groupRow.paymentMethod,
+                                statusLabel: groupRow.statusBadge,
+                                propertyId: data.property_id,
+                                reservationId: groupRow.reservationId,
+                                attachmentId: groupRow.attachmentId,
+                                paymentEvidenceId: groupRow.paymentEvidenceId,
+                                otaVoucherId: groupRow.otaVoucherId,
+                                buktiBayarPath: groupRow.buktiBayarPath,
+                              }}
+                              onOpenModal={setBuktiModal}
+                            />
+                          </td>
+
+                          {/* 13. HPP */}
+                          <td className="py-2.5 px-3 text-right tabular-nums text-orange-600 whitespace-nowrap">
+                            {formatIdr(groupRow.hpp)}
+                          </td>
+
+                          {/* 14. Laba */}
+                          <td className="py-2.5 px-3 text-right font-bold tabular-nums text-blue-600 whitespace-nowrap">
+                            {formatIdr(groupRow.profit)}
+                          </td>
+                        </tr>
+
+                        {/* Expandable Sub-rows */}
+                        {hasSubRows &&
+                          isExpanded &&
+                          groupRow.items.map((child, idx) => (
+                            <tr
+                              key={child.key}
+                              className="bg-slate-50/75 hover:bg-slate-100/70 border-l-2 border-emerald-500 transition-colors text-[11px]"
+                            >
+                              <td className="py-2 px-3 font-mono text-[10px] text-slate-400 whitespace-nowrap pl-8">
+                                ↳ {child.source === 'KAMAR' ? `kamar #${idx + 1}` : `item #${idx + 1}`}
+                              </td>
+                              <td className="py-2 px-3 text-slate-500 whitespace-nowrap">
+                                {child.txDisplayDate}
+                              </td>
+                              <td className="py-2 px-3 text-slate-500 whitespace-nowrap">
+                                {child.customerName}
+                              </td>
+                              {!isRoomOnlyView && (
+                                <td className="py-2 px-3 text-slate-800 font-medium pl-4 whitespace-nowrap">
+                                  {child.itemName}
+                                </td>
+                              )}
+                              <td className="py-2 px-3 text-slate-600 whitespace-nowrap">
+                                {child.roomLabel}
+                              </td>
+                              <td className="py-2 px-3 text-slate-500 whitespace-nowrap">
+                                {child.durationOrQty}
+                              </td>
+                              <td className="py-2 px-3 text-right font-medium tabular-nums text-emerald-700 whitespace-nowrap">
+                                {formatIdr(child.grossTotal)}
+                              </td>
+                              {showRoomRateCol && (
+                                <td className="py-2 px-3 text-right font-medium tabular-nums text-slate-500 whitespace-nowrap">
+                                  {child.source === 'KAMAR' ? formatIdr(child.roomRate) : '-'}
+                                </td>
+                              )}
+                              <td className="py-2 px-3 text-right tabular-nums text-purple-700 whitespace-nowrap">
+                                {child.discountAmount > 0 ? formatIdr(child.discountAmount) : '-'}
+                              </td>
+                              <td className="py-2 px-3 text-right font-semibold tabular-nums text-emerald-700 whitespace-nowrap">
+                                {formatIdr(child.amountPaid)}
+                              </td>
+                              <td className="py-2 px-3 text-center whitespace-nowrap">
+                                <span
+                                  className={`inline-block text-[9px] px-2 py-0.5 rounded font-bold ${
+                                    child.statusBadge === 'COMP'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : child.statusBadge === 'CO' || child.statusBadge === 'Selesai'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : child.statusBadge === 'CI'
+                                      ? 'bg-blue-100 text-blue-800'
+                                      : child.statusBadge === 'Sebagian' ||
+                                        child.statusBadge === 'PARTIAL'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-rose-100 text-rose-800'
+                                  }`}
+                                >
+                                  {child.statusBadge}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3 text-slate-500 whitespace-nowrap">
+                                {child.paymentMethod}
+                              </td>
+                              <td className="py-1.5 px-3 whitespace-nowrap">
+                                <span className="text-slate-300">-</span>
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums text-orange-600 whitespace-nowrap">
+                                {child.hpp > 0 ? formatIdr(child.hpp) : '-'}
+                              </td>
+                              <td className="py-2 px-3 text-right font-semibold tabular-nums text-blue-600 whitespace-nowrap">
+                                {formatIdr(child.profit)}
+                              </td>
+                            </tr>
+                          ))}
+                      </React.Fragment>
+                    );
+                  })
                 ) : (
-                  paginatedRows.map((row) => (
+                  paginatedFlatRows.map((row) => (
                     <tr key={row.key} className="hover:bg-slate-50/80 transition-colors">
                       {/* 1. No. Booking */}
                       <td className="py-2.5 px-3 font-mono text-[11px] text-blue-700 font-semibold whitespace-nowrap">
@@ -1171,9 +1928,9 @@ export const LaporanTabPenjualan: React.FC<LaporanTabPenjualanProps> = ({
           )}
         </div>
         <TablePaginationFooter
-          totalFiltered={filteredRows.length}
-          totalAll={modeRows.length}
-          page={safePage}
+          totalFiltered={activeTotalFiltered}
+          totalAll={activeTotalAll}
+          page={activeSafePage}
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
