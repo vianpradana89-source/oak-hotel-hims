@@ -72,6 +72,7 @@ Pembuatan reservasi baru dilakukan dari menu **Kalender & Kamar** dengan menekan
      * *Extra Bed* (Tempat tidur tambahan)
      * *Breakfast Tambahan*
      * *Early Check-In* / *Late Check-Out* / *Extra Hours Day Use*
+     * *Upgrade Kamar* (Selisih biaya upgrade tipe kamar)
    * Pada kotak **Ringkasan Finansial** di panel kanan, setiap layanan tambahan akan langsung ditampilkan nama layanannya satu per satu beserta nominalnya tepat di bawah harga sewa kamar sebelum baris **Gross Total**, sehingga rincian biaya terbaca lurus dan jelas.
 6. **Rincian Pembayaran Awal / Deposit Jaminan**:
    * **Belum Bayar (Bayar Nanti saat Check-in)**: Pilih opsi ini jika tamu belum memberikan uang muka.

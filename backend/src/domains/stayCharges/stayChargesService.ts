@@ -30,6 +30,7 @@ const VALID_CHARGE_TYPES = new Set<StayChargeType>([
   'EXTRA_PERSON',
   'EARLY_CHECKIN',
   'LATE_CHECKOUT',
+  'UPGRADE_ROOM',
   'PENALTY'
 ]);
 
@@ -1580,6 +1581,7 @@ function getChargeTypeNameIndonesian(type: StayChargeType): string {
     case 'EXTRA_PERSON': return 'Extra Person';
     case 'EARLY_CHECKIN': return 'Early Check-in';
     case 'LATE_CHECKOUT': return 'Late Check-out';
+    case 'UPGRADE_ROOM': return 'Upgrade Kamar';
     case 'PENALTY': return 'Denda / Penalty';
     default: return type;
   }

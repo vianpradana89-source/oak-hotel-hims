@@ -25,6 +25,7 @@ const SERVICE_TYPE_LABELS: Record<string, { label: string; badge: string; group:
   EXTRA_PERSON: { label: 'Extra Person', badge: 'bg-blue-100 text-blue-800 border-blue-300', group: 'service' },
   EARLY_CHECKIN: { label: 'Early Check-in', badge: 'bg-amber-100 text-amber-800 border-amber-300', group: 'service' },
   LATE_CHECKOUT: { label: 'Late Check-out', badge: 'bg-indigo-100 text-indigo-800 border-indigo-300', group: 'service' },
+  UPGRADE_ROOM: { label: 'Upgrade Kamar', badge: 'bg-teal-100 text-teal-800 border-teal-300', group: 'service' },
   PENALTY: { label: 'Denda / Penalti', badge: 'bg-rose-100 text-rose-800 border-rose-300', group: 'penalty' }
 };
 
@@ -592,6 +593,7 @@ export default function LayananTambahanView({ propertyId, onChanged }: Props) {
                     <option value="EXTRA_PERSON">Extra Person</option>
                     <option value="EARLY_CHECKIN">Early Check-in</option>
                     <option value="LATE_CHECKOUT">Late Check-out</option>
+                    <option value="UPGRADE_ROOM">Upgrade Kamar</option>
                     <option value="PENALTY">Denda / Penalti</option>
                   </select>
                 </div>

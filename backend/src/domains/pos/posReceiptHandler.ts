@@ -577,7 +577,41 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
     let resolvedReservationId: number | null =
       order.reservation_id != null ? Number(order.reservation_id) : null;
 
-    if (resolvedReservationId != null || (order.guest_name && String(order.guest_name).trim() !== '')) {
+    if (resolvedReservationId != null) {
+      try {
+        const resInfo = await queryOne<{
+          reservation_id: number | null;
+          room_number: string | null;
+          res_phone: string | null;
+        }>(
+          deps,
+          `SELECT r.id AS reservation_id,
+                  rm.room_number,
+                  COALESCE(
+                    NULLIF(BTRIM(r.guest_phone), ''),
+                    NULLIF(BTRIM(r.booker_phone), ''),
+                    NULLIF(BTRIM(b.booker_phone), '')
+                  ) AS res_phone
+             FROM reservations r
+             JOIN bookings b ON b.id = r.booking_id
+             LEFT JOIN rooms rm ON rm.id = r.room_id
+            WHERE b.property_id = $1
+              AND r.id = $2::int
+            LIMIT 1`,
+          [propertyId, resolvedReservationId],
+        );
+        if (resInfo) {
+          if (resInfo.room_number && String(resInfo.room_number).trim() !== '') {
+            resolvedRoomNumber = String(resInfo.room_number).trim();
+          }
+          if (!resolvedGuestPhone && resInfo.res_phone && String(resInfo.res_phone).trim() !== '') {
+            resolvedGuestPhone = String(resInfo.res_phone).trim();
+          }
+        }
+      } catch {
+        // Fallback aman bila tabel reservasi belum ada di test terisolasi
+      }
+    } else if (order.guest_name && String(order.guest_name).trim() !== '') {
       try {
         const resInfo = await queryOne<{
           reservation_id: number | null;
@@ -591,34 +625,22 @@ export function createPosReceiptHandler(deps: PosReceiptDeps) {
                     NULLIF(BTRIM(r.guest_phone), ''),
                     NULLIF(BTRIM(r.booker_phone), ''),
                     NULLIF(BTRIM(b.booker_phone), ''),
-                    NULLIF(BTRIM(g.phone), '')
+                    (SELECT NULLIF(BTRIM(g.phone), '') FROM guests g WHERE LOWER(BTRIM(g.full_name)) = LOWER(BTRIM(r.guest_name)) LIMIT 1)
                   ) AS res_phone
              FROM reservations r
              JOIN bookings b ON b.id = r.booking_id
              LEFT JOIN rooms rm ON rm.id = r.room_id
-             LEFT JOIN guests g ON LOWER(BTRIM(g.full_name)) = LOWER(BTRIM(r.guest_name))
             WHERE b.property_id = $1
-              AND (
-                ($2::int IS NOT NULL AND r.id = $2::int)
-                OR (
-                  $2::int IS NULL
-                  AND $3::text IS NOT NULL
-                  AND BTRIM($3::text) <> ''
-                  AND LOWER(BTRIM(r.guest_name)) = LOWER(BTRIM($3::text))
-                  AND r.status IN ('CHECKED_IN', 'BOOKED')
-                )
-              )
+              AND r.status IN ('CHECKED_IN', 'BOOKED')
+              AND LOWER(BTRIM(r.guest_name)) = LOWER(BTRIM($2::text))
             ORDER BY
-              CASE WHEN $2::int IS NOT NULL AND r.id = $2::int THEN 0
-                   WHEN r.status = 'CHECKED_IN' THEN 1
-                   ELSE 2
-              END,
+              CASE WHEN r.status = 'CHECKED_IN' THEN 0 ELSE 1 END,
               r.id DESC
             LIMIT 1`,
-          [propertyId, resolvedReservationId, order.guest_name ? String(order.guest_name) : null],
+          [propertyId, String(order.guest_name)],
         );
         if (resInfo) {
-          if (resolvedReservationId == null && resInfo.reservation_id != null) {
+          if (resInfo.reservation_id != null) {
             resolvedReservationId = Number(resInfo.reservation_id);
           }
           if (resInfo.room_number && String(resInfo.room_number).trim() !== '') {

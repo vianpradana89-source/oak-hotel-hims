@@ -608,9 +608,10 @@ export function resolveLineQtyAndUnit(
     }
     return { quantity: null, unit: 'jam', qty_label: '—' };
   }
-  if (calcMethod === 'PER_UNIT' || et === 'EXTRA_BED' || st === 'EXTRA_BED') {
+  if (calcMethod === 'PER_UNIT' || et === 'EXTRA_BED' || st === 'EXTRA_BED' || et === 'UPGRADE_ROOM' || st === 'UPGRADE_ROOM') {
     if (rawQty != null && rawQty > 0) {
-      return { quantity: rawQty, unit: 'unit', qty_label: `${rawQty} unit` };
+      const unitLabel = et === 'UPGRADE_ROOM' || st === 'UPGRADE_ROOM' ? 'malam' : 'unit';
+      return { quantity: rawQty, unit: unitLabel, qty_label: `${rawQty} ${unitLabel}` };
     }
     return { quantity: null, unit: 'unit', qty_label: '—' };
   }

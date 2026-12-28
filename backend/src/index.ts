@@ -5055,6 +5055,7 @@ function buildAuditSummary(module: string | null, action: string | null, payload
     case 'STAY_CHARGE:EXTRA_PERSON_POSTED':
     case 'STAY_CHARGE:EARLY_CHECKIN_POSTED':
     case 'STAY_CHARGE:LATE_CHECKOUT_POSTED':
+    case 'STAY_CHARGE:UPGRADE_ROOM_POSTED':
     case 'STAY_CHARGE:PENALTY_POSTED':
     case 'STAY_CHARGE:OTHER_POSTED': {
       const fe = payload?.folio_entry;

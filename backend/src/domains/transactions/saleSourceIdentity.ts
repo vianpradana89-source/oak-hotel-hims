@@ -25,6 +25,7 @@ const ROOM_SOURCES = new Set([
   'ROOM_CHARGE',
   'DAY_USE_ROOM',
   'STAY_EXTENSION',
+  'UPGRADE_ROOM',
 ]);
 
 const STAY_EXTRA_SOURCES = new Set([

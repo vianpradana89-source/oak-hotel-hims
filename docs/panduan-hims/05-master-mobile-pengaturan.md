@@ -179,6 +179,7 @@ Digunakan untuk menetapkan harga fasilitas penunjang yang dapat ditambahkan tamu
 - **Extra Bed (Kasur Tambahan)**: Tarif sewa kasur lipat per malam (misal Rp 150.000 / malam termasuk 1 sarapan).
 - **Extra Breakfast (Tambahan Sarapan)**: Kupon makan pagi tambahan per orang (misal Rp 45.000 / porsi).
 - **Early Check-In / Late Check-Out Charge**: Biaya tambahan jika tamu meminta masuk sebelum jam 14.00 atau keluar setelah jam 12.00.
+- **Upgrade Kamar (Selisih Tipe)**: Biaya selisih ketika tamu melakukan upgrade kamar (misalnya tamu memesan kamar Standard lewat OTA lalu meminta upgrade ke kamar Deluxe/Triple saat tiba di hotel).
 - **Airport / Stasiun Shuttle**: Biaya penjemputan transportasi hotel.
 
 ---

@@ -30,6 +30,7 @@ const CHARGE_TYPE_LABELS: Record<StayChargeType, { label: string; badge: string 
   EXTRA_PERSON: { label: 'Extra Person (Tamu Tambahan)', badge: 'bg-blue-100 text-blue-800' },
   EARLY_CHECKIN: { label: 'Early Check-in (Check-in Awal)', badge: 'bg-amber-100 text-amber-800' },
   LATE_CHECKOUT: { label: 'Late Check-out (Check-out Lambat)', badge: 'bg-indigo-100 text-indigo-800' },
+  UPGRADE_ROOM: { label: 'Upgrade Kamar (Selisih Tipe)', badge: 'bg-teal-100 text-teal-800' },
   PENALTY: { label: 'Denda / Penalti Kerusakan & Kehilangan', badge: 'bg-rose-100 text-rose-800' }
 };
 
@@ -208,7 +209,7 @@ export default function PostStayChargeModal({
           <div>
             <label className="block font-semibold text-stone-700 mb-1">Kategori Biaya</label>
             <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-              {(['EXTRA_BED', 'EXTRA_PERSON', 'EARLY_CHECKIN', 'LATE_CHECKOUT', 'PENALTY'] as StayChargeType[]).map((type) => (
+              {(['EXTRA_BED', 'EXTRA_PERSON', 'EARLY_CHECKIN', 'LATE_CHECKOUT', 'UPGRADE_ROOM', 'PENALTY'] as StayChargeType[]).map((type) => (
                 <button
                   type="button"
                   key={type}

@@ -76,6 +76,7 @@ export type TransactionSourceType =
   | 'EXTRA_PERSON'
   | 'EARLY_CHECKIN'
   | 'LATE_CHECKOUT'
+  | 'UPGRADE_ROOM'
   | 'PENALTY'
   | 'POS'
   | 'POS_ORDER'

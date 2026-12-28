@@ -376,7 +376,7 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
   const reloadOtaSources = useCallback(async () => {
     try {
       const otaRes = await safeFetchJson<{ data?: any[] }>(
-        `/api/pricing/ota-sources?property_id=${propertyId}&is_active=true`,
+        `/api/ota-sources?property_id=${propertyId}`,
         undefined,
         undefined,
         authFetch
@@ -399,7 +399,7 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
       try {
         const [rpRes, otaRes, scRes, folioRes, voucherRes] = await Promise.all([
           safeFetchJson<{ data?: any[] }>(`/api/pricing/rate-plans?property_id=${propertyId}&is_active=true`, undefined, undefined, authFetch),
-          safeFetchJson<{ data?: any[] }>(`/api/pricing/ota-sources?property_id=${propertyId}&is_active=true`, undefined, undefined, authFetch),
+          safeFetchJson<{ data?: any[] }>(`/api/ota-sources?property_id=${propertyId}`, undefined, undefined, authFetch),
           safeFetchJson<{ data?: any[] }>(`/api/stay-charges/rules?property_id=${propertyId}`, undefined, undefined, authFetch),
           safeFetchJson<{ data?: any }>(`/api/reservations/${reservation.id}/folio?property_id=${propertyId}`, undefined, undefined, authFetch),
           safeFetchJson<{ data?: any }>(`/api/reservations/${reservation.id}/ota-voucher`, undefined, undefined, authFetch)

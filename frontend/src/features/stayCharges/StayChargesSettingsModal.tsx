@@ -25,6 +25,7 @@ const CHARGE_TYPE_LABELS: Record<StayChargeType, { label: string; badge: string 
   EXTRA_PERSON: { label: 'Extra Person', badge: 'bg-blue-100 text-blue-800 border-blue-300' },
   EARLY_CHECKIN: { label: 'Early Check-in', badge: 'bg-amber-100 text-amber-800 border-amber-300' },
   LATE_CHECKOUT: { label: 'Late Check-out', badge: 'bg-indigo-100 text-indigo-800 border-indigo-300' },
+  UPGRADE_ROOM: { label: 'Upgrade Kamar', badge: 'bg-teal-100 text-teal-800 border-teal-300' },
   PENALTY: { label: 'Denda / Penalti', badge: 'bg-rose-100 text-rose-800 border-rose-300' }
 };
 
@@ -197,7 +198,7 @@ export default function StayChargesSettingsModal({ propertyId, isOpen, onClose }
         {/* Subheader / Tabs */}
         <div className="px-6 py-3 bg-[#fdfbf7] border-b border-stone-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-1.5 overflow-x-auto text-xs font-semibold">
-            {['ALL', 'EXTRA_BED', 'EXTRA_PERSON', 'EARLY_CHECKIN', 'LATE_CHECKOUT', 'PENALTY'].map((tab) => (
+            {['ALL', 'EXTRA_BED', 'EXTRA_PERSON', 'EARLY_CHECKIN', 'LATE_CHECKOUT', 'UPGRADE_ROOM', 'PENALTY'].map((tab) => (
               <button
                 key={tab}
                 onClick={() => { setFilterType(tab); setEditingRule(null); }}
@@ -266,6 +267,7 @@ export default function StayChargesSettingsModal({ propertyId, isOpen, onClose }
                     <option value="EXTRA_PERSON">Extra Person (Tamu Tambahan)</option>
                     <option value="EARLY_CHECKIN">Early Check-in (Check-in Awal)</option>
                     <option value="LATE_CHECKOUT">Late Check-out (Check-out Lambat)</option>
+                    <option value="UPGRADE_ROOM">Upgrade Kamar (Selisih Tipe)</option>
                     <option value="PENALTY">Denda / Penalti (Kerusakan/Kehilangan/Rokok)</option>
                   </select>
                 </div>

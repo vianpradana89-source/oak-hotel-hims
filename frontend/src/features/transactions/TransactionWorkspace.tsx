@@ -2088,7 +2088,8 @@ export const TransactionWorkspace: React.FC<TransactionWorkspaceProps> = ({
   const getSourceBadge = (source: string) => {
     switch (source) {
       case 'ROOM_CHARGE':
-        return <span className="inline-flex items-center text-[10px] font-semibold text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded">Kamar</span>;
+      case 'UPGRADE_ROOM':
+        return <span className="inline-flex items-center text-[10px] font-semibold text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded">{source === 'UPGRADE_ROOM' ? 'Upgrade Kamar' : 'Kamar'}</span>;
       case 'DAY_USE_ROOM':
         return <span className="inline-flex items-center text-[10px] font-semibold text-cyan-800 bg-cyan-100 px-1.5 py-0.5 rounded">Day Use</span>;
       case 'EXTRA_BED':

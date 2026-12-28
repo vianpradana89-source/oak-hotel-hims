@@ -169,14 +169,25 @@ export default function PosThermalReceiptModal({
     setError(null);
     fetchedKeyRef.current = key;
 
+    const timeoutId = window.setTimeout(() => {
+      if (mySeq !== seqRef.current) return;
+      seqRef.current += 1;
+      setLoading(false);
+      setReceipt(null);
+      setPrintedAt(null);
+      setError('Waktu pemuatan struk habis (koneksi lambat). Silakan klik Coba Lagi.');
+    }, 10000);
+
     fetchPosReceipt(orderId, propertyId, authFetch)
       .then((data) => {
+        window.clearTimeout(timeoutId);
         // Stale guard: discard if a newer request superseded this one
         if (mySeq !== seqRef.current) return;
         setReceipt(data);
         setPrintedAt(new Date().toISOString());
       })
       .catch((err: unknown) => {
+        window.clearTimeout(timeoutId);
         if (mySeq !== seqRef.current) return;
         setReceipt(null);
         setPrintedAt(null);
@@ -185,6 +196,7 @@ export default function PosThermalReceiptModal({
         );
       })
       .finally(() => {
+        window.clearTimeout(timeoutId);
         if (mySeq === seqRef.current) setLoading(false);
       });
   }, [isOpen, orderId, propertyId, authFetch]);
@@ -416,13 +428,23 @@ export default function PosThermalReceiptModal({
                 setError(null);
                 setLoading(true);
                 const mySeq = ++seqRef.current;
+                const retryTimeoutId = window.setTimeout(() => {
+                  if (mySeq !== seqRef.current) return;
+                  seqRef.current += 1;
+                  setLoading(false);
+                  setReceipt(null);
+                  setPrintedAt(null);
+                  setError('Waktu pemuatan struk habis (koneksi lambat). Silakan klik Coba Lagi.');
+                }, 10000);
                 fetchPosReceipt(orderId, propertyId, authFetch)
                   .then((data) => {
+                    window.clearTimeout(retryTimeoutId);
                     if (mySeq !== seqRef.current) return;
                     setReceipt(data);
                     setPrintedAt(new Date().toISOString());
                   })
                   .catch((err: unknown) => {
+                    window.clearTimeout(retryTimeoutId);
                     if (mySeq !== seqRef.current) return;
                     setReceipt(null);
                     setPrintedAt(null);
@@ -431,6 +453,7 @@ export default function PosThermalReceiptModal({
                     );
                   })
                   .finally(() => {
+                    window.clearTimeout(retryTimeoutId);
                     if (mySeq === seqRef.current) setLoading(false);
                   });
               }}

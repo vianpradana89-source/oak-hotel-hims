@@ -1,4 +1,4 @@
-export type StayChargeType = 'EXTRA_BED' | 'EXTRA_PERSON' | 'EARLY_CHECKIN' | 'LATE_CHECKOUT' | 'PENALTY';
+export type StayChargeType = 'EXTRA_BED' | 'EXTRA_PERSON' | 'EARLY_CHECKIN' | 'LATE_CHECKOUT' | 'UPGRADE_ROOM' | 'PENALTY';
 
 export type ChargeMethod = 'FIXED_AMOUNT' | 'PERCENTAGE_OF_NIGHTLY_RATE' | 'FULL_NIGHT' | 'FREE' | 'MANUAL';
 

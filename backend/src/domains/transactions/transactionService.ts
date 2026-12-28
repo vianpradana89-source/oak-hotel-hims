@@ -477,10 +477,17 @@ export async function projectFolioEntryToTransaction(
     categoryCode = 'PENALTY_INCOME';
     categoryName = 'Denda & Penggantian Fasilitas';
     departmentCode = 'FRONT_OFFICE';
-  } else if (chargeType === 'ROOM_CHARGE' || chargeType === 'STAY_EXTENSION') {
+  } else if (chargeType === 'ROOM_CHARGE' || chargeType === 'STAY_EXTENSION' || chargeType === 'UPGRADE_ROOM') {
     txType = 'SALE';
     categoryCode = entry.stay_type === 'DAY_USE' ? 'DAY_USE_SALES' : 'ROOM_SALES';
-    categoryName = chargeType === 'STAY_EXTENSION' ? 'Penjualan Kamar (Perpanjangan)' : (entry.stay_type === 'DAY_USE' ? 'Penjualan Kamar (Day Use)' : 'Penjualan Kamar');
+    categoryName =
+      chargeType === 'STAY_EXTENSION'
+        ? 'Penjualan Kamar (Perpanjangan)'
+        : chargeType === 'UPGRADE_ROOM'
+        ? 'Penjualan Kamar (Upgrade)'
+        : entry.stay_type === 'DAY_USE'
+        ? 'Penjualan Kamar (Day Use)'
+        : 'Penjualan Kamar';
     departmentCode = 'FRONT_OFFICE';
   } else if (chargeType === 'DAY_USE_ROOM') {
     txType = 'SALE';
