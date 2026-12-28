@@ -199,8 +199,22 @@ export async function evaluatePreCheckinEligibility(
           AND property_id = $2
           AND evidence_type = 'OTA_VOUCHER'
           AND is_active = TRUE
+        UNION ALL
+        SELECT 1
+        FROM payment_evidences
+        WHERE property_id = $2
+          AND is_active = TRUE
+          AND (
+            reservation_id = $3
+            OR reservation_id IN (SELECT id FROM reservations WHERE booking_id = $1)
+          )
+        UNION ALL
+        SELECT 1
+        FROM reservations
+        WHERE booking_id = $1
+          AND NULLIF(BTRIM(bukti_bayar_path), '') IS NOT NULL
         LIMIT 1`,
-       [Number(row.booking_id), effectivePropertyId]
+       [Number(row.booking_id), effectivePropertyId, reservationId]
      );
      evidenceCount = otaVoucherRes.rowCount ?? 0;
    } else if (payState.qualifyingPositivePaymentExists) {

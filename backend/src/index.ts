@@ -10479,11 +10479,18 @@ app.get('/api/reservations/:id/ota-voucher', requireAuth, async (req: any, res: 
     if (!Number.isFinite(reservationId) || reservationId <= 0) {
       return res.status(400).json({ status: 'ERROR', message: 'ID reservasi tidak valid' });
     }
-    const resRow = await pool.query(`SELECT booking_id, property_id FROM reservations WHERE id = $1`, [reservationId]);
+    const resRow = await pool.query(
+      `SELECT r.id, r.booking_id, b.property_id, r.bukti_bayar_path
+       FROM reservations r
+       JOIN bookings b ON b.id = r.booking_id
+       WHERE r.id = $1`,
+      [reservationId]
+    );
     if (!resRow.rows[0]) {
       return res.status(404).json({ status: 'ERROR', message: 'Reservasi tidak ditemukan' });
     }
     const bookingId = Number(resRow.rows[0].booking_id);
+    const propertyId = Number(resRow.rows[0].property_id);
     const voucherRes = await pool.query(
       `SELECT id, booking_id, evidence_type, original_filename, mime_type, file_size_bytes, note, uploaded_at, created_at
        FROM booking_evidences
@@ -10491,10 +10498,62 @@ app.get('/api/reservations/:id/ota-voucher', requireAuth, async (req: any, res: 
        ORDER BY id DESC LIMIT 1`,
       [bookingId]
     );
+    let voucher = voucherRes.rows[0] || null;
+
+    if (!voucher) {
+      // Fallback 1: check active payment_evidences for this reservation or sibling reservations in same booking
+      const peRes = await pool.query(
+        `SELECT pe.id, $1::int AS booking_id, 'OTA_VOUCHER' AS evidence_type,
+                pe.original_filename, pe.mime_type, pe.file_size_bytes, pe.note, pe.uploaded_at, pe.created_at
+         FROM payment_evidences pe
+         WHERE pe.property_id = $2
+           AND pe.is_active = TRUE
+           AND (
+             pe.reservation_id = $3
+             OR pe.reservation_id IN (SELECT id FROM reservations WHERE booking_id = $1)
+           )
+         ORDER BY CASE WHEN pe.reservation_id = $3 THEN 0 ELSE 1 END, pe.id DESC
+         LIMIT 1`,
+        [bookingId, propertyId, reservationId]
+      );
+      if (peRes.rows[0]) {
+        voucher = peRes.rows[0];
+      }
+    }
+
+    if (!voucher) {
+      // Fallback 2: check reservations.bukti_bayar_path on this reservation or siblings
+      const pathRes = await pool.query(
+        `SELECT id, bukti_bayar_path, updated_at, created_at
+         FROM reservations
+         WHERE booking_id = $1
+           AND NULLIF(BTRIM(bukti_bayar_path), '') IS NOT NULL
+         ORDER BY CASE WHEN id = $2 THEN 0 ELSE 1 END, id ASC
+         LIMIT 1`,
+        [bookingId, reservationId]
+      );
+      if (pathRes.rows[0]) {
+        const rawPath = String(pathRes.rows[0].bukti_bayar_path).trim();
+        const ext = path.extname(rawPath).toLowerCase();
+        const mime = ext === '.pdf' ? 'application/pdf' : ext === '.png' ? 'image/png' : 'image/jpeg';
+        voucher = {
+          id: Number(pathRes.rows[0].id),
+          booking_id: bookingId,
+          evidence_type: 'OTA_VOUCHER',
+          original_filename: path.basename(rawPath) || 'Voucher OTA',
+          mime_type: mime,
+          file_size_bytes: null,
+          note: 'Bukti / Voucher Reservasi',
+          uploaded_at: pathRes.rows[0].updated_at || pathRes.rows[0].created_at,
+          created_at: pathRes.rows[0].created_at
+        };
+      }
+    }
+
     return res.json({
       status: 'SUCCESS',
       data: {
-        voucher: voucherRes.rows[0] || null
+        voucher
       }
     });
   } catch (err: any) {
@@ -10624,18 +10683,84 @@ app.get('/api/reservations/:id/ota-voucher/content', requireAuth, async (req: an
     if (!Number.isFinite(reservationId) || reservationId <= 0) {
       return res.status(400).send('ID reservasi tidak valid');
     }
-    const resRow = await pool.query(`SELECT booking_id FROM reservations WHERE id = $1`, [reservationId]);
+    const resRow = await pool.query(
+      `SELECT r.booking_id, b.property_id
+       FROM reservations r
+       JOIN bookings b ON b.id = r.booking_id
+       WHERE r.id = $1`,
+      [reservationId]
+    );
     if (!resRow.rows[0]) return res.status(404).send('Reservation not found');
     const bookingId = Number(resRow.rows[0].booking_id);
+    const propertyId = Number(resRow.rows[0].property_id);
+
     const vRow = await pool.query(
-      `SELECT storage_key, mime_type, original_filename FROM booking_evidences WHERE booking_id = $1 AND evidence_type = 'OTA_VOUCHER' AND is_active = TRUE ORDER BY id DESC LIMIT 1`,
+      `SELECT storage_key, mime_type, original_filename
+       FROM booking_evidences
+       WHERE booking_id = $1 AND evidence_type = 'OTA_VOUCHER' AND is_active = TRUE
+       ORDER BY id DESC LIMIT 1`,
       [bookingId]
     );
-    if (!vRow.rows[0]) return res.status(404).send('Voucher not found');
-    const buffer = await getEvidenceFileBuffer(vRow.rows[0].storage_key);
-    res.setHeader('Content-Type', vRow.rows[0].mime_type || 'application/octet-stream');
-    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(vRow.rows[0].original_filename || 'voucher')}"`);
-    return res.send(buffer);
+    if (vRow.rows[0]) {
+      const buffer = await getEvidenceFileBuffer(vRow.rows[0].storage_key);
+      res.setHeader('Content-Type', vRow.rows[0].mime_type || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(vRow.rows[0].original_filename || 'voucher')}"`);
+      return res.send(buffer);
+    }
+
+    // Fallback 1: payment_evidences for reservation or booking siblings
+    const peRow = await pool.query(
+      `SELECT storage_key, mime_type, original_filename
+       FROM payment_evidences
+       WHERE property_id = $1
+         AND is_active = TRUE
+         AND (
+           reservation_id = $2
+           OR reservation_id IN (SELECT id FROM reservations WHERE booking_id = $3)
+         )
+       ORDER BY CASE WHEN reservation_id = $2 THEN 0 ELSE 1 END, id DESC
+       LIMIT 1`,
+      [propertyId, reservationId, bookingId]
+    );
+    if (peRow.rows[0]) {
+      const buffer = await getEvidenceFileBuffer(peRow.rows[0].storage_key);
+      res.setHeader('Content-Type', peRow.rows[0].mime_type || 'image/jpeg');
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(peRow.rows[0].original_filename || 'voucher')}"`);
+      return res.send(buffer);
+    }
+
+    // Fallback 2: reservations.bukti_bayar_path
+    const pathRow = await pool.query(
+      `SELECT bukti_bayar_path
+       FROM reservations
+       WHERE booking_id = $1
+         AND NULLIF(BTRIM(bukti_bayar_path), '') IS NOT NULL
+       ORDER BY CASE WHEN id = $2 THEN 0 ELSE 1 END, id ASC
+       LIMIT 1`,
+      [bookingId, reservationId]
+    );
+    if (pathRow.rows[0]?.bukti_bayar_path) {
+      const rawBuktiPath = String(pathRow.rows[0].bukti_bayar_path).trim();
+      if (!rawBuktiPath.includes('..')) {
+        const cleanKey = rawBuktiPath.replace(/^\/+/, '');
+        const ext = path.extname(cleanKey).toLowerCase();
+        const mime = ext === '.pdf' ? 'application/pdf' : ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+        try {
+          const buffer = await getEvidenceFileBuffer(cleanKey);
+          res.setHeader('Content-Type', mime);
+          res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(path.basename(cleanKey) || 'voucher')}"`);
+          return res.send(buffer);
+        } catch {
+          const uploadsCandidate = path.resolve(__dirname, '..', cleanKey);
+          if (fs.existsSync(uploadsCandidate)) {
+            res.setHeader('Content-Type', mime);
+            return res.sendFile(uploadsCandidate);
+          }
+        }
+      }
+    }
+
+    return res.status(404).send('Voucher not found');
   } catch (err: any) {
     return res.status(500).send(err?.message || 'Error reading voucher');
   }

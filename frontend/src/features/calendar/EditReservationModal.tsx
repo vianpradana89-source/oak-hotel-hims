@@ -14,6 +14,8 @@ import {
   type BreakfastPackageMeta,
   isBreakfastRatePlan,
 } from '../booking/BreakfastPackageSelector';
+import { AttachmentMiniThumb } from '../common/AttachmentMiniThumb';
+import { fetchAuthenticatedBlobObjectUrl } from '../common/securePrivateMedia';
 
 interface EditReservationModalProps {
   isOpen: boolean;
@@ -2071,7 +2073,7 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                                 <input
                                   type="number"
                                   min={0}
-                                  step={1000}
+                                  step="any"
                                   value={sc.unit_price || ''}
                                   placeholder="Masukkan nominal Rp..."
                                   onChange={(e) => {
@@ -2381,27 +2383,26 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                     Wajib melampirkan file voucher booking dari OTA ({selectedOtaSourceName}) sebagai bukti bayar sah OTA Collect untuk membuka gate check-in.
                   </p>
                   {existingOtaVoucher && !otaVoucherFile && (
-                    <div className="p-3 bg-white rounded-xl border border-amber-200 flex items-start gap-3 shadow-2xs">
-                      {existingOtaVoucher.mime_type?.includes('pdf') || existingOtaVoucher.original_filename?.toLowerCase().endsWith('.pdf') ? (
-                        <div className="w-14 h-14 rounded-lg bg-rose-50 border border-rose-200 flex flex-col items-center justify-center text-rose-700 font-bold shrink-0">
-                          <span className="text-base">📄</span>
-                          <span className="text-[9px]">PDF</span>
-                        </div>
-                      ) : (
-                        <a
-                          href={`/api/reservations/${reservation.id}/ota-voucher/content`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="group relative block w-14 h-14 rounded-lg border border-stone-200 overflow-hidden shrink-0 bg-stone-100 hover:ring-2 hover:ring-emerald-600 transition"
-                          title="Klik untuk memperbesar voucher"
-                        >
-                          <img
-                            src={`/api/reservations/${reservation.id}/ota-voucher/content`}
-                            alt="Voucher OTA"
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                          />
-                        </a>
-                      )}
+                    <div className="p-3 bg-white rounded-xl border border-amber-200 flex items-center gap-3 shadow-2xs">
+                      <AttachmentMiniThumb
+                        filePath={`/api/reservations/${reservation.id}/ota-voucher/content`}
+                        mimeType={existingOtaVoucher.mime_type}
+                        badgeLabel="Voucher"
+                        variant="emerald"
+                        size="md"
+                        title="Klik untuk membuka voucher ukuran penuh"
+                        onClick={async () => {
+                          try {
+                            const blobUrl = await fetchAuthenticatedBlobObjectUrl(
+                              `/api/reservations/${reservation.id}/ota-voucher/content`,
+                              authFetch
+                            );
+                            window.open(blobUrl, '_blank', 'noopener,noreferrer');
+                          } catch {
+                            window.open(`/api/reservations/${reservation.id}/ota-voucher/content`, '_blank', 'noopener,noreferrer');
+                          }
+                        }}
+                      />
                       <div className="flex-1 min-w-0">
                         <p className="text-xs font-bold text-stone-800 truncate" title={existingOtaVoucher.original_filename}>
                           {existingOtaVoucher.original_filename || 'Voucher OTA'}
@@ -2409,14 +2410,23 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                         <p className="text-[10px] text-stone-500 mt-0.5">
                           Voucher tersimpan di sistem {existingOtaVoucher.file_size_bytes ? `• ${(existingOtaVoucher.file_size_bytes / 1024).toFixed(1)} KB` : ''}
                         </p>
-                        <a
-                          href={`/api/reservations/${reservation.id}/ota-voucher/content`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 hover:text-emerald-950 underline mt-1.5"
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const blobUrl = await fetchAuthenticatedBlobObjectUrl(
+                                `/api/reservations/${reservation.id}/ota-voucher/content`,
+                                authFetch
+                              );
+                              window.open(blobUrl, '_blank', 'noopener,noreferrer');
+                            } catch {
+                              window.open(`/api/reservations/${reservation.id}/ota-voucher/content`, '_blank', 'noopener,noreferrer');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 hover:text-emerald-950 underline mt-1.5 cursor-pointer"
                         >
                           Lihat Ukuran Penuh ↗
-                        </a>
+                        </button>
                       </div>
                     </div>
                   )}
@@ -2431,21 +2441,15 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                       className="w-full text-xs px-3 py-2 bg-white border border-stone-300 rounded-xl outline-none file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-800 file:text-white hover:file:bg-emerald-700 cursor-pointer"
                     />
                     {otaVoucherFile && (
-                      <div className="mt-2.5 p-3 bg-white rounded-xl border border-emerald-300 flex items-start gap-3 shadow-2xs">
-                        {otaVoucherFile.type.startsWith('image/') ? (
-                          <div className="w-14 h-14 rounded-lg border border-stone-200 overflow-hidden shrink-0 bg-stone-100">
-                            <img
-                              src={URL.createObjectURL(otaVoucherFile)}
-                              alt="Preview Voucher Baru"
-                              className="w-full h-full object-cover"
-                            />
-                          </div>
-                        ) : (
-                          <div className="w-14 h-14 rounded-lg bg-rose-50 border border-rose-200 flex flex-col items-center justify-center text-rose-700 font-bold shrink-0">
-                            <span className="text-base">📄</span>
-                            <span className="text-[9px]">PDF</span>
-                          </div>
-                        )}
+                      <div className="mt-2.5 p-3 bg-white rounded-xl border border-emerald-300 flex items-center gap-3 shadow-2xs">
+                        <AttachmentMiniThumb
+                          localFile={otaVoucherFile}
+                          mimeType={otaVoucherFile.type}
+                          badgeLabel="Baru"
+                          variant="emerald"
+                          size="md"
+                          onRemove={() => setOtaVoucherFile(null)}
+                        />
                         <div className="flex-1 min-w-0">
                           <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 inline-block mb-1">
                             ✓ File Baru Terpilih

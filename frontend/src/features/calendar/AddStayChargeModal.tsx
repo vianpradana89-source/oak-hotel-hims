@@ -284,7 +284,7 @@ export const AddStayChargeModal: React.FC<AddStayChargeModalProps> = ({
                 <input
                   type="number"
                   min={0}
-                  step={1000}
+                  step="any"
                   required
                   value={unitPrice}
                   onChange={(e) => setUnitPrice(Math.max(0, Number(e.target.value)))}

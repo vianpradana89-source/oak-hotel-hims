@@ -2842,7 +2842,7 @@ export default function QuickBookingModal({
                                         <input
                                           type="number"
                                           min={0}
-                                          step={1000}
+                                          step="any"
                                           value={sc.unit_price}
                                           onChange={e => handleUpdateManualStayCharge(roomIdx, sc.id, Number(e.target.value))}
                                           placeholder="Nominal..."
