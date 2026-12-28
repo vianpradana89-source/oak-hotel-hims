@@ -1,5 +1,4 @@
 import { Fragment, useEffect, useMemo, useRef, useState, useCallback, lazy, Suspense } from 'react';
-import { authenticatedFetch } from './lib/authenticatedFetch.ts';
 import { TransactionWorkspace } from './features/transactions/TransactionWorkspace.tsx';
 import { PaymentVoucherWorkspace } from './features/transactions/PaymentVoucherWorkspace.tsx';
 import {
@@ -2892,9 +2891,13 @@ function AppContent() {
 
       try {
         const eventsUrl = `${realtimeBaseUrl}/api/events?property_id=${propertyId}`;
-        const response = await authenticatedFetch(
+        const sseToken = localStorage.getItem('oak_hims_auth_token');
+        const response = await fetch(
           eventsUrl,
-          { signal: abortController.signal }
+          {
+            signal: abortController.signal,
+            headers: sseToken ? { Authorization: `Bearer ${sseToken}` } : undefined,
+          }
         );
 
         if (response.status === 401 || response.status === 403) {

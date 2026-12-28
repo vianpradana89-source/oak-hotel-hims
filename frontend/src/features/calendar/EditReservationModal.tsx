@@ -37,6 +37,8 @@ interface PendingStayChargeItem {
   tempId: string;
   rule_id: number | null;
   charge_type: string;
+  charge_method?: string;
+  is_manual?: boolean;
   name: string;
   quantity: number;
   unit_price: number;
@@ -728,19 +730,23 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
   void newRemainingBeforePayment;
 
   const handleAddStayChargeFromRule = (rule: StayChargeRule | any) => {
-    let calcUnitPrice = Number(rule.default_amount || 0);
-    if (rule.charge_method === 'FULL_NIGHT') {
+    const method = String(rule.charge_method || rule.calculation_type || 'FIXED_AMOUNT').toUpperCase();
+    const isManual = method === 'MANUAL' || rule.charge_type === 'UPGRADE_ROOM';
+    let calcUnitPrice = isManual ? 0 : Number(rule.default_amount || 0);
+    if (method === 'FULL_NIGHT' || method === 'FULL_NIGHT_RATE') {
       calcUnitPrice = Math.round(effectiveRoomCharge / stayNights);
-    } else if (rule.charge_method === 'PERCENTAGE_OF_NIGHTLY_RATE') {
+    } else if (method === 'PERCENTAGE_OF_NIGHTLY_RATE' || method === 'PERCENT_ROOM_RATE') {
       const nightlyAvg = effectiveRoomCharge / stayNights;
-      calcUnitPrice = Math.round((nightlyAvg * Number(rule.percentage_rate || 0)) / 100);
-    } else if (rule.charge_method === 'FREE') {
+      calcUnitPrice = Math.round((nightlyAvg * Number(rule.percentage_rate ?? rule.percentage_of_rate ?? 0)) / 100);
+    } else if (method === 'FREE') {
       calcUnitPrice = 0;
     }
     const newItem: PendingStayChargeItem = {
       tempId: `sc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       rule_id: rule.id,
       charge_type: rule.charge_type,
+      charge_method: method,
+      is_manual: isManual,
       name: rule.name,
       quantity: 1,
       unit_price: calcUnitPrice,
@@ -805,19 +811,23 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
 
   const handleAddStayChargeToExtraRoom = (tempId: string, rule: StayChargeRule | any, roomIdx: number) => {
     const calc = additionalRoomsCalcs[roomIdx] || { roomCharge: 0, nights: 1 };
-    let calcUnitPrice = Number(rule.default_amount || 0);
-    if (rule.charge_method === 'FULL_NIGHT') {
+    const method = String(rule.charge_method || rule.calculation_type || 'FIXED_AMOUNT').toUpperCase();
+    const isManual = method === 'MANUAL' || rule.charge_type === 'UPGRADE_ROOM';
+    let calcUnitPrice = isManual ? 0 : Number(rule.default_amount || 0);
+    if (method === 'FULL_NIGHT' || method === 'FULL_NIGHT_RATE') {
       calcUnitPrice = Math.round(calc.roomCharge / calc.nights);
-    } else if (rule.charge_method === 'PERCENTAGE_OF_NIGHTLY_RATE') {
+    } else if (method === 'PERCENTAGE_OF_NIGHTLY_RATE' || method === 'PERCENT_ROOM_RATE') {
       const nightlyAvg = calc.roomCharge / calc.nights;
-      calcUnitPrice = Math.round((nightlyAvg * Number(rule.percentage_rate || 0)) / 100);
-    } else if (rule.charge_method === 'FREE') {
+      calcUnitPrice = Math.round((nightlyAvg * Number(rule.percentage_rate ?? rule.percentage_of_rate ?? 0)) / 100);
+    } else if (method === 'FREE') {
       calcUnitPrice = 0;
     }
     const newItem: PendingStayChargeItem = {
       tempId: `sc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       rule_id: rule.id,
       charge_type: rule.charge_type,
+      charge_method: method,
+      is_manual: isManual,
       name: rule.name,
       quantity: 1,
       unit_price: calcUnitPrice,
@@ -1982,68 +1992,124 @@ export const EditReservationModal: React.FC<EditReservationModalProps> = ({
                       {pendingStayCharges.map((sc) => (
                         <div
                           key={sc.tempId}
-                          className="p-2.5 bg-stone-50 hover:bg-stone-100/70 rounded-xl border border-stone-200 text-xs transition-colors flex items-center justify-between gap-2"
+                          className="p-2.5 bg-stone-50 hover:bg-stone-100/70 rounded-xl border border-stone-200 text-xs transition-colors space-y-2"
                         >
-                          <div className="min-w-0 pr-2">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-semibold text-stone-900 truncate">{sc.name}</span>
-                              <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded">
-                                Layanan
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 pr-2">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-semibold text-stone-900 truncate">{sc.name}</span>
+                                <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded">
+                                  Layanan
+                                </span>
+                                {sc.is_manual && (
+                                  <span className="px-1.5 py-0.2 bg-purple-100 text-purple-800 text-[10px] font-bold rounded">
+                                    Input Manual
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-stone-500 mt-0.5 font-mono">
+                                Rp {sc.unit_price.toLocaleString('id-ID')} / unit
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <div className="flex items-center border border-stone-300 rounded-lg bg-white overflow-hidden shadow-2xs">
+                                <button
+                                  type="button"
+                                  disabled={sc.quantity <= 1}
+                                  onClick={() =>
+                                    setPendingStayCharges((prev) =>
+                                      prev.map((p) =>
+                                        p.tempId === sc.tempId
+                                          ? { ...p, quantity: Math.max(1, p.quantity - 1), amount: p.unit_price * Math.max(1, p.quantity - 1) }
+                                          : p
+                                      )
+                                    )
+                                  }
+                                  className="px-2 py-1 text-stone-600 hover:bg-stone-100 disabled:opacity-40 disabled:cursor-not-allowed font-bold text-xs cursor-pointer"
+                                >
+                                  -
+                                </button>
+                                <span className="w-7 text-center text-xs font-semibold font-mono">{sc.quantity}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPendingStayCharges((prev) =>
+                                      prev.map((p) =>
+                                        p.tempId === sc.tempId
+                                          ? { ...p, quantity: p.quantity + 1, amount: p.unit_price * (p.quantity + 1) }
+                                          : p
+                                      )
+                                    )
+                                  }
+                                  className="px-2 py-1 text-stone-600 hover:bg-stone-100 font-bold text-xs cursor-pointer"
+                                >
+                                  +
+                                </button>
+                              </div>
+                              <span className="font-mono font-bold text-stone-900 text-right min-w-[75px]">
+                                Rp {sc.amount.toLocaleString('id-ID')}
                               </span>
-                            </div>
-                            <div className="text-[10px] text-stone-500 mt-0.5 font-mono">
-                              Rp {sc.unit_price.toLocaleString('id-ID')} / unit
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <div className="flex items-center border border-stone-300 rounded-lg bg-white overflow-hidden shadow-2xs">
-                              <button
-                                type="button"
-                                disabled={sc.quantity <= 1}
-                                onClick={() =>
-                                  setPendingStayCharges((prev) =>
-                                    prev.map((p) =>
-                                      p.tempId === sc.tempId
-                                        ? { ...p, quantity: Math.max(1, p.quantity - 1), amount: p.unit_price * Math.max(1, p.quantity - 1) }
-                                        : p
-                                    )
-                                  )
-                                }
-                                className="px-2 py-1 text-stone-600 hover:bg-stone-100 disabled:opacity-40 disabled:cursor-not-allowed font-bold text-xs cursor-pointer"
-                              >
-                                -
-                              </button>
-                              <span className="w-7 text-center text-xs font-semibold font-mono">{sc.quantity}</span>
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setPendingStayCharges((prev) =>
-                                    prev.map((p) =>
-                                      p.tempId === sc.tempId
-                                        ? { ...p, quantity: p.quantity + 1, amount: p.unit_price * (p.quantity + 1) }
-                                        : p
-                                    )
-                                  )
+                                  setPendingStayCharges((prev) => prev.filter((p) => p.tempId !== sc.tempId))
                                 }
-                                className="px-2 py-1 text-stone-600 hover:bg-stone-100 font-bold text-xs cursor-pointer"
+                                title="Hapus item"
+                                className="p-1 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                               >
-                                +
+                                ✕
                               </button>
                             </div>
-                            <span className="font-mono font-bold text-stone-900 text-right min-w-[75px]">
-                              Rp {sc.amount.toLocaleString('id-ID')}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setPendingStayCharges((prev) => prev.filter((p) => p.tempId !== sc.tempId))
-                              }
-                              title="Hapus item"
-                              className="p-1 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                            >
-                              ✕
-                            </button>
                           </div>
+
+                          {sc.is_manual && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-stone-200">
+                              <div>
+                                <label className="block text-[10px] font-semibold text-purple-900 mb-0.5">
+                                  Nominal Manual per Unit (Rp) *
+                                </label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={1000}
+                                  value={sc.unit_price || ''}
+                                  placeholder="Masukkan nominal Rp..."
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value || 0));
+                                    setPendingStayCharges((prev) =>
+                                      prev.map((p) =>
+                                        p.tempId === sc.tempId
+                                          ? { ...p, unit_price: val, amount: val * p.quantity, is_override: true, override_amount: val, override_reason: p.override_reason || 'Input manual biaya layanan' }
+                                          : p
+                                      )
+                                    );
+                                  }}
+                                  className="w-full px-2.5 py-1.5 bg-white border border-purple-300 rounded-lg font-mono font-bold text-xs focus:ring-2 focus:ring-purple-500 focus:outline-hidden"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-semibold text-stone-600 mb-0.5">
+                                  Catatan / Keterangan (opsional)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={sc.note || ''}
+                                  placeholder="Contoh: Selisih upgrade Standard ke Deluxe"
+                                  onChange={(e) => {
+                                    const noteVal = e.target.value;
+                                    setPendingStayCharges((prev) =>
+                                      prev.map((p) =>
+                                        p.tempId === sc.tempId
+                                          ? { ...p, note: noteVal, override_reason: noteVal.trim() || 'Input manual biaya layanan' }
+                                          : p
+                                      )
+                                    );
+                                  }}
+                                  className="w-full px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-hidden"
+                                />
+                              </div>
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>

@@ -113,8 +113,8 @@ export default function LayananTambahanView({ propertyId, onChanged }: Props) {
       code: '',
       name: '',
       description: '',
-      calculation_type: 'FIXED',
-      default_amount: defaultType === 'EXTRA_BED' ? 150000 : 100000,
+      calculation_type: defaultType === 'UPGRADE_ROOM' ? 'MANUAL' : 'FIXED',
+      default_amount: defaultType === 'UPGRADE_ROOM' ? 0 : defaultType === 'EXTRA_BED' ? 150000 : 100000,
       percentage_of_rate: 0,
       min_hours: 0,
       max_hours: 0,
@@ -187,6 +187,7 @@ export default function LayananTambahanView({ propertyId, onChanged }: Props) {
       setErrorMsg(null);
 
       if (editingRule.id) {
+        const isManualOrFree = editingRule.calculation_type === 'MANUAL' || editingRule.calculation_type === 'FREE';
         const payload: UpdateStayChargeRuleDto = {
           property_id: propertyId,
           charge_type: editingRule.charge_type,
@@ -194,7 +195,7 @@ export default function LayananTambahanView({ propertyId, onChanged }: Props) {
           name: editingRule.name.trim(),
           description: editingRule.description?.trim() || null,
           calculation_type: editingRule.calculation_type,
-          default_amount: Number(editingRule.default_amount || 0),
+          default_amount: isManualOrFree ? 0 : Number(editingRule.default_amount || 0),
           percentage_of_rate: Number(editingRule.percentage_of_rate || 0),
           min_hours: Number(editingRule.min_hours || 0),
           max_hours: Number(editingRule.max_hours || 0),
@@ -208,14 +209,16 @@ export default function LayananTambahanView({ propertyId, onChanged }: Props) {
         setSuccessMsg(msg);
         onChanged?.(msg);
       } else {
+        const calcType = editingRule.calculation_type || 'FIXED';
+        const isManualOrFree = calcType === 'MANUAL' || calcType === 'FREE';
         const payload: CreateStayChargeRuleDto = {
           property_id: propertyId,
           charge_type: editingRule.charge_type || 'EXTRA_BED',
           code: editingRule.code.trim().toUpperCase(),
           name: editingRule.name.trim(),
           description: editingRule.description?.trim() || null,
-          calculation_type: editingRule.calculation_type || 'FIXED',
-          default_amount: Number(editingRule.default_amount || 0),
+          calculation_type: calcType,
+          default_amount: isManualOrFree ? 0 : Number(editingRule.default_amount || 0),
           percentage_of_rate: Number(editingRule.percentage_of_rate || 0),
           min_hours: Number(editingRule.min_hours || 0),
           max_hours: Number(editingRule.max_hours || 0),
@@ -639,7 +642,14 @@ export default function LayananTambahanView({ propertyId, onChanged }: Props) {
                   <label className="block font-bold text-stone-700 mb-1">Metode Perhitungan</label>
                   <select
                     value={editingRule.calculation_type || 'FIXED'}
-                    onChange={(e) => setEditingRule({ ...editingRule, calculation_type: e.target.value as StayChargeCalculationType })}
+                    onChange={(e) => {
+                      const nextCalc = e.target.value as StayChargeCalculationType;
+                      setEditingRule({
+                        ...editingRule,
+                        calculation_type: nextCalc,
+                        ...(nextCalc === 'MANUAL' || nextCalc === 'FREE' ? { default_amount: 0 } : {})
+                      });
+                    }}
                     className="w-full bg-stone-50 border border-stone-300 rounded-lg px-2.5 py-2"
                   >
                     <option value="FIXED">Nominal Tetap (Rp)</option>

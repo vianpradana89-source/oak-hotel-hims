@@ -119,7 +119,7 @@ export const StayChargePickerCombobox: React.FC<StayChargePickerComboboxProps> =
     if (rule.charge_method === 'FULL_NIGHT') {
       return 'Tarif 1 Malam';
     }
-    if (rule.charge_method === 'MANUAL' || rule.calculation_type === 'MANUAL') {
+    if (rule.charge_method === 'MANUAL' || rule.calculation_type === 'MANUAL' || rule.charge_type === 'UPGRADE_ROOM') {
       return 'Nominal Manual';
     }
     const amt = Number(rule.default_amount ?? rule.default_price ?? 0);

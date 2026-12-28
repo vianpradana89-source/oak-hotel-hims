@@ -72,6 +72,8 @@ export default function PosThermalReceiptModal({
   const seqRef = useRef(0);
   // Track the last fetched keys so we don't re-fetch on re-render with same keys
   const fetchedKeyRef = useRef<string | null>(null);
+  const authFetchRef = useRef(authFetch);
+  authFetchRef.current = authFetch;
 
   // Unmount safety: invalidate any in-flight fetch and clean the global
   // print-width variable even if the parent removes this component directly.
@@ -176,9 +178,9 @@ export default function PosThermalReceiptModal({
       setReceipt(null);
       setPrintedAt(null);
       setError('Waktu pemuatan struk habis (koneksi lambat). Silakan klik Coba Lagi.');
-    }, 10000);
+    }, 15000);
 
-    fetchPosReceipt(orderId, propertyId, authFetch)
+    fetchPosReceipt(orderId, propertyId, authFetchRef.current)
       .then((data) => {
         window.clearTimeout(timeoutId);
         // Stale guard: discard if a newer request superseded this one
@@ -199,7 +201,7 @@ export default function PosThermalReceiptModal({
         window.clearTimeout(timeoutId);
         if (mySeq === seqRef.current) setLoading(false);
       });
-  }, [isOpen, orderId, propertyId, authFetch]);
+  }, [isOpen, orderId, propertyId]);
 
   // ── Communication settings fetch (independent of receipt fetch) ──────────
   // Fires in parallel with the receipt fetch on open / propertyId change.
@@ -216,7 +218,7 @@ export default function PosThermalReceiptModal({
     const mySeq = ++commSeqRef.current;
     let cancelled = false;
 
-    authFetch(`/api/pos/communication-settings?property_id=${propertyId}`)
+    authFetchRef.current(`/api/pos/communication-settings?property_id=${propertyId}`)
       .then((res) => {
         if (cancelled || mySeq !== commSeqRef.current) return;
         if (!res.ok) {
@@ -265,7 +267,7 @@ export default function PosThermalReceiptModal({
       cancelled = true;
       commSeqRef.current += 1;
     };
-  }, [isOpen, propertyId, authFetch]);
+  }, [isOpen, propertyId]);
 
   // ── Handlers ──────────────────────────────────────────────────────────
 
@@ -435,8 +437,8 @@ export default function PosThermalReceiptModal({
                   setReceipt(null);
                   setPrintedAt(null);
                   setError('Waktu pemuatan struk habis (koneksi lambat). Silakan klik Coba Lagi.');
-                }, 10000);
-                fetchPosReceipt(orderId, propertyId, authFetch)
+                }, 15000);
+                fetchPosReceipt(orderId, propertyId, authFetchRef.current)
                   .then((data) => {
                     window.clearTimeout(retryTimeoutId);
                     if (mySeq !== seqRef.current) return;

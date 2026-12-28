@@ -252,7 +252,7 @@ export default function PosThermalReceiptContent({
           <>
             <Row label="Nominal" value={formatHotelCurrency(settlement.amount)} bold mono />
             {settlement.payment_reference && (
-              <Row label="Referensi" value={settlement.payment_reference} mono />
+              <Row label="Referensi" value={settlement.payment_reference} mono wrap />
             )}
             {settlement.verified_by && (
               <Row label="Diverifikasi" value={settlement.verified_by} />
@@ -312,15 +312,17 @@ function Row({
   value,
   mono,
   bold,
+  wrap,
 }: {
   label: string;
   value: string;
   mono?: boolean;
   bold?: boolean;
+  wrap?: boolean;
 }) {
   return (
     <div
-      className={`thermal-row${mono ? ' thermal-row--mono' : ''}${bold ? ' thermal-row--bold' : ''}`}
+      className={`thermal-row${mono ? ' thermal-row--mono' : ''}${bold ? ' thermal-row--bold' : ''}${wrap ? ' thermal-row--wrap' : ''}`}
     >
       <span className="thermal-label">{label}</span>
       <span className="thermal-value">{value}</span>
