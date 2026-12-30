@@ -1916,6 +1916,12 @@ function AppContent() {
         if (nextUnconfirmed) {
           poppedOrderIdsRef.current.add(nextUnconfirmed.doku_tx_id);
           setActiveInRoomPopup((curr) => curr || nextUnconfirmed);
+        } else {
+          setActiveInRoomPopup((curr) => {
+            if (!curr) return null;
+            const refreshed = list.find((item) => item.doku_tx_id === curr.doku_tx_id);
+            return refreshed || curr;
+          });
         }
       }
     } catch {
@@ -2948,7 +2954,15 @@ function AppContent() {
             }
             return;
           }
-          if (eventName === 'DokuPaymentSettled' || eventName === 'PosOrderCreated') {
+          if (
+            eventName === 'DokuPaymentSettled' ||
+            eventName === 'PosOrderCreated' ||
+            eventName === 'TableOrderCreated' ||
+            eventName === 'InRoomOrderPaid' ||
+            eventName === 'InRoomOrderConfirmed' ||
+            eventName === 'TableOrderConfirmed' ||
+            eventName === 'InRoomOrderDelivered'
+          ) {
             void fetchInRoomNotificationsRef.current();
           }
           if (!calendarEvents.has(eventName)) {

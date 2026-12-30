@@ -3018,6 +3018,9 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
         branding = await getPropertyBranding(pool, propertyId);
       } catch {}
 
+      // Sinkronisasi otomatis transaksi PENDING meja ini agar pembayaran QRIS langsung terdeteksi real-time
+      await syncPendingDokuTransactions(pool, propertyId, broadcastEvent).catch(() => {});
+
       // Ambil riwayat pesanan meja ini (maksimal 5 pesanan terakhir)
       const recentOrdersQ = await pool.query(
         `SELECT po.id,
@@ -3734,6 +3737,17 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
       const posOrderId = parsePositiveInt(req.params.posOrderId);
       if (!posOrderId) {
         return res.status(400).json({ status: 'ERROR', message: 'posOrderId tidak valid' });
+      }
+      const preQ = await pool.query(
+        `SELECT property_id, status FROM pos_orders WHERE id = $1 LIMIT 1`,
+        [posOrderId]
+      );
+      if ((preQ.rowCount ?? 0) > 0 && String(preQ.rows[0].status || 'OPEN').toUpperCase() === 'OPEN') {
+        await syncPendingDokuTransactions(
+          pool,
+          Number(preQ.rows[0].property_id),
+          broadcastEvent
+        ).catch(() => {});
       }
       const q = await pool.query(
         `SELECT po.id,
