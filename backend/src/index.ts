@@ -733,9 +733,10 @@ const pool = new Pool({
   password: process.env.DB_PASSWORD || 'secretpassword',
   database: process.env.DB_NAME || 'oak_hotel_db',
   max: Number(process.env.DB_POOL_MAX) || 15,
-  connectionTimeoutMillis: Number(process.env.DB_CONNECTION_TIMEOUT_MS) || 5000,
-  idleTimeoutMillis: Number(process.env.DB_IDLE_TIMEOUT_MS) || 10000,
+  connectionTimeoutMillis: Number(process.env.DB_CONNECTION_TIMEOUT_MS) || 10000,
+  idleTimeoutMillis: Number(process.env.DB_IDLE_TIMEOUT_MS) || 30000,
   statement_timeout: Number(process.env.DB_STATEMENT_TIMEOUT_MS) || 10000,
+  keepAlive: true,
 });
 pool.on('error', (err) => {
   console.error('[DB POOL ERROR] Unexpected idle client error:', err?.message || err);
@@ -4031,36 +4032,39 @@ app.get('/api/reservations/:id', async (req, res) => {
     const row = result.rows[0];
     const data = withReservationHotelDates(row);
 
-    let rate_snapshot: any = null;
-    try {
-      const nightlyRes = await pool.query(
-        `SELECT * FROM reservation_nightly_rates WHERE reservation_id = $1 ORDER BY stay_date ASC`,
+    // Bounded Parallel Stage 1 (max 3 lightweight queries): nightly_rates, readiness, checkout_inspection
+    const [nightlyRes, readiness, chkRes] = await Promise.all([
+      pool
+        .query(
+          `SELECT * FROM reservation_nightly_rates WHERE reservation_id = $1 ORDER BY stay_date ASC`,
+          [reservationId]
+        )
+        .catch(() => ({ rows: [] as any[] })),
+      row.room_id
+        ? evaluateRoomReadiness(pool, Number(row.room_id), reservationId)
+        : Promise.resolve(null as RoomReadinessInfo | null),
+      pool.query(
+        `SELECT id, task_number, status, inspection_result, issue_type, issue_note, estimated_charge,
+                minibar_items_json, minibar_billing_status, minibar_billing_meta,
+                requested_by_name_snapshot, requested_by_role_snapshot,
+                cleaned_by_name, inspected_by_name, assigned_user_name_snapshot,
+                created_at, started_at, completed_at
+         FROM housekeeping_tasks
+         WHERE reservation_id = $1 AND task_type = 'CHECKOUT_ROOM_CHECK'
+         ORDER BY id DESC LIMIT 1`,
         [reservationId]
-      );
-      if (nightlyRes.rows.length > 0) {
-        rate_snapshot = {
-          reservation_id: reservationId,
-          nightly_rates: nightlyRes.rows
-        };
-      }
-    } catch (_snapErr) {}
-    let readiness: RoomReadinessInfo | null = null;
-    if (row.room_id) {
-      readiness = await evaluateRoomReadiness(pool, Number(row.room_id), reservationId);
+      ),
+    ]);
+
+    let rate_snapshot: any = null;
+    if (nightlyRes.rows.length > 0) {
+      rate_snapshot = {
+        reservation_id: reservationId,
+        nightly_rates: nightlyRes.rows
+      };
     }
 
     let checkout_inspection: any = null;
-    const chkRes = await pool.query(
-      `SELECT id, task_number, status, inspection_result, issue_type, issue_note, estimated_charge,
-              minibar_items_json, minibar_billing_status, minibar_billing_meta,
-              requested_by_name_snapshot, requested_by_role_snapshot,
-              cleaned_by_name, inspected_by_name, assigned_user_name_snapshot,
-              created_at, started_at, completed_at
-       FROM housekeeping_tasks
-       WHERE reservation_id = $1 AND task_type = 'CHECKOUT_ROOM_CHECK'
-       ORDER BY id DESC LIMIT 1`,
-      [reservationId]
-    );
     if (hasRows(chkRes)) {
       const task = chkRes.rows[0];
       let clearanceState = 'REQUESTED';
@@ -4098,70 +4102,99 @@ app.get('/api/reservations/:id', async (req, res) => {
       };
     }
 
-    let stayover_cleaning: any = null;
-    try {
-      const stayRes = await pool.query(
-        `SELECT id, task_number, status, title, description, source_type,
-                requested_by_name_snapshot, requested_by_role_snapshot,
-                cleaned_by_name, assigned_user_name_snapshot,
-                complimentary_restock_meta,
-                created_at, started_at, completed_at, updated_at
-         FROM housekeeping_tasks
-         WHERE property_id = $1
-           AND COALESCE(is_archived, FALSE) = FALSE
-           AND task_type IN ('ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP')
-           AND (
-             reservation_id = $2
-             OR (
-               $3::int IS NOT NULL
-               AND room_id = $3::int
-               AND created_at >= COALESCE($4::timestamptz, NOW() - INTERVAL '1 day')
+    // Bounded Parallel Stage 2 (max 3 tasks): stayover_cleaning, requireCheckoutInspection, primary_guest
+    const [stayRes, requireCheckoutInspection, pgRes] = await Promise.all([
+      pool
+        .query(
+          `SELECT id, task_number, status, title, description, source_type,
+                  requested_by_name_snapshot, requested_by_role_snapshot,
+                  cleaned_by_name, assigned_user_name_snapshot,
+                  complimentary_restock_meta,
+                  created_at, started_at, completed_at, updated_at
+           FROM housekeeping_tasks
+           WHERE property_id = $1
+             AND COALESCE(is_archived, FALSE) = FALSE
+             AND task_type IN ('ROOM_CLEANING', 'STAYOVER_CLEANING', 'MAKEUP')
+             AND (
+               reservation_id = $2
+               OR (
+                 $3::int IS NOT NULL
+                 AND room_id = $3::int
+                 AND created_at >= COALESCE($4::timestamptz, NOW() - INTERVAL '1 day')
+               )
              )
-           )
-         ORDER BY id DESC
-         LIMIT 1`,
-        [propertyId, reservationId, row.room_id ? Number(row.room_id) : null, row.checked_in_at || row.check_in || null]
-      );
-      if (hasRows(stayRes)) {
-        const st = stayRes.rows[0];
-        const rawCleaner =
-          st.cleaned_by_name ||
-          (st.assigned_user_name_snapshot &&
-          !['HOUSEKEEPING STAFF', 'STAFF', 'SYSTEM', 'SYSTEM (DIRTY EVENT)'].includes(
-            String(st.assigned_user_name_snapshot).trim().toUpperCase()
-          )
-            ? st.assigned_user_name_snapshot
-            : null);
-        stayover_cleaning = {
-          task_id: st.id,
-          task_number: st.task_number || null,
-          status: st.status,
-          title: st.title,
-          description: st.description || null,
-          source_type: st.source_type || null,
-          requested_by_name: st.requested_by_name_snapshot || 'Front Office',
-          requested_by_role: st.requested_by_role_snapshot || 'Receptionist',
-          cleaned_by_name: rawCleaner || null,
-          complimentary_restock_meta: st.complimentary_restock_meta || null,
-          created_at: st.created_at,
-          started_at: st.started_at || null,
-          completed_at: st.completed_at || null,
-          updated_at: st.updated_at || null
-        };
-      }
-    } catch (_stayErr) {
-      // non-fatal
+           ORDER BY id DESC
+           LIMIT 1`,
+          [propertyId, reservationId, row.room_id ? Number(row.room_id) : null, row.checked_in_at || row.check_in || null]
+        )
+        .catch(() => null),
+      (async () => {
+        try {
+          const isHkEnabled = await isFeatureEnabled(pool, propertyId, 'housekeeping.enabled');
+          const isCheckoutCheckFeature = isHkEnabled && (await isFeatureEnabled(pool, propertyId, 'housekeeping.checkout_inspection'));
+          if (isCheckoutCheckFeature) {
+            const hkSettings = await getPropertyHousekeepingSettings(pool, propertyId);
+            return Boolean(hkSettings.require_checkout_room_check);
+          }
+        } catch (_e) {}
+        return false;
+      })(),
+      pool
+        .query(
+          `SELECT rg.guest_id, g.full_name, g.identity_number, g.has_valid_identity, g.phone, g.identity_path, g.identity_storage_key, g.identity_type
+           FROM reservation_guests rg
+           JOIN guests g ON g.id = rg.guest_id
+           WHERE rg.reservation_id = $1 AND rg.role = 'PRIMARY_GUEST'
+           LIMIT 1`,
+          [reservationId]
+        )
+        .catch(() => null),
+    ]);
+
+    let stayover_cleaning: any = null;
+    if (stayRes && hasRows(stayRes)) {
+      const st = stayRes.rows[0];
+      const rawCleaner =
+        st.cleaned_by_name ||
+        (st.assigned_user_name_snapshot &&
+        !['HOUSEKEEPING STAFF', 'STAFF', 'SYSTEM', 'SYSTEM (DIRTY EVENT)'].includes(
+          String(st.assigned_user_name_snapshot).trim().toUpperCase()
+        )
+          ? st.assigned_user_name_snapshot
+          : null);
+      stayover_cleaning = {
+        task_id: st.id,
+        task_number: st.task_number || null,
+        status: st.status,
+        title: st.title,
+        description: st.description || null,
+        source_type: st.source_type || null,
+        requested_by_name: st.requested_by_name_snapshot || 'Front Office',
+        requested_by_role: st.requested_by_role_snapshot || 'Receptionist',
+        cleaned_by_name: rawCleaner || null,
+        complimentary_restock_meta: st.complimentary_restock_meta || null,
+        created_at: st.created_at,
+        started_at: st.started_at || null,
+        completed_at: st.completed_at || null,
+        updated_at: st.updated_at || null
+      };
     }
 
-    let requireCheckoutInspection = false;
-    try {
-      const isHkEnabled = await isFeatureEnabled(pool, propertyId, 'housekeeping.enabled');
-      const isCheckoutCheckFeature = isHkEnabled && (await isFeatureEnabled(pool, propertyId, 'housekeeping.checkout_inspection'));
-      if (isCheckoutCheckFeature) {
-        const hkSettings = await getPropertyHousekeepingSettings(pool, propertyId);
-        requireCheckoutInspection = Boolean(hkSettings.require_checkout_room_check);
-      }
-    } catch (_e) {}
+    let primary_guest_data: any = null;
+    if (pgRes && pgRes.rowCount && pgRes.rowCount > 0) {
+      const pg = pgRes.rows[0];
+      primary_guest_data = {
+        primary_guest_id: Number(pg.guest_id),
+        primary_guest_name: pg.full_name || null,
+        primary_guest_phone: pg.phone || null,
+        phone: pg.phone || null,
+        primary_guest_identity_number: pg.identity_number || null,
+        primary_guest_identity_type: pg.identity_type || 'KTP',
+        primary_guest_identity_verified: Boolean(pg.has_valid_identity),
+        primary_guest_identity_path: pg.identity_path || null,
+        primary_guest_identity_storage_key: pg.identity_storage_key || null
+      };
+    }
 
     let sibling_reservations: any[] = [];
     if (row.booking_id) {
@@ -4207,87 +4240,65 @@ app.get('/api/reservations/:id', async (req, res) => {
       }
     }
 
-    // Enrich with PRIMARY_GUEST relation for KTP mismatch detection
-    let primary_guest_data: any = null;
-    try {
-      const pgRes = await pool.query(
-        `SELECT rg.guest_id, g.full_name, g.identity_number, g.has_valid_identity, g.phone, g.identity_path, g.identity_storage_key, g.identity_type
-         FROM reservation_guests rg
-         JOIN guests g ON g.id = rg.guest_id
-         WHERE rg.reservation_id = $1 AND rg.role = 'PRIMARY_GUEST'
-         LIMIT 1`,
-        [reservationId]
-      );
-      if (pgRes.rowCount && pgRes.rowCount > 0) {
-        const pg = pgRes.rows[0];
-        primary_guest_data = {
-          primary_guest_id: Number(pg.guest_id),
-          primary_guest_name: pg.full_name || null,
-          primary_guest_phone: pg.phone || null,
-          phone: pg.phone || null,
-          primary_guest_identity_number: pg.identity_number || null,
-          primary_guest_identity_type: pg.identity_type || 'KTP',
-          primary_guest_identity_verified: Boolean(pg.has_valid_identity),
-          primary_guest_identity_path: pg.identity_path || null,
-          primary_guest_identity_storage_key: pg.identity_storage_key || null
-        };
-      }
-    } catch (_pgErr) {}
-
-    // PRECHECKIN-GATE-1B: canonical eligibility enrichment (fail-closed)
+    // Bounded Parallel Stage 3 (max 2 tasks): precheckin_eligibility & authoritative_financials
     let precheckin_eligibility: any = null;
-    try {
-      precheckin_eligibility = await evaluatePreCheckinEligibility(pool, propertyId, reservationId);
-    } catch (_peErr) {
-      console.warn('[GET /api/reservations/:id] precheckin_eligibility evaluation error:', _peErr);
-      // Fail-closed: never return eligible=true when evaluator itself fails.
-      precheckin_eligibility = {
-        eligible: false,
-        guest_name_ok: false,
-        guest_phone_ok: false,
-        identity_ok: false,
-        payment_ok: false,
-        payment_evidence_ok: false,
-        guarantee_ok: false,
-        room_ready_ok: false,
-        missing: [{ code: 'PRECHECKIN_EVALUATION_FAILED', label: 'Kesiapan check-in belum dapat diverifikasi' }]
-      };
-    }
-
     let authoritative_financials: any = null;
     const responseData: any = { ...data };
-    try {
-      const folioFinancial = await calculateReservationFinancials(pool, reservationId, propertyId);
-      const authoritativeRemainingBalance = Number.isFinite(folioFinancial?.remaining_balance)
-        ? Number(folioFinancial.remaining_balance)
-        : null;
-      const hotelCollectible = await calculateHotelCollectibleBalance(
-        pool,
-        reservationId,
-        propertyId,
-        row.payment_responsibility,
-        folioFinancial
-      );
-      authoritative_financials = {
-        total_price: folioFinancial?.total_price ?? null,
-        amount_paid: folioFinancial?.amount_paid ?? null,
-        applied_deposit: folioFinancial?.applied_deposit ?? null,
-        remaining_balance: authoritativeRemainingBalance,
-        hotel_collectible_total: hotelCollectible.hotel_collectible_total,
-        hotel_collectible_remaining_balance: hotelCollectible.hotel_collectible_remaining_balance,
-        payment_responsibility: hotelCollectible.payment_responsibility,
-        payment_status: folioFinancial?.payment_status ?? null,
-      };
-      if (folioFinancial && Number.isFinite(folioFinancial.total_price)) {
-        responseData.total_price = Number(folioFinancial.total_price).toFixed(2);
-        responseData.amount_paid = Number(folioFinancial.amount_paid).toFixed(2);
-        responseData.applied_deposit = Number(folioFinancial.applied_deposit).toFixed(2);
-        responseData.remaining_balance = Number(folioFinancial.remaining_balance).toFixed(2);
-        responseData.payment_status = folioFinancial.payment_status;
-      }
-    } catch (_finErr) {
-      console.warn('[GET /api/reservations/:id] authoritative_financials evaluation error:', _finErr);
-    }
+
+    await Promise.all([
+      (async () => {
+        try {
+          precheckin_eligibility = await evaluatePreCheckinEligibility(pool, propertyId, reservationId);
+        } catch (_peErr) {
+          console.warn('[GET /api/reservations/:id] precheckin_eligibility evaluation error:', _peErr);
+          precheckin_eligibility = {
+            eligible: false,
+            guest_name_ok: false,
+            guest_phone_ok: false,
+            identity_ok: false,
+            payment_ok: false,
+            payment_evidence_ok: false,
+            guarantee_ok: false,
+            room_ready_ok: false,
+            missing: [{ code: 'PRECHECKIN_EVALUATION_FAILED', label: 'Kesiapan check-in belum dapat diverifikasi' }]
+          };
+        }
+      })(),
+      (async () => {
+        try {
+          const folioFinancial = await calculateReservationFinancials(pool, reservationId, propertyId);
+          const authoritativeRemainingBalance = Number.isFinite(folioFinancial?.remaining_balance)
+            ? Number(folioFinancial.remaining_balance)
+            : null;
+          const hotelCollectible = await calculateHotelCollectibleBalance(
+            pool,
+            reservationId,
+            propertyId,
+            row.payment_responsibility,
+            folioFinancial
+          );
+          authoritative_financials = {
+            total_price: folioFinancial?.total_price ?? null,
+            amount_paid: folioFinancial?.amount_paid ?? null,
+            applied_deposit: folioFinancial?.applied_deposit ?? null,
+            remaining_balance: authoritativeRemainingBalance,
+            hotel_collectible_total: hotelCollectible.hotel_collectible_total,
+            hotel_collectible_remaining_balance: hotelCollectible.hotel_collectible_remaining_balance,
+            payment_responsibility: hotelCollectible.payment_responsibility,
+            payment_status: folioFinancial?.payment_status ?? null,
+          };
+          if (folioFinancial && Number.isFinite(folioFinancial.total_price)) {
+            responseData.total_price = Number(folioFinancial.total_price).toFixed(2);
+            responseData.amount_paid = Number(folioFinancial.amount_paid).toFixed(2);
+            responseData.applied_deposit = Number(folioFinancial.applied_deposit).toFixed(2);
+            responseData.remaining_balance = Number(folioFinancial.remaining_balance).toFixed(2);
+            responseData.payment_status = folioFinancial.payment_status;
+          }
+        } catch (_finErr) {
+          console.warn('[GET /api/reservations/:id] authoritative_financials evaluation error:', _finErr);
+        }
+      })(),
+    ]);
 
     res.json({
       status: 'OK',
@@ -10993,9 +11004,15 @@ app.get('/api/tapechart', async (req, res) => {
     const roomIds = rooms.map((r: any) => Number(r.id));
     const reservationsRes = roomIds.length > 0
       ? await pool.query(
-          `SELECT r.*, r.id as reservation_id, r.booking_number as legacy_booking_number, b.bid, b.id as booking_id_value
+          `SELECT r.*, r.id as reservation_id, r.booking_number as legacy_booking_number,
+                  b.bid, b.id as booking_id_value,
+                  b.booking_source,
+                  COALESCE(b.booking_channel, r.booking_channel) AS booking_channel,
+                  b.payment_responsibility,
+                  ota.name AS ota_source_name
            FROM reservations r
            LEFT JOIN bookings b ON b.id = r.booking_id
+           LEFT JOIN ota_sources ota ON ota.id = r.ota_source_id
            WHERE r.room_id = ANY($1::int[])
              AND NOT (check_out < $2::timestamp OR check_in >= $3::timestamp)`,
           [roomIds, start, end]

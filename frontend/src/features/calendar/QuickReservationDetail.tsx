@@ -89,6 +89,7 @@ export default function QuickReservationDetail({
 }: QuickReservationDetailProps) {
   const [fullData, setFullData] = useState<any>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isThermalModalOpen, setIsThermalModalOpen] = useState<boolean>(false);
   const [isRegistrationModalOpen, setIsRegistrationModalOpen] = useState<boolean>(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false);
@@ -129,6 +130,9 @@ export default function QuickReservationDetail({
     if (showLoading && isMountedRef.current) {
       setLoading(true);
     }
+    if (isMountedRef.current) {
+      setLoadError(null);
+    }
 
     try {
       const result = await safeFetchJson<{ data?: any }>(
@@ -139,9 +143,15 @@ export default function QuickReservationDetail({
       );
       if (result.ok && result.data?.data && isMountedRef.current) {
         setFullData(result.data.data);
+        setLoadError(null);
+      } else if (isMountedRef.current) {
+        setLoadError(result.errorMessage || 'Rincian reservasi belum termuat sempurna.');
       }
     } catch (err) {
       console.warn('[QuickDetail] Failed to hydrate canonical reservation detail:', err);
+      if (isMountedRef.current) {
+        setLoadError('Rincian reservasi belum termuat sempurna.');
+      }
     } finally {
       if (showLoading && isMountedRef.current) {
         setLoading(false);
@@ -307,7 +317,15 @@ export default function QuickReservationDetail({
 
   const checkIn = normalizeHotelDate(data.check_in) || String(data.check_in || '').slice(0, 10);
   const checkOut = normalizeHotelDate(data.check_out) || String(data.check_out || '').slice(0, 10);
-  const nights = Number(data.nights || data.num_nights || 1);
+  const nights = useMemo(() => {
+    if (checkIn && checkOut && /^\d{4}-\d{2}-\d{2}$/.test(checkIn) && /^\d{4}-\d{2}-\d{2}$/.test(checkOut)) {
+      const diffDays = Math.round(
+        (Date.parse(`${checkOut}T00:00:00Z`) - Date.parse(`${checkIn}T00:00:00Z`)) / 86400000
+      );
+      if (Number.isFinite(diffDays) && diffDays > 0) return diffDays;
+    }
+    return Number(data.nights || data.num_nights || 1);
+  }, [checkIn, checkOut, data.nights, data.num_nights]);
   const isDayUse = data.stay_type === 'DAY_USE';
   const sourceLabel = formatReservationSourceLabel(data);
   const ratePlanLabel = formatReservationRatePlanLabel(data);
@@ -855,12 +873,30 @@ export default function QuickReservationDetail({
               </span>
             </div>
 
+            {loadError && !loading && !fullData && (
+              <div className="p-2 bg-amber-50 border border-amber-200 rounded-lg flex items-center justify-between gap-2 text-[11px] text-amber-900">
+                <span>⚠️ Rincian terbaru belum termuat sempurna.</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void loadData(true);
+                    void loadComplimentary();
+                  }}
+                  className="px-2 py-0.5 rounded bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold cursor-pointer shrink-0"
+                >
+                  Muat Ulang
+                </button>
+              </div>
+            )}
+
             <div className="space-y-1 text-xs">
               <div className="flex justify-between items-center text-stone-600">
                 <span>Total Tagihan:</span>
                 <strong className="font-mono font-bold text-stone-900">
-                  {loading ? (
+                  {loading && totalPrice <= 0 ? (
                     <span className="text-stone-400 font-normal italic animate-pulse">Memuat...</span>
+                  ) : !fullData && loadError && totalPrice <= 0 ? (
+                    <span className="text-amber-700 font-sans font-semibold">Belum termuat</span>
                   ) : (
                     `Rp ${totalPrice.toLocaleString('id-ID')}`
                   )}
@@ -869,8 +905,10 @@ export default function QuickReservationDetail({
               <div className="flex justify-between items-center text-stone-600">
                 <span>Sudah Dibayar:</span>
                 <strong className="font-mono font-semibold text-emerald-700">
-                  {loading ? (
+                  {loading && totalPrice <= 0 ? (
                     <span className="text-stone-400 font-normal italic animate-pulse">Memuat...</span>
+                  ) : !fullData && loadError && totalPrice <= 0 ? (
+                    <span className="text-amber-700 font-sans font-semibold">Belum termuat</span>
                   ) : (
                     `Rp ${amountPaid.toLocaleString('id-ID')}`
                   )}
@@ -879,8 +917,10 @@ export default function QuickReservationDetail({
               <div className="flex justify-between items-center text-stone-800 pt-1 border-t border-stone-200 font-bold">
                 <span>Sisa Tagihan:</span>
                 <strong className="font-mono text-amber-700">
-                  {loading ? (
+                  {loading && totalPrice <= 0 ? (
                     <span className="text-stone-400 font-normal italic animate-pulse">Memuat...</span>
+                  ) : !fullData && loadError && totalPrice <= 0 ? (
+                    <span className="text-amber-700 font-sans font-semibold">Belum termuat</span>
                   ) : (
                     `Rp ${remainingBalance.toLocaleString('id-ID')}`
                   )}
@@ -1144,14 +1184,19 @@ export default function QuickReservationDetail({
                     onCheckout && (
                       <button
                         type="button"
-                        disabled={isPropertyMissing}
+                        disabled={isPropertyMissing || loading || Boolean(loadError && !fullData)}
                         onClick={() => {
-                          if (isPropertyMissing) return;
+                          if (isPropertyMissing || loading || (loadError && !fullData)) return;
                           onCheckout(data.id);
                           onClose();
                         }}
+                        title={
+                          loadError && !fullData
+                            ? 'Muat ulang rincian tagihan terlebih dahulu sebelum check-out'
+                            : undefined
+                        }
                         className={`w-full py-2 px-2.5 font-bold text-xs rounded-xl shadow-xs transition-colors text-center ${
-                          isPropertyMissing
+                          isPropertyMissing || loading || (loadError && !fullData)
                             ? 'bg-stone-200 text-stone-400 border border-stone-300 cursor-not-allowed'
                             : 'bg-amber-700 hover:bg-amber-600 text-white cursor-pointer'
                         }`}
