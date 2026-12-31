@@ -16,6 +16,9 @@ import {
   ensurePosOrderProjectedAndSettled,
   syncPendingDokuTransactions,
   verifyDokuWebhookOrRemoteStatus,
+  collectCandidateDokuInvoices,
+  queryDokuInvoiceStatus,
+  promoteMatchedDokuInvoice,
   maskPublicPhone,
   normalizeHhMm,
   evaluateQrOperatingHours,
@@ -980,70 +983,60 @@ export function createDokuRouter(deps: DokuDomainDeps): Router {
         });
       }
 
-      // Cek ke DOKU Status API jika kredensial tersedia
+      // Cek ke DOKU Status API jika kredensial tersedia (termasuk riwayat invoice jika pernah resume-pay)
       const cfgRes = await pool.query(
         `SELECT * FROM property_doku_settings WHERE property_id = $1`,
         [propertyId]
       );
       const cfg = cfgRes.rows[0];
       if (cfg && cfg.client_id && cfg.secret_key) {
-        const baseUrl = String(cfg.environment).toUpperCase() === 'PRODUCTION'
-          ? 'https://api.doku.com'
-          : 'https://api-sandbox.doku.com';
-        const requestTarget = `/orders/v1/status/${encodeURIComponent(dokuTx.invoice_number)}`;
-        const requestId = crypto.randomUUID();
-        const requestTimestamp = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-        const digest = crypto.createHash('sha256').update('', 'utf8').digest('base64');
-        const component =
-          `Client-Id:${cfg.client_id}\n` +
-          `Request-Id:${requestId}\n` +
-          `Request-Timestamp:${requestTimestamp}\n` +
-          `Request-Target:${requestTarget}`;
-        const hmac = crypto.createHmac('sha256', cfg.secret_key).update(component, 'utf8').digest('base64');
+        const candidates = collectCandidateDokuInvoices(dokuTx, req.body?.invoice_number);
+        let latestTerminalStatus: string | null = null;
+        let latestTerminalJson: any = null;
 
-        try {
-          const dokuResp = await fetch(`${baseUrl}${requestTarget}`, {
-            method: 'GET',
-            headers: {
-              'Client-Id': cfg.client_id,
-              'Request-Id': requestId,
-              'Request-Timestamp': requestTimestamp,
-              Signature: `HMACSHA256=${hmac}`,
-              Digest: digest,
-            },
-          });
-          const statusJson: any = await dokuResp.json().catch(() => ({}));
-          const txStatus = String(statusJson?.transaction?.status || '').toUpperCase();
-          const channelId = statusJson?.channel?.id || statusJson?.service?.id || dokuTx.payment_channel;
+        for (const candInv of candidates) {
+          try {
+            const check = await queryDokuInvoiceStatus(cfg, candInv, dokuTx.payment_channel);
+            if (!check.ok) continue;
 
-          if (txStatus === 'SUCCESS') {
-            const settled = await settleDokuTransactionToPos(pool, {
-              dokuTxId,
-              paymentChannel: channelId,
-              webhookPayload: statusJson,
-              actorName: 'DOKU Status Sync',
-              broadcastEvent,
-            });
-            return res.json({
-              status: 'OK',
-              message: 'Status DOKU: SUCCESS (Telah dilunasi)',
-              data: settled.dokuTx,
-            });
-          } else if (txStatus === 'FAILED' || txStatus === 'EXPIRED') {
-            const upd = await pool.query(
-              `UPDATE doku_payment_transactions
-                  SET status = $1, webhook_payload = $2::jsonb, updated_at = NOW()
-                WHERE id = $3 RETURNING *`,
-              [txStatus, JSON.stringify(statusJson), dokuTxId]
-            );
-            return res.json({
-              status: 'OK',
-              message: `Status DOKU: ${txStatus}`,
-              data: upd.rows[0],
-            });
+            if (check.txStatus === 'SUCCESS') {
+              await promoteMatchedDokuInvoice(pool, dokuTxId, dokuTx.invoice_number, candInv);
+              const settled = await settleDokuTransactionToPos(pool, {
+                dokuTxId,
+                paymentChannel: check.channelId,
+                webhookPayload: check.statusJson,
+                actorName: 'DOKU Status Sync',
+                broadcastEvent,
+              });
+              return res.json({
+                status: 'OK',
+                message: 'Status DOKU: SUCCESS (Telah dilunasi)',
+                data: settled.dokuTx,
+              });
+            } else if (
+              (check.txStatus === 'FAILED' || check.txStatus === 'EXPIRED') &&
+              candInv === dokuTx.invoice_number
+            ) {
+              latestTerminalStatus = check.txStatus;
+              latestTerminalJson = check.statusJson;
+            }
+          } catch (fetchErr: any) {
+            console.warn('[DOKU Status Check] Warning:', fetchErr?.message || fetchErr);
           }
-        } catch (fetchErr: any) {
-          console.warn('[DOKU Status Check] Warning:', fetchErr?.message || fetchErr);
+        }
+
+        if (latestTerminalStatus) {
+          const upd = await pool.query(
+            `UPDATE doku_payment_transactions
+                SET status = $1, webhook_payload = $2::jsonb, updated_at = NOW()
+              WHERE id = $3 RETURNING *`,
+            [latestTerminalStatus, JSON.stringify(latestTerminalJson), dokuTxId]
+          );
+          return res.json({
+            status: 'OK',
+            message: `Status DOKU: ${latestTerminalStatus}`,
+            data: upd.rows[0],
+          });
         }
       }
 
@@ -2362,7 +2355,7 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
       }
       let row = q.rows[0];
 
-      // Jika masih PENDING, cek langsung ke DOKU Status API agar jika benar-benar sudah terbayar otomatis menjadi LUNAS
+      // Jika masih PENDING, cek langsung ke DOKU Status API (termasuk riwayat invoice) agar otomatis menjadi LUNAS
       if (String(row.status || '').toUpperCase() === 'PENDING' && row.invoice_number) {
         try {
           const cfgRes = await pool.query(
@@ -2371,44 +2364,15 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
           );
           const cfg = cfgRes.rows[0];
           if (cfg && cfg.client_id && cfg.secret_key) {
-            const baseUrl =
-              String(cfg.environment).toUpperCase() === 'PRODUCTION'
-                ? 'https://api.doku.com'
-                : 'https://api-sandbox.doku.com';
-            const requestTarget = `/orders/v1/status/${encodeURIComponent(row.invoice_number)}`;
-            const requestId = crypto.randomUUID();
-            const requestTimestamp = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-            const digest = crypto.createHash('sha256').update('', 'utf8').digest('base64');
-            const component =
-              `Client-Id:${cfg.client_id}\n` +
-              `Request-Id:${requestId}\n` +
-              `Request-Timestamp:${requestTimestamp}\n` +
-              `Request-Target:${requestTarget}`;
-            const hmac = crypto
-              .createHmac('sha256', cfg.secret_key)
-              .update(component, 'utf8')
-              .digest('base64');
-
-            const dokuResp = await fetch(`${baseUrl}${requestTarget}`, {
-              method: 'GET',
-              headers: {
-                'Client-Id': cfg.client_id,
-                'Request-Id': requestId,
-                'Request-Timestamp': requestTimestamp,
-                Signature: `HMACSHA256=${hmac}`,
-                Digest: digest,
-              },
-            });
-            if (dokuResp.ok) {
-              const statusJson: any = await dokuResp.json().catch(() => ({}));
-              const txStatus = String(statusJson?.transaction?.status || '').toUpperCase();
-              const channelId =
-                statusJson?.channel?.id || statusJson?.service?.id || row.payment_channel;
-              if (txStatus === 'SUCCESS') {
+            const candidates = collectCandidateDokuInvoices(row);
+            for (const candInv of candidates) {
+              const check = await queryDokuInvoiceStatus(cfg, candInv, row.payment_channel);
+              if (check.ok && check.txStatus === 'SUCCESS') {
+                await promoteMatchedDokuInvoice(pool, Number(row.id), row.invoice_number, candInv);
                 await settleDokuTransactionToPos(pool, {
                   dokuTxId: Number(row.id),
-                  paymentChannel: channelId,
-                  webhookPayload: statusJson,
+                  paymentChannel: check.channelId,
+                  webhookPayload: check.statusJson,
                   actorName: 'DOKU Auto Status Sync',
                   broadcastEvent,
                 });
@@ -2433,6 +2397,7 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
                 if ((refreshed.rowCount ?? 0) > 0) {
                   row = refreshed.rows[0];
                 }
+                break;
               }
             }
           }
@@ -2621,6 +2586,62 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
         : [];
 
       const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+      const host = req.get('host') || 'localhost';
+      const protocol = host.includes('localhost') ? proto : 'https';
+      const originUrl = `${protocol}://${host}`;
+
+      // Jika transaksi sudah ada, cek dulu apakah salah satu invoice-nya sudah SUCCESS di DOKU,
+      // atau jika link pembayaran DOKU masih aktif (< 50 menit), gunakan kembali tanpa menimpa invoice_number!
+      if (dokuTx) {
+        if (dokuCfg && dokuCfg.client_id && dokuCfg.secret_key) {
+          const candidates = collectCandidateDokuInvoices(dokuTx);
+          for (const candInv of candidates) {
+            try {
+              const check = await queryDokuInvoiceStatus(dokuCfg, candInv, dokuTx.payment_channel);
+              if (check.ok && check.txStatus === 'SUCCESS') {
+                await promoteMatchedDokuInvoice(pool, Number(dokuTx.id), dokuTx.invoice_number, candInv);
+                await settleDokuTransactionToPos(pool, {
+                  dokuTxId: Number(dokuTx.id),
+                  paymentChannel: check.channelId,
+                  webhookPayload: check.statusJson,
+                  actorName: 'DOKU Resume Check Sync',
+                  broadcastEvent,
+                });
+                return res.json({
+                  status: 'OK',
+                  data: {
+                    doku_tx_id: Number(dokuTx.id),
+                    already_paid: true,
+                    payment_url: `${originUrl}/order/room/${encodeURIComponent(qrToken)}?doku_tx_id=${dokuTx.id}`,
+                    doku_api_error: null,
+                  },
+                });
+              }
+            } catch {}
+          }
+        }
+
+        const existingUrl = dokuTx.payment_url && String(dokuTx.payment_url).includes('doku.com') ? String(dokuTx.payment_url) : null;
+        const txAgeMs = Date.now() - new Date(dokuTx.updated_at || dokuTx.created_at || Date.now()).getTime();
+        if (
+          existingUrl &&
+          String(dokuTx.status || '').toUpperCase() === 'PENDING' &&
+          txAgeMs >= 0 &&
+          txAgeMs < 50 * 60 * 1000
+        ) {
+          return res.json({
+            status: 'OK',
+            data: {
+              doku_tx_id: Number(dokuTx.id),
+              invoice_number: dokuTx.invoice_number,
+              payment_url: existingUrl,
+              doku_api_error: null,
+            },
+          });
+        }
+      }
+
       const invoiceNumber = `INV-OAK-${todayStr}-${String(posOrderId).padStart(6, '0')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
       if (!dokuTx) {
@@ -2656,7 +2677,14 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
       } else {
         const updInv = await pool.query(
           `UPDATE doku_payment_transactions
-              SET invoice_number = $1,
+              SET previous_invoices = CASE
+                    WHEN invoice_number IS NOT NULL
+                     AND invoice_number <> $1
+                     AND NOT (COALESCE(previous_invoices, '[]'::jsonb) ? invoice_number)
+                    THEN COALESCE(previous_invoices, '[]'::jsonb) || to_jsonb(invoice_number::text)
+                    ELSE COALESCE(previous_invoices, '[]'::jsonb)
+                  END,
+                  invoice_number = $1,
                   environment = $2,
                   payment_channel = $3,
                   updated_at = NOW()
@@ -2666,10 +2694,6 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
         dokuTx = updInv.rows[0];
       }
 
-      const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-      const host = req.get('host') || 'localhost';
-      const protocol = host.includes('localhost') ? proto : 'https';
-      const originUrl = `${protocol}://${host}`;
       const returnUrl = `${originUrl}/order/room/${encodeURIComponent(qrToken)}?doku_tx_id=${dokuTx.id}`;
       let paymentUrl = (dokuTx?.payment_url && dokuTx.payment_url.includes('doku.com')) ? dokuTx.payment_url : null;
       let dokuApiError: string | null = null;
@@ -3963,13 +3987,68 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
       const dokuCfg = dokuCfgQ.rows[0];
       const envMode = String(dokuCfg?.environment || 'SANDBOX').toUpperCase() === 'PRODUCTION' ? 'PRODUCTION' : 'SANDBOX';
       const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const invoiceNumber = `INV-TBL-${todayStr}-${String(posOrderId).padStart(6, '0')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
       const existingTxQ = await pool.query(
         `SELECT * FROM doku_payment_transactions WHERE pos_order_id = $1 AND property_id = $2 ORDER BY id DESC LIMIT 1`,
         [posOrderId, propertyId]
       );
       let dokuTx = existingTxQ.rows[0];
+
+      // Jika transaksi sudah ada, cek dulu apakah salah satu invoice-nya sudah SUCCESS di DOKU,
+      // atau jika link pembayaran DOKU masih aktif (< 50 menit), gunakan kembali tanpa menimpa invoice_number!
+      if (dokuTx) {
+        if (dokuCfg && dokuCfg.client_id && dokuCfg.secret_key) {
+          const candidates = collectCandidateDokuInvoices(dokuTx);
+          for (const candInv of candidates) {
+            try {
+              const check = await queryDokuInvoiceStatus(dokuCfg, candInv, dokuTx.payment_channel);
+              if (check.ok && check.txStatus === 'SUCCESS') {
+                await promoteMatchedDokuInvoice(pool, Number(dokuTx.id), dokuTx.invoice_number, candInv);
+                await settleDokuTransactionToPos(pool, {
+                  dokuTxId: Number(dokuTx.id),
+                  paymentChannel: check.channelId,
+                  webhookPayload: check.statusJson,
+                  actorName: 'DOKU Table Resume Sync',
+                  broadcastEvent,
+                });
+                return res.json({
+                  status: 'OK',
+                  data: {
+                    doku_tx_id: Number(dokuTx.id),
+                    pos_order_id: posOrderId,
+                    invoice_number: candInv,
+                    already_paid: true,
+                    payment_url: null,
+                    doku_api_error: null,
+                  },
+                });
+              }
+            } catch {}
+          }
+        }
+
+        const existingUrl = dokuTx.payment_url && String(dokuTx.payment_url).includes('doku.com') ? String(dokuTx.payment_url) : null;
+        const txAgeMs = Date.now() - new Date(dokuTx.updated_at || dokuTx.created_at || Date.now()).getTime();
+        if (
+          existingUrl &&
+          String(dokuTx.status || '').toUpperCase() === 'PENDING' &&
+          txAgeMs >= 0 &&
+          txAgeMs < 50 * 60 * 1000
+        ) {
+          return res.json({
+            status: 'OK',
+            data: {
+              doku_tx_id: Number(dokuTx.id),
+              pos_order_id: posOrderId,
+              invoice_number: dokuTx.invoice_number,
+              payment_url: existingUrl,
+              doku_api_error: null,
+            },
+          });
+        }
+      }
+
+      const invoiceNumber = `INV-TBL-${todayStr}-${String(posOrderId).padStart(6, '0')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
       if (!dokuTx) {
         const ins = await pool.query(
@@ -3999,7 +4078,19 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
       } else {
         const upd = await pool.query(
           `UPDATE doku_payment_transactions
-              SET invoice_number = $1, environment = $2, payment_channel = 'QRIS', room_number = NULL, status = 'PENDING', updated_at = NOW()
+              SET previous_invoices = CASE
+                    WHEN invoice_number IS NOT NULL
+                     AND invoice_number <> $1
+                     AND NOT (COALESCE(previous_invoices, '[]'::jsonb) ? invoice_number)
+                    THEN COALESCE(previous_invoices, '[]'::jsonb) || to_jsonb(invoice_number::text)
+                    ELSE COALESCE(previous_invoices, '[]'::jsonb)
+                  END,
+                  invoice_number = $1,
+                  environment = $2,
+                  payment_channel = 'QRIS',
+                  room_number = NULL,
+                  status = 'PENDING',
+                  updated_at = NOW()
             WHERE id = $3 RETURNING *`,
           [invoiceNumber, envMode, dokuTx.id]
         );
@@ -4129,10 +4220,23 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
         return res.status(200).json({ status: 'OK', result: 'SUCCESS', message: 'Webhook verification ping OK' });
       }
 
-      const txQ = await pool.query(
-        `SELECT * FROM doku_payment_transactions WHERE invoice_number = $1 LIMIT 1`,
+      let txQ = await pool.query(
+        `SELECT * FROM doku_payment_transactions
+          WHERE invoice_number = $1
+             OR COALESCE(previous_invoices, '[]'::jsonb) ? $1
+          LIMIT 1`,
         [invoiceNumber]
       );
+      if ((txQ.rowCount ?? 0) === 0) {
+        const matchOrder = /^INV-(?:OAK|TBL|CSH)-\d{8}-0*(\d+)-[A-Z0-9]+$/i.exec(invoiceNumber);
+        const extractedPosOrderId = matchOrder ? parsePositiveInt(matchOrder[1]) : null;
+        if (extractedPosOrderId) {
+          txQ = await pool.query(
+            `SELECT * FROM doku_payment_transactions WHERE pos_order_id = $1 ORDER BY id DESC LIMIT 1`,
+            [extractedPosOrderId]
+          );
+        }
+      }
       if ((txQ.rowCount ?? 0) === 0) {
         return res.status(200).json({ status: 'OK', result: 'SUCCESS', message: 'Invoice verification ping OK' });
       }
@@ -4156,6 +4260,12 @@ export function createPublicRoomOrderAndWebhookRouter(deps: DokuDomainDeps): Rou
 
       // Hanya lunasi jika status terverifikasi eksplisit SUCCESS
       if (verifiedStatus === 'SUCCESS') {
+        await promoteMatchedDokuInvoice(
+          pool,
+          Number(dokuTx.id),
+          dokuTx.invoice_number,
+          verification.matchedInvoice || invoiceNumber
+        );
         await settleDokuTransactionToPos(pool, {
           dokuTxId: Number(dokuTx.id),
           paymentChannel: channel,
